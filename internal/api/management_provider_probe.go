@@ -59,6 +59,12 @@ func probeEndpointForFamily(family, baseURL, model string) (probeSpec, error) {
 		body := map[string]any{"model": model, "messages": []any{map[string]any{"role": "user", "content": "Hi"}}, "stream": false, "max_tokens": 5}
 		apiRoot := strings.TrimSuffix(trimmed, "/chat/completions")
 		switch name := strings.ToLower(model); {
+		case strings.Contains(name, "zhuque-text"):
+			baseRoot := strings.TrimSuffix(apiRoot, "/v1/providers/zhuque-text/classify")
+			baseRoot = strings.TrimSuffix(baseRoot, "/compatible-mode/v1")
+			baseRoot = strings.TrimSuffix(baseRoot, "/v1")
+			target = baseRoot + "/v1/providers/zhuque-text/classify"
+			body = map[string]any{"text": "Hi", "is_merge": true}
 		case strings.Contains(name, "embedding"):
 			target = strings.TrimSuffix(apiRoot, "/embeddings") + "/embeddings"
 			body = map[string]any{"model": model, "input": []string{"Hi"}}

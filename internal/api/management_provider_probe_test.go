@@ -215,6 +215,35 @@ func TestProbeEmbeddingAndRerankModels(t *testing.T) {
 	}
 }
 
+func TestProbeMakersZhuqueTextModels(t *testing.T) {
+	for _, tc := range []struct {
+		model, base, target string
+	}{
+		{"makers/zhuque-text", "https://ai-gateway.edgeone.link", "https://ai-gateway.edgeone.link/v1/providers/zhuque-text/classify"},
+		{"@makers/zhuque-text", "https://ai-gateway.edgeone.link/v1", "https://ai-gateway.edgeone.link/v1/providers/zhuque-text/classify"},
+		{"makers/zhuque-text", "https://ai-gateway.edgeone.link/v1/chat/completions", "https://ai-gateway.edgeone.link/v1/providers/zhuque-text/classify"},
+		{"zhuque-text", "https://custom.edgeone.link/v1/providers/zhuque-text/classify", "https://custom.edgeone.link/v1/providers/zhuque-text/classify"},
+	} {
+		t.Run(tc.model+tc.base, func(t *testing.T) {
+			spec, err := probeEndpointForFamily(openAICompatibilityFamily, tc.base, tc.model)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if spec.target != tc.target {
+				t.Fatalf("target=%s want=%s", spec.target, tc.target)
+			}
+			if spec.body["text"] != "Hi" || spec.body["is_merge"] != true || spec.body["model"] != nil || spec.body["messages"] != nil {
+				t.Fatalf("unexpected zhuque probe body: %#v", spec.body)
+			}
+			header := http.Header{}
+			spec.apply(header, "makers-key")
+			if header.Get("Authorization") != "Bearer makers-key" {
+				t.Fatal("probe authentication changed")
+			}
+		})
+	}
+}
+
 func TestProbeProviderRefusesBadRequests(t *testing.T) {
 	useProviderDNS(t, map[string][]net.IP{"example.test.": {net.ParseIP("93.184.216.34")}})
 	fixture := newProviderTestFixture(t)
