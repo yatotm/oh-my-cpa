@@ -6,11 +6,12 @@
  * the entry owning the rail can never be hidden but can be moved, that a move across a group heading
  * changes nothing, and that the projection the rail and the settings panel both read drops exactly
  * the hidden entries - after ordering, so a hidden entry keeps its place - and the group headings
- * they leave empty. That the rail actually redraws without them, and that both choices survive a
+ * they leave empty, and which stored values count as the folded groups. That the rail actually redraws without them, and that both choices survive a
  * reload, is the `sidebar-customization` browser probe's claim.
  */
 import assert from 'node:assert/strict';
 import {
+  DEFAULT_FOLDED_NAV,
   DEFAULT_HIDDEN_NAV,
   DEFAULT_NAV_ORDER,
   LOCKED_NAV_KEYS,
@@ -20,9 +21,12 @@ import {
   isHideableNavKey,
   moveNavEntry,
   navEntryLabel,
+  parseFoldedNavGroups,
   parseHiddenNavKeys,
   parseNavOrder,
+  parseSiderWidth,
   retainVisibleGroups,
+  setNavGroupFolded,
   showNavKey,
   stepNavEntry,
   type NavGroup,
@@ -40,7 +44,7 @@ test('sidebar nav', () => {
 
   const model = (): NavGroup[] => [
     group('operate', 'nav.group.operate', ['/dashboard', '/agent', '/playground']),
-    group('observe', 'nav.group.observe', ['/logs', '/audit']),
+    group('records', 'nav.group.records', ['/logs', '/audit']),
     group('control', 'nav.group.control', ['/omc-settings']),
   ];
 
@@ -102,7 +106,7 @@ test('sidebar nav', () => {
   // why the lock has to hold where a set is built, at the stored document and at the toggle.
   assert.deepEqual(
     retainVisibleGroups(model(), hiddenNavSet(parseHiddenNavKeys(['/omc-settings']) ?? [])).map((entry) => entry.key),
-    ['operate', 'observe', 'control'],
+    ['operate', 'records', 'control'],
     'the entry that owns the rail cannot be filtered out, because no stored document can name it',
   );
 
@@ -132,7 +136,7 @@ test('sidebar nav', () => {
   assert.deepEqual(
     parseNavOrder({
       operate: ['/agent', 7, '', 'x'.repeat(129), '/dashboard'],
-      observe: 'not-an-array',
+      records: 'not-an-array',
       gateway: [],
       '': ['/logs'],
       ['g'.repeat(129)]: ['/audit'],
@@ -159,7 +163,7 @@ test('sidebar nav', () => {
   assert.deepEqual(ordered(noOrder), keysOf(model()), 'no stored order reads the model as written');
   assert.deepEqual(
     applyNavOrder(model(), noOrder).map((entry) => entry.key),
-    ['operate', 'observe', 'control'],
+    ['operate', 'records', 'control'],
     'the groups keep their own order',
   );
   assert.deepEqual(
@@ -258,6 +262,21 @@ test('sidebar nav', () => {
     ['/dashboard', '/agent', '/playground', '/logs', '/audit', '/omc-settings'],
     'ordering does not mutate the model it is given',
   );
+
+  // ── folding groups ──────────────────────────────────────────────────────────
+
+  assert.deepEqual([...DEFAULT_FOLDED_NAV], [], 'every group starts open');
+  assert.ok(Object.isFrozen(DEFAULT_FOLDED_NAV));
+  assert.deepEqual(parseFoldedNavGroups([]), [], 'an empty document unfolds every group');
+  assert.deepEqual(parseFoldedNavGroups(['records', 'records', 7, '']), ['records'], 'repeats and non-keys are dropped');
+  assert.equal(parseFoldedNavGroups('records'), undefined, 'a string is not a fold set');
+  assert.deepEqual(setNavGroupFolded(['plugins'], 'records', true), ['plugins', 'records'], 'the fold set is kept sorted');
+  assert.deepEqual(setNavGroupFolded(['plugins', 'records'], 'plugins', false), ['records']);
+  assert.deepEqual(setNavGroupFolded([], 'records', false), [], 'unfolding an open group changes nothing');
+  assert.equal(parseSiderWidth(260.4), 260);
+  assert.equal(parseSiderWidth(900), 320, 'a stored width past the ceiling is pulled back into range');
+  assert.equal(parseSiderWidth(120), 200);
+  assert.equal(parseSiderWidth('260'), undefined);
 
   // ── demo header API documentation target ────────────────────────────────────
 

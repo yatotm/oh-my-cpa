@@ -9,28 +9,28 @@ import { LoadFailure } from '../../feedback';
 import { useLiveRevision } from '../../../hooks/useLiveRevision';
 import { useProviderBranding } from '../../../hooks/useProviderBranding';
 import { useT } from '../../../i18n';
-import { useIsRouteActive } from '../../../performance/routeContract';
+import { useIsRouteActive, useIsRoutePollingActive } from '../../../performance/routeContract';
 import { EVENT_AUTO_REFRESH_MS } from '../../../types/usageEventCadence';
 import type { UsageEvent } from '../../../types/usageEvents';
 import {
   arrivedRoutes,
-  routesFinishedSince,
-  buildRoutingModel,
+  buildRoutingTopology,
   groupRoutes,
   liveRecords,
   mergeRoutingRecords,
   newestRecordIdOf,
   pruneRoutingRecords,
-  type RoutingModel,
+  routesFinishedSince,
+  type RoutingTopology,
   type UsageRoutingCooldown,
   type UsageRoutingResponse,
 } from '../../../types/usageRouting';
+import { EmptyState } from '../../common/EmptyState';
+import { Tooltip } from '../../common/Tooltip';
 import { RoutingMap, type RoutingArrivals } from './RoutingMap';
 import { RoutingMapSkeleton } from './RoutingMapSkeleton';
 import type { IdentitySources } from './routingIdentity';
 import styles from './RoutingPanel.module.css';
-import { Tooltip } from '../../common/Tooltip';
-
 const NO_ARRIVALS: RoutingArrivals = { id: 0, routes: [] };
 export const ROUTING_WINDOW_CACHE_KEY = ['usage-routing-window'] as const;
 export const ROUTING_FETCH_QUERY_KEY = ['usage-routing'] as const;
@@ -49,6 +49,17 @@ export interface RoutingWindow {
   after?: number;
 }
 
+/** A sentence with its figure set in the reading ink: the figure stands where `\u0000` stands. */
+function renderRate(sentence: string, figure: string): React.ReactNode {
+  const [before, after = ''] = sentence.split('\u0000');
+  return <>{before}<b>{figure}</b>{after}</>;
+}
+
+/**
+ * When the reader last started seeing the page (browser clock): `Infinity` while it is hidden, so
+ * nothing replays then, and the moment it became visible otherwise. A panel that opens on a cached
+ * window counts from now; one that opens cold counts from 0, because its first read is not replayed.
+ */
 function useShownSince(hasWarmSnapshot: boolean): React.MutableRefObject<number> {
   const shownSinceRef = React.useRef(
     typeof document !== 'undefined' && document.visibilityState === 'hidden'
@@ -141,18 +152,19 @@ function useExpiryClock(rolling: RoutingWindow | undefined, isRouteActive: boole
 }
 
 /**
- * The dashboard's live routing panel: the models called in the last minute, the
- * credentials and providers CPA sent them to, and each new request travelling
- * the map while the reader watches.
+ * The dashboard's live routing card: the clients that called in the last minute, the models they
+ * named and the credentials and providers CPA sent each attempt to, with every request recorded
+ * while the reader watches travelling the links it took.
  *
  * Persisting the folded `RoutingWindow` in `QueryClient` (`ROUTING_WINDOW_CACHE_KEY`) lets route
- * revisits render the live topology at 0ms without flashing a 260px skeleton or rolling back to
- * an outdated initial read, while `queryClient.clear()` / session sign-out automatically purges it.
+ * revisits render the live topology at 0ms without flashing the skeleton or rolling back to an
+ * outdated initial read, while `queryClient.clear()` / session sign-out automatically purges it.
  */
 export const RoutingPanel = React.memo(function RoutingPanel() {
   const t = useT();
   const queryClient = useQueryClient();
   const isRouteActive = useIsRouteActive();
+  const isPollingActive = useIsRoutePollingActive();
 
   const cachedWindow = queryClient.getQueryData<RoutingWindow>(ROUTING_WINDOW_CACHE_KEY);
   const [rolling, setRolling] = React.useState<RoutingWindow | undefined>(() => {
@@ -168,12 +180,12 @@ export const RoutingPanel = React.memo(function RoutingPanel() {
   const afterRef = React.useRef<number | undefined>(rolling?.after);
 
   // On initial page open with no prior window, `shownSince` starts at 0; on warm remount with an
-  // existing window, only requests finishing after remount replay as flying packets.
+  // existing window, only requests finishing after remount replay.
   const shownSinceRef = useShownSince(Boolean(cachedWindow));
 
   const isFetchingRef = React.useRef(false);
   const { revision, liveState, notifySettled } = useLiveRevision({
-    isEnabled: true,
+    isEnabled: isPollingActive,
     fallbackPollMs: EVENT_AUTO_REFRESH_MS,
     isBusyRef: isFetchingRef,
   });
@@ -185,19 +197,34 @@ export const RoutingPanel = React.memo(function RoutingPanel() {
       const response = await api.getUsageRouting(after);
       return { response, after, skewMs: response.as_of_ms - Date.now() };
     },
-    refetchOnWindowFocus: isRouteActive,
+    subscribed: isPollingActive,
+    refetchOnWindowFocus: isPollingActive,
+    refetchOnReconnect: isPollingActive,
     staleTime: 15_000,
-    gcTime: 2 * 60_000,
+    gcTime: 5 * 60_000,
     meta: { silent: revision > 0 || Boolean(cachedWindow) },
   });
 
   const refetchRouting = routing.refetch;
   const lastRevisionRef = React.useRef(revision);
   React.useEffect(() => {
+    if (!isPollingActive) {
+      lastRevisionRef.current = revision;
+      return;
+    }
     if (revision === lastRevisionRef.current) return;
     lastRevisionRef.current = revision;
     void refetchRouting();
-  }, [revision, refetchRouting]);
+  }, [isPollingActive, revision, refetchRouting]);
+
+  const wasRouteActiveRef = React.useRef(isRouteActive);
+  React.useEffect(() => {
+    const becameActive = isRouteActive && !wasRouteActiveRef.current;
+    wasRouteActiveRef.current = isRouteActive;
+    if (becameActive && isPollingActive && routing.isStale && !routing.isFetching) {
+      void refetchRouting();
+    }
+  }, [isRouteActive, isPollingActive, routing.isStale, routing.isFetching, refetchRouting]);
 
   React.useLayoutEffect(() => {
     isFetchingRef.current = routing.isFetching;
@@ -238,20 +265,20 @@ export const RoutingPanel = React.memo(function RoutingPanel() {
     queryClient.setQueryData<RoutingWindow>(ROUTING_WINDOW_CACHE_KEY, next);
     setRolling(next);
 
+    // The requests this read brought that the reader saw finish: the map plays each along its links.
     if (previous && response.records.length > 0) {
       const seen = newestRecordIdOf(previous.records) ?? 0;
-      const shownSinceServerMs = shownSinceRef.current + skewMs;
       const fresh = routesFinishedSince(
         arrivedRoutes(groupRoutes(liveRecords(records, response.as_of_ms, response.window_ms)), seen),
-        shownSinceServerMs,
+        shownSinceRef.current + skewMs,
       );
       if (fresh.length > 0) setArrivals((last) => ({ id: last.id + 1, routes: fresh }));
     }
   }, [read, queryClient, refetchRouting, shownSinceRef]);
 
   const nowMs = useExpiryClock(rolling, isRouteActive);
-  const model = React.useMemo<RoutingModel | undefined>(
-    () => (rolling ? buildRoutingModel(liveRecords(rolling.records, nowMs, rolling.windowMs), rolling.cooldowns, nowMs) : undefined),
+  const topology = React.useMemo<RoutingTopology | undefined>(
+    () => (rolling ? buildRoutingTopology(liveRecords(rolling.records, nowMs, rolling.windowMs), rolling.cooldowns, nowMs) : undefined),
     [rolling, nowMs],
   );
 
@@ -271,6 +298,7 @@ export const RoutingPanel = React.memo(function RoutingPanel() {
   );
 
   const isLive = liveState === 'live';
+  const isEmpty = topology !== undefined && topology.requests === 0;
 
   return (
     <Panel className={clsx('dashboard-tile', styles['panel'])} data-testid="dashboard-routing">
@@ -283,23 +311,36 @@ export const RoutingPanel = React.memo(function RoutingPanel() {
               {t(isLive ? 'routing.live' : 'routing.polling')}
             </span>
           </Tooltip>
-          <span className={styles['window']}>{t('routing.window')}</span>
         </span>
+        {topology && (
+          <span className={styles['rate']} data-testid="routing-rate">
+            {renderRate(t('routing.rate_total', { count: '\u0000' }), topology.requests.toLocaleString())}
+          </span>
+        )}
       </div>
 
       {routing.isError && (
         <LoadFailure
           className={styles['alert']}
-          tone={model ? 'warning' : 'error'}
+          tone={topology ? 'warning' : 'error'}
           title={t('routing.load_error')}
           error={routing.error}
           onRetry={() => void routing.refetch()}
         />
       )}
-      {!model && !routing.isError && <RoutingMapSkeleton />}
-      {model && (
+      {!topology && !routing.isError && <RoutingMapSkeleton />}
+      {isEmpty && (
+        <EmptyState
+          size="compact"
+          className={styles['empty']}
+          title={t('routing.empty')}
+          description={t('routing.empty_hint')}
+          testId="routing-empty"
+        />
+      )}
+      {topology && !isEmpty && (
         <RoutingMap
-          model={model}
+          topology={topology}
           nowMs={nowMs}
           skewMs={rolling?.skewMs ?? 0}
           sources={sources}

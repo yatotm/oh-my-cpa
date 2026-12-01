@@ -84,10 +84,14 @@ write-behind batch under the same serialized backup-and-write gate (callers requ
 synchronous persistence pass `X-OMC-Sync: 1`); structural saves and Agent writes flush
 pending batches first so revisions and readbacks never observe unpersisted drift.
 
-External file edits and writes through other management clients are reconciled by
-periodically checking CPA's persisted configuration and a fingerprint of its applied
-runtime configuration. A changed baseline replaces the full
-in-memory projection before connected consoles are notified; failed reads retain the
+External file edits and writes through other management clients are reconciled outside
+the write gate by periodically probing CPA's stored-file strong `ETag` via the lightweight
+`/v8/management/config/config-version` endpoint and checking a fingerprint of its applied
+runtime configuration (rapidly during the post-save reload window, and on a slower periodic
+audit cadence in steady state). When a gateway omits strong ETags or refuses conditional
+probes, or when `OMCPA_STATE_CONDITIONAL_REFRESH=false` is set, reconciliation falls back
+to full YAML and runtime-fingerprint checks on every tick. A changed baseline replaces the
+full in-memory projection before connected consoles are notified; failed reads retain the
 last successful baseline and are retried. Pending batches validate their baseline
 before their first write, and a stale batch reports a conflict and reloads upstream
 state. The configuration revision identifies the persisted document, not completion
@@ -172,8 +176,17 @@ Inference verification is a separate, explicitly confirmed token-consuming actio
 post-login verification defaults to false. Both paths require audit admission before
 execution. A completed sign-in is not proof of inference or automatic renewal, and a
 failed summary read after completion is reported as a read failure, not a rolled-back
-login. Recovery and verification remain operator-driven browser actions; Agent reads
-receive the same safe evidence without OAuth interaction material.
+login. When verification confirms `verified=true` and post-verify readback affirmatively shows
+no credential-level cooldown remains for the same unique credential, OMC releases its
+locally observed credential-scoped cooldown evidence captured before verification began
+while preserving independent per-model and force cooldowns, and attempts a best-effort
+bounded refresh of the credential's quota reading; a failed, deferred, or skipped refresh
+keeps the prior reading and does not fail the verification. CPA's live auth-file projection
+stays authoritative when it shows a credential cooldown has already been lifted. When CPA
+answers `409 verification_not_applied`, OMC preserves that outcome distinctly without
+clearing local cooldown evidence or exposing upstream bodies. Recovery and verification
+remain operator-driven browser actions; Agent reads receive the same safe evidence
+without OAuth interaction material.
 
 ## Where the live contract is defined
 

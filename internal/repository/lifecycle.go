@@ -69,6 +69,8 @@ type TableLifecycle struct {
 // horizon-publishing engine as everything else; it does not write its own loop.
 var TABLE_LIFECYCLES = map[string]TableLifecycle{
 	"outbound_proxy_settings":    {Kind: LifecycleReplaced, Reason: "one encrypted outbound proxy configuration, updated in place"},
+	"usage_ranking_config":       {Kind: LifecycleReplaced, Reason: "one encrypted usage ranking participation configuration and seat binding, updated in place"},
+	"usage_ranking_day_state":    {Kind: LifecycleOwnerBounded, Reason: "recent UTC daily ranking sync cursors and persisted retry snapshots, pruned on write to 14 days"},
 	"database_backup_automation": {Kind: LifecycleReplaced, Reason: "one encrypted schedule and bounded destination configuration, updated in place"},
 	"channel_model_prices":       {Kind: LifecycleReplaced, Reason: "operator prices keyed by the usage channel and upstream model; history lives in model_price_versions"},
 	"credential_warmup_policies": {Kind: LifecyclePermanent, Reason: "operator-approved warmup tasks, keyed by task id; rows written by the retired per-credential warmup are no longer read"},
@@ -193,6 +195,12 @@ func (r *Repository) RunLifecycle(ctx context.Context, cutoffs map[string]int64,
 
 	batches := 0
 	deletedByPolicy := map[string]int64{}
+	mutated := false
+	defer func() {
+		if mutated {
+			r.bumpAnalyticsMetaRevision()
+		}
+	}()
 	for _, table := range tables {
 		for _, rule := range TABLE_LIFECYCLES[table].Rules {
 			cutoffMS := cutoffs[rule.Policy]
@@ -220,6 +228,9 @@ func (r *Repository) RunLifecycle(ctx context.Context, cutoffs map[string]int64,
 				deleted, err := r.deleteExpiredBatch(ctx, table, rule, horizonMS)
 				if err != nil {
 					return report, err
+				}
+				if deleted > 0 {
+					mutated = true
 				}
 				if rule.IsDerivedRollup {
 					report.DeletedRollups[table] += deleted
@@ -264,6 +275,7 @@ func (r *Repository) RunLifecycle(ctx context.Context, cutoffs map[string]int64,
 			policy, cutoffMS, deletedByPolicy[policy], nowMS); err != nil {
 			return report, fmt.Errorf("publish lifecycle horizon %s: %w", policy, err)
 		}
+		mutated = true
 	}
 	return report, nil
 }

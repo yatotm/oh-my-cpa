@@ -1,6 +1,7 @@
 import React from 'react';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { QueryClientProvider } from '@tanstack/react-query';
+import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { createMemoryRouter, RouterProvider, useRouteError } from 'react-router-dom';
 import { DeferredMount } from '../src/components/common/DeferredMount';
 import { AuthGate } from '../src/components/common/AuthGate';
@@ -24,6 +25,7 @@ import { EmptyState } from '../src/components/common/EmptyState';
 import { Meter } from '../src/components/common/Meter';
 import { NumberInput } from '../src/components/common/NumberInput';
 import { Pager } from '../src/components/common/Pager';
+import { ResponsiveSegmented } from '../src/components/common/ResponsiveSegmented';
 import { SearchInput } from '../src/components/common/SearchInput';
 import { SectionHeading } from '../src/components/common/SectionHeading';
 import { SelectionBar } from '../src/components/common/SelectionBar';
@@ -43,6 +45,8 @@ import { ThemeProvider } from '../src/theme/ThemeContext';
 import { DashboardTrendChart } from '../src/charts/DashboardTrendChart';
 import { formatCacheRate } from '../src/theme/cacheScale';
 import { RoutingPanel } from '../src/components/dashboard/routing/RoutingPanel';
+import { createPacketPlayer, type PacketRoute } from '../src/components/dashboard/routing/routingPackets';
+import type { UsageEvent } from '../src/types/usageEvents';
 import { LoadingRegion, Placeholder } from '../src/components/common/Placeholder';
 import { PAGE_SKELETON_REGISTRY, RouteSkeleton, type RouteLoadingBody } from '../src/components/common/PageLoading';
 import { ShellLoading } from '../src/components/common/ShellLoading';
@@ -1369,12 +1373,12 @@ describe('Base UI Select, Tabs, Combobox & AutoComplete contracts', () => {
   });
 });
 
-describe('RoutingPanel loading topology', () => {
+describe('RoutingPanel', () => {
   it('renders the topology skeleton inside RoutingPanel while initial routing data is pending and swaps to the live map on resolve', async () => {
     const api = installOmcApi();
     const held = api.hold('GET', '/usage/routing');
 
-    renderWithOmc(<ThemeProvider><RoutingPanel /></ThemeProvider>);
+    renderWithOmc(<ThemeProvider><RoutingPanel /></ThemeProvider>, { route: '/' });
 
     const panel = screen.getByTestId('dashboard-routing');
     const skeleton = screen.getByTestId('routing-skeleton');
@@ -1393,8 +1397,219 @@ describe('RoutingPanel loading topology', () => {
 
     await waitFor(() => {
       expect(screen.queryByTestId('routing-skeleton')).toBeNull();
-      expect(screen.getByTestId('routing-map')).toBeTruthy();
+      expect(screen.getByTestId('routing-empty')).toBeTruthy();
     });
+  });
+
+  it('plays each request a later read brings along the lanes it took, nothing on the first read, and states a refusal only where it happened', async () => {
+    const api = installOmcApi();
+    const asOf = Date.now();
+    const record = (id: number, client: string, auth: string, fields: Record<string, unknown> = {}) => ({
+      id, event_key: `e${id}`, timestamp_ms: asOf - 2_000 + id, latency_ms: 100, provider: 'codex', auth_index: auth,
+      model: 'gpt-5', client_agent: client, failed: false, generate: true, tokens: {}, has_request_log: false, ...fields,
+    });
+    const reads = [
+      { records: [record(2, 'claude-code', 'auth-2', { failed: true, fail_status_code: 500 }), record(1, 'codex-cli', 'auth-1')] },
+      { records: [record(3, 'codex-cli', 'auth-1')] },
+    ];
+    api.on('GET', '/usage/routing', () => json({
+      as_of_ms: Date.now(), window_ms: 60_000, cooldowns: [], has_more: false, ...(reads.shift() ?? { records: [] }),
+    }));
+    // jsdom lays nothing out: give the plane a width and lanes a length, so the layout places the
+    // nodes and a request travels its lanes for real hops instead of landing on the first frame.
+    const box = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(
+      () => ({ left: 0, right: 1200, top: 0, bottom: 300, width: 1200, height: 300, x: 0, y: 0, toJSON() {} }) as DOMRect,
+    );
+    vi.stubGlobal('ResizeObserver', class {
+      constructor(private readonly callback: ResizeObserverCallback) {}
+      observe(target: Element) {
+        this.callback([{ target, contentRect: { width: 1200, height: 300 } } as unknown as ResizeObserverEntry], this as unknown as ResizeObserver);
+      }
+      unobserve() {}
+      disconnect() {}
+    });
+    Object.defineProperty(SVGElement.prototype, 'getTotalLength', { configurable: true, value: () => 100 });
+    onTestFinished(() => {
+      box.mockRestore();
+      delete (SVGElement.prototype as { getTotalLength?: unknown }).getTotalLength;
+    });
+
+    const { client } = renderWithOmc(<ThemeProvider><RoutingPanel /></ThemeProvider>, { route: '/' });
+    const map = await screen.findByTestId('routing-map');
+    await waitFor(() => expect(map.querySelectorAll('[data-node]')).toHaveLength(5));
+    expect(map.querySelectorAll('[data-testid="routing-lane"]')).toHaveLength(4);
+    expect(map.querySelector('[data-testid="routing-lane"]')?.getAttribute('d')).toMatch(/^M .* C /);
+    expect(screen.queryByRole('button')).toBeNull();
+
+    // The refused attempt is stated on the credential that refused it, not on its client or model.
+    const failures = [...map.querySelectorAll('[data-node]')].filter((node) => node.textContent?.includes('failed'));
+    expect(failures.map((node) => node.getAttribute('data-node'))).toEqual(['auth:auth-2']);
+
+    // Nothing travels on the first read: it is the minute so far, not the moment it ran.
+    const packets = () => map.querySelectorAll('[data-testid="routing-packets"] g').length;
+    expect(packets()).toBe(0);
+
+    // The live stream's signal re-reads the window; the record it brings is what the map plays.
+    await act(async () => {
+      await client.refetchQueries({ queryKey: ['usage-routing'] });
+    });
+    await waitFor(() => expect(packets()).toBe(1));
+    expect(screen.getByTestId('routing-rate').textContent).toContain('3');
+
+  });
+
+  it('washes a verdict on the credential alone, and plays only requests whose every lane is drawn', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'requestAnimationFrame', 'cancelAnimationFrame', 'performance'] });
+    onTestFinished(() => { vi.useRealTimers(); });
+    const nodes = ['client:a', 'model:m', 'auth:k'];
+    const washes = new Map(nodes.map((id) => [id, document.createElement('span')]));
+    const layer = document.createElementNS('http://www.w3.org/2000/svg', 'g');
+    const pathOf = (d: string) => {
+      const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+      path.setAttribute('d', d);
+      return path;
+    };
+    const lanes = new Map([['a>m', pathOf('M 0 0 C 50 0, 50 40, 100 40')], ['m>k', pathOf('M 100 40 C 150 40, 150 0, 200 0')]]);
+    const player = createPacketPlayer({
+      layer: () => layer,
+      path: (key) => lanes.get(key) ?? null,
+      wash: (key) => washes.get(key) ?? null,
+      halo: () => null,
+      gateway: () => null,
+      lane: (route) => `${route.clientId === 'client:a' ? 'a' : 'x'}>m`,
+      edge: () => 'm>k',
+      classNames: { packet: 'p', packetHead: 'h', packetTail: 't', gatewayBusy: 'b', washRequest: 'wr', washSuccess: 'ws', washFailure: 'wf' },
+    });
+    onTestFinished(() => player.dispose());
+    const event = { id: 1, latency_ms: 100, failed: false } as UsageEvent;
+    const route = (clientId: string) => ({ key: clientId, clientId, modelId: 'model:m', attempts: [{ event, targetId: 'auth:k' }] }) as unknown as PacketRoute;
+
+    // Eight requests from a client that is not drawn would fill the replay limit; the one that can
+    // make its trip still plays.
+    player.play([route('client:a'), ...Array.from({ length: 8 }, (_, index) => route(`client:hidden-${index}`))]);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(washes.get('auth:k')?.dataset.tone).toBe('success');
+    expect(washes.get('model:m')?.dataset.tone).toBe('request');
+    expect(washes.get('client:a')?.dataset.tone).toBe('request');
+  });
+
+  it('keeps a phone card\'s name and state one focus away when the card is its mark alone', async () => {
+    const api = installOmcApi();
+    const asOf = Date.now();
+    api.on('GET', '/usage/routing', () => json({
+      as_of_ms: Date.now(), window_ms: 60_000, cooldowns: [], has_more: false,
+      records: [{
+        id: 1, event_key: 'e1', timestamp_ms: asOf - 1_000, latency_ms: 100, provider: 'codex', auth_index: 'auth-2',
+        model: 'gpt-5', client_agent: 'codex-cli', failed: true, fail_status_code: 500, generate: true, tokens: {}, has_request_log: false,
+      }],
+    }));
+    const box = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(
+      () => ({ left: 0, right: 360, top: 0, bottom: 300, width: 360, height: 300, x: 0, y: 0, toJSON() {} }) as DOMRect,
+    );
+    vi.stubGlobal('ResizeObserver', class {
+      constructor(private readonly callback: ResizeObserverCallback) {}
+      observe(target: Element) {
+        this.callback([{ target, contentRect: { width: 360, height: 300 } } as unknown as ResizeObserverEntry], this as unknown as ResizeObserver);
+      }
+      unobserve() {}
+      disconnect() {}
+    });
+    onTestFinished(() => box.mockRestore());
+
+    renderWithOmc(<ThemeProvider><RoutingPanel /></ThemeProvider>, { route: '/' });
+    const map = await screen.findByTestId('routing-map');
+    await waitFor(() => expect(map.querySelectorAll('[data-node]')).toHaveLength(3));
+    const credential = map.querySelector<HTMLElement>('[data-node="auth:auth-2"]')!;
+    expect(credential.tabIndex).toBe(0);
+    expect(credential.getAttribute('data-tip')).toContain('failed');
+    // The refusal is also a shape on the mark, so it never rests on colour alone.
+    expect(credential.querySelector('[class*="corner-refusing"]')).not.toBeNull();
+    const model = map.querySelector<HTMLElement>('[data-node="model:gpt-5"]')!;
+    expect(model.getAttribute('data-tip')).not.toContain('failed');
+  });
+
+  it('names when a resting phone card comes back as a clock time, which cannot go stale while its readout is open', async () => {
+    const api = installOmcApi();
+    const asOf = Date.now();
+    api.on('GET', '/usage/routing', () => json({
+      as_of_ms: Date.now(), window_ms: 60_000, has_more: false,
+      cooldowns: [{ auth_index: 'auth-2', provider: 'codex', status_code: 429, quota_exceeded: false, until_at_ms: asOf + 90_000 }],
+      records: [{
+        id: 1, event_key: 'e1', timestamp_ms: asOf - 1_000, latency_ms: 100, provider: 'codex', auth_index: 'auth-2',
+        model: 'gpt-5', client_agent: 'codex-cli', failed: false, generate: true, tokens: {}, has_request_log: false,
+      }],
+    }));
+    const box = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(
+      () => ({ left: 0, right: 360, top: 0, bottom: 300, width: 360, height: 300, x: 0, y: 0, toJSON() {} }) as DOMRect,
+    );
+    vi.stubGlobal('ResizeObserver', class {
+      constructor(private readonly callback: ResizeObserverCallback) {}
+      observe(target: Element) {
+        this.callback([{ target, contentRect: { width: 360, height: 300 } } as unknown as ResizeObserverEntry], this as unknown as ResizeObserver);
+      }
+      unobserve() {}
+      disconnect() {}
+    });
+    onTestFinished(() => box.mockRestore());
+
+    renderWithOmc(<ThemeProvider><RoutingPanel /></ThemeProvider>, { route: '/' });
+    const map = await screen.findByTestId('routing-map');
+    const credential = await waitFor(() => {
+      const element = map.querySelector<HTMLElement>('[data-node="auth:auth-2"]');
+      expect(element).not.toBeNull();
+      return element!;
+    });
+    await waitFor(() => expect(credential.getAttribute('data-tip')).toMatch(/\d{2}:\d{2}/));
+    const readout = credential.getAttribute('data-tip')!;
+    // A clock time, not "back in 1 min": the same text stays true for as long as it is open.
+    expect(readout).not.toMatch(/back in|后恢复/);
+    expect(credential.querySelector('[class*="corner-resting"]')).not.toBeNull();
+  });
+
+  it('shows a card again when it returns while it was fading out under its replacement', async () => {
+    const { RoutingMap } = await import('../src/components/dashboard/routing/RoutingMap');
+    const { buildRoutingTopology } = await import('../src/types/usageRouting');
+    const box = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(
+      () => ({ left: 0, right: 1200, top: 0, bottom: 320, width: 1200, height: 320, x: 0, y: 0, toJSON() {} }) as DOMRect,
+    );
+    vi.stubGlobal('ResizeObserver', class {
+      constructor(private readonly callback: ResizeObserverCallback) {}
+      observe(target: Element) {
+        this.callback([{ target, contentRect: { width: 1200, height: 320 } } as unknown as ResizeObserverEntry], this as unknown as ResizeObserver);
+      }
+      unobserve() {}
+      disconnect() {}
+    });
+    onTestFinished(() => box.mockRestore());
+    const now = Date.now();
+    const topologyOf = (model: string) => buildRoutingTopology([{
+      id: 1, event_key: 'e1', timestamp_ms: now - 1_000, latency_ms: 100, provider: 'codex', auth_index: 'auth-1',
+      model, client_agent: 'codex-cli', failed: false, generate: true, tokens: {}, has_request_log: false,
+    } as unknown as UsageEvent], [], now);
+    const sources = { credentials: new Map(), providerIcons: {}, pluginLogos: {} } as unknown as Parameters<typeof RoutingMap>[0]['sources'];
+    const arrivals = { id: 0, routes: [] };
+    const client = createTestQueryClient();
+    const view = (model: string) => (
+      <QueryClientProvider client={client}>
+        <I18nProvider>
+          <ThemeProvider><RoutingMap topology={topologyOf(model)} nowMs={now} skewMs={0} sources={sources} arrivals={arrivals} /></ThemeProvider>
+        </I18nProvider>
+      </QueryClientProvider>
+    );
+
+    const { rerender } = render(view('model-a'));
+    const map = await screen.findByTestId('routing-map');
+    await waitFor(() => expect(map.querySelector('[data-node="model:model-a"]')).not.toBeNull());
+    const first = map.querySelector<HTMLElement>('[data-node="model:model-a"]')!;
+
+    // B takes A's slot: A, fading out there, is hidden rather than drawn under B.
+    rerender(view('model-b'));
+    await waitFor(() => expect(first.style.visibility).toBe('hidden'));
+
+    // A comes back before its fade ends and reuses its card: it must be seen again.
+    rerender(view('model-a'));
+    await waitFor(() => expect(map.querySelector('[data-node="model:model-a"]')?.getAttribute('data-phase')).not.toBe('exiting'));
+    expect(map.querySelector<HTMLElement>('[data-node="model:model-a"]')!.style.visibility).toBe('');
   });
 });
 
@@ -1778,8 +1993,8 @@ describe('ShellLoading and LoadingRegion continuity', () => {
         { client },
       );
 
-      // 19 static items minus 2 hidden (`/agent`, `/playground`) = 17 rendered rail rows.
-      expect(container.querySelectorAll('.shell-loading-nav-item')).toHaveLength(17);
+      // 20 static items minus 2 hidden (`/agent`, `/playground`) = 18 rendered rail rows.
+      expect(container.querySelectorAll('.shell-loading-nav-item')).toHaveLength(18);
       expect(container.querySelector('.placeholder-insights-rankings')).not.toBeNull();
     } finally {
       window.history.replaceState(null, '', originalPath);
@@ -1855,5 +2070,105 @@ describe('ShellLoading and LoadingRegion continuity', () => {
     } finally {
       nowSpy.mockRestore();
     }
+  });
+});
+
+describe('ResponsiveSegmented', () => {
+  const makeOptions = (count: number) =>
+    Array.from({ length: count }, (_, index) => ({
+      value: `opt-${index + 1}`,
+      label: `Option ${index + 1}`,
+      selectLabel: `Compact ${index + 1}`,
+    }));
+
+  it('keeps Segmented within the inline limit and collapses to Select once options exceed it', async () => {
+    const onChange = vi.fn();
+    const { rerender } = render(
+      <ResponsiveSegmented
+        aria-label="Archive source"
+        value="opt-1"
+        options={makeOptions(4)}
+        onChange={onChange}
+      />,
+    );
+
+    expect(screen.getByRole('radiogroup', { name: 'Archive source' })).toBeTruthy();
+    expect(screen.queryByRole('combobox', { name: 'Archive source' })).toBeNull();
+    fireEvent.click(screen.getByRole('radio', { name: 'Option 3' }));
+    expect(onChange).toHaveBeenCalledWith('opt-3');
+
+    rerender(
+      <ResponsiveSegmented
+        aria-label="Archive source"
+        value="opt-1"
+        options={makeOptions(5)}
+        onChange={onChange}
+      />,
+    );
+
+    expect(screen.queryByRole('radiogroup', { name: 'Archive source' })).toBeNull();
+    const trigger = screen.getByRole('combobox', { name: 'Archive source' });
+    expect(trigger.textContent).toContain('Compact 1');
+    fireEvent.click(trigger);
+    fireEvent.click(await screen.findByRole('option', { name: 'Compact 5' }));
+    expect(onChange).toHaveBeenCalledWith('opt-5');
+  });
+
+  it('collapses 3+ options to Select on phone viewports while keeping binary choices inline', () => {
+    const originalMatchMedia = window.matchMedia;
+    vi.spyOn(window, 'matchMedia').mockImplementation((query: string) => ({
+      matches: query.includes('max-width: 640px'),
+      media: query,
+      onchange: null,
+      addEventListener: () => undefined,
+      removeEventListener: () => undefined,
+      addListener: () => undefined,
+      removeListener: () => undefined,
+      dispatchEvent: () => false,
+    } as MediaQueryList));
+
+    try {
+      const { rerender } = render(
+        <ResponsiveSegmented aria-label="Scope" value="opt-1" options={makeOptions(2)} />,
+      );
+      expect(screen.getByRole('radiogroup', { name: 'Scope' })).toBeTruthy();
+
+      rerender(<ResponsiveSegmented aria-label="Scope" value="opt-1" options={makeOptions(3)} />);
+      expect(screen.queryByRole('radiogroup', { name: 'Scope' })).toBeNull();
+      expect(screen.getByRole('combobox', { name: 'Scope' })).toBeTruthy();
+    } finally {
+      window.matchMedia = originalMatchMedia;
+    }
+  });
+
+  it('preserves uncontrolled defaultValue and selections across Segmented and Select representations', async () => {
+    const onChange = vi.fn();
+    const { rerender } = render(
+      <ResponsiveSegmented
+        aria-label="Uncontrolled"
+        defaultValue="opt-2"
+        options={makeOptions(5)}
+        onChange={onChange}
+      />,
+    );
+
+    const trigger = screen.getByRole('combobox', { name: 'Uncontrolled' });
+    expect(trigger.textContent).toContain('Compact 2');
+
+    fireEvent.click(trigger);
+    fireEvent.click(await screen.findByRole('option', { name: 'Compact 4' }));
+    expect(onChange).toHaveBeenCalledWith('opt-4');
+    expect(screen.getByRole('combobox', { name: 'Uncontrolled' }).textContent).toContain('Compact 4');
+
+    // Shrinking back within maxInline preserves the uncontrolled selection inside Segmented.
+    rerender(
+      <ResponsiveSegmented
+        aria-label="Uncontrolled"
+        defaultValue="opt-2"
+        options={makeOptions(4)}
+        onChange={onChange}
+      />,
+    );
+    expect(screen.getByRole('radio', { name: 'Option 4' }).getAttribute('aria-checked')).toBe('true');
   });
 });

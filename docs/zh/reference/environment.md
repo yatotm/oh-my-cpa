@@ -37,11 +37,25 @@ Docker 容器仅能读取其 Compose `environment:` 段显式传入的变量。�
 | `OMCPA_VERSION` | 内嵌发布标签（未打标源码构建为 `v0.1.0-dev`） | 仅覆盖显示与 User-Agent 版本号，不改变程序功能 |
 | `OMCPA_LISTEN_ADDR` | `:8080` | 进程监听地址（原生模板默认 `127.0.0.1:8080`；Docker 桥接模式改宿主机端口请使用 `OMCPA_BIND`） |
 | `OMCPA_BASE_PATH` | `/` | 子路径前缀，默认挂在根路径 `/`；子路径会自动规范化并去掉末尾斜杠 |
-| `OMCPA_DEFAULT_LANGUAGE` | 未设置（跟随浏览器） | 为控制台设定全局默认语言：`zh`、`zh-Hant`、`en`、`ms` 或 `auto`；用户在浏览器内手动切换过语言后以用户选择为准 |
+| `OMCPA_DEFAULT_LANGUAGE` | 未设置（跟随浏览器） | 为控制台设定全局默认语言：支持任意已注册的控制台语言 ID（如 `zh`、`en` 等，完整清单见 [`LANGUAGES`](../../../web/src/i18n/language.ts)）或 `auto`（跟随浏览器）；用户在浏览器内手动切换过语言后以用户选择为准，填写无效值会在启动时报错并列出受支持的语言 ID |
 | `OMCPA_DATA_DIR` | `/data`（镜像）/ `./data`（二进制） | 保存 `oh-my-cpa.db` 的本地磁盘目录 |
 | `OMCPA_PUBLIC_URL` | 未设置 | 浏览器访问的完整来源地址；为 `https://` 时会话 Cookie 会带上 `Secure` 标记 |
 | `OMCPA_TRUSTED_PROXY_CIDRS` | 未设置 | 逗号分隔的受信任反向代理 CIDR，用于依据转发头识别客户端真实 IP 进行登录限流 |
 | `TZ` | 系统时区 | 服务器日历时区，详见[时区设置](../operate/time-zone.md) |
+
+## CPA 用量排行榜
+
+| 变量 | 默认值 | 用途 |
+| --- | --- | --- |
+| `OMCPA_RANKING_SERVICE_URL` | `https://ranking.router-for.ai` | 启动时读取的排行榜服务地址。未设置或留空均使用默认地址。公网地址须使用 HTTPS；回环地址和私有网络可使用 HTTP，此时直接连接，需在出站代理的排除列表中放行该地址。 |
+
+可在进程环境变量、原生部署的 `.env`，或 OMC 的 Compose `environment:`
+配置中设置。项目提供的 Compose 文件也会从 Compose 项目的 `.env` 传入该变量。
+修改后重启 OMC；容器部署需重新创建 OMC 容器。
+
+重启后，榜单会使用新地址。已有席位仍绑定原地址，地址不匹配时会暂停上报。
+如需加入新服务，在「参榜与同步管理」中重置本地绑定后重新参榜；
+如需保留原席位，恢复原地址即可。
 
 ## 网关连接
 
@@ -61,6 +75,7 @@ Docker 容器仅能读取其 Compose `environment:` 段显式传入的变量。�
 | `OMCPA_USAGE_BATCH_SIZE` | `1000` | 单次拉取记录上限（1–10000） |
 | `OMCPA_USAGE_RETENTION_DAYS` | `90` | 单条请求记录及详情保留天数，`0` 为永久保留；仪表盘聚合统计永久保留。可在 **OMC 设置 → 数据保留** 中热修改 |
 | `OMCPA_USAGE_INBOX_RETENTION_DAYS` | `7` | 已解码原始用量载荷在收件箱表中的保留天数，`0` 表示与请求记录同步 |
+| `OMCPA_ANALYTICS_CACHE` | `true` | 仪表盘、洞察与用量/遥测趋势接口的服务端内存缓存及条件 ETag（`304 Not Modified`）重验证开关；在 OMC 进程环境变量（容器部署需注入 `environment:`）中设为 `0` 或 `false`（亦接受 `off`、`no`、`disabled`）可立即关闭缓存并恢复 `Cache-Control: no-store` |
 
 ## 版本检查、更新器、字体与演示
 

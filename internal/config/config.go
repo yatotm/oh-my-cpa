@@ -174,6 +174,8 @@ type Config struct {
 	// families from (OMCPA_GOOGLE_FONTS_URL); a compatible mirror serves a deployment
 	// that cannot reach Google. Validated when the installer is built.
 	GoogleFontsURL string
+	// RankingServiceURL selects the ranking endpoint at startup (OMCPA_RANKING_SERVICE_URL).
+	RankingServiceURL string
 	// TrustedProxyCIDRs are the direct peer networks whose forwarding headers
 	// may be used for per-client login throttling. Empty means trust none.
 	TrustedProxyCIDRs []string
@@ -258,7 +260,7 @@ const DefaultLanguageEnv = "OMCPA_DEFAULT_LANGUAGE"
 // language menu lists them. The console's registry (web/src/i18n/language.ts) is the
 // source of truth; a test reads it so this list cannot drift out of it and reject a
 // language the console already reads.
-var ConsoleLanguages = []string{"zh", "zh-Hant", "en", "ms"}
+var ConsoleLanguages = []string{"zh", "zh-Hant", "en", "ms", "vi"}
 
 // loadDefaultLanguage returns the language the operator pinned, or "" when the console
 // follows each visitor's browser.
@@ -468,6 +470,7 @@ func Load() (Config, error) {
 		Release:           releaseConfig,
 		Updater:           updaterConfig,
 		GoogleFontsURL:    strings.TrimSpace(os.Getenv("OMCPA_GOOGLE_FONTS_URL")),
+		RankingServiceURL: strings.TrimSpace(os.Getenv("OMCPA_RANKING_SERVICE_URL")),
 		DefaultLanguage:   defaultLanguage,
 		CPA:               cpa,
 		IsDemoMode:        demoMode,

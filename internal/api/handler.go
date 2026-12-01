@@ -31,6 +31,7 @@ import (
 	"github.com/oh-my-cpa/oh-my-cpa/internal/domain"
 	"github.com/oh-my-cpa/oh-my-cpa/internal/exchangerate"
 	"github.com/oh-my-cpa/oh-my-cpa/internal/fontasset"
+	"github.com/oh-my-cpa/oh-my-cpa/internal/ranking"
 	"github.com/oh-my-cpa/oh-my-cpa/internal/repository"
 	"github.com/oh-my-cpa/oh-my-cpa/internal/security"
 	"github.com/oh-my-cpa/oh-my-cpa/internal/statecoord"
@@ -66,6 +67,7 @@ type Handler struct {
 	// pricing serves model prices and the OpenRouter sync; nil until SetPricing.
 	pricing       PricingManager
 	exchangeRates *exchangerate.Service
+	ranking       *ranking.Service
 	// release observes both products' published versions; nil until SetRelease. Nil
 	// means the page reports "not checked yet" rather than failing.
 	release ReleaseManager
@@ -108,6 +110,9 @@ type Handler struct {
 
 	siwcBindings siwcBindingStore
 
+	rankingAuditMu       sync.Mutex
+	rankingAdmittedReqID string
+
 	configMu       sync.Mutex
 	startTime      time.Time
 	limiter        *loginLimiter
@@ -116,7 +121,9 @@ type Handler struct {
 	quotaAutoRefresh quotaAutoRefreshState
 	// quotaReadGates paces the providers that rate-limit quota reads; see quota_read_gate.go.
 	quotaReadGates quotaReadGates
-	warmupRuntime  warmupRuntime
+	// claudeResetGrantsDelay overrides quota.DefaultClaudeResetGrantsDelay; tests set it to 0.
+	claudeResetGrantsDelay *time.Duration
+	warmupRuntime          warmupRuntime
 	// providerWrites serialises whole-list provider configuration writes; see
 	// management_provider_writes.go for why one global permit is required.
 	providerWrites providerWriteGate
@@ -137,6 +144,8 @@ type Handler struct {
 	refreshWaker func(string)
 	// githubRateLimitURL overrides GitHub's /rate_limit endpoint in tests; empty uses api.github.com.
 	githubRateLimitURL string
+	// analyticsCache caches sealed and sliding analytics segments/responses; see analytics_cache.go.
+	analyticsCache *analyticsCache
 }
 
 // now is the handler's view of the clock.
@@ -171,6 +180,7 @@ func NewHandler(cfg config.Config, repo *repository.Repository, cipher *appcrypt
 		providerWrites:   newProviderWriteGate(),
 		providerKeyMasks: newProviderKeyMaskCache(),
 		pluginIdentities: newPluginIdentityCache(),
+		analyticsCache:   newAnalyticsCache(),
 	}
 	if handler.logger == nil {
 		// A handler built without a logger - which several tests do - must still be able
@@ -291,6 +301,20 @@ func (h *Handler) routes() chi.Router {
 				v1.Get("/management/trends/quota", h.trendsQuota)
 				v1.Get("/management/trends/usage", h.trendsUsage)
 				v1.Get("/management/trends/telemetry", h.trendsTelemetry)
+				v1.Get("/management/ranking/status", h.getRankingStatus)
+				v1.Get("/management/ranking/leaderboard", h.getRankingLeaderboard)
+				v1.Get("/management/ranking/avatars/{id}", h.getRankingAvatarImage)
+				v1.Head("/management/ranking/avatars/{id}", h.headRankingAvatarImage)
+				v1.Get("/management/ranking/avatars/github/{user_id}", h.getRankingGitHubAvatar)
+				v1.Head("/management/ranking/avatars/github/{user_id}", h.headRankingGitHubAvatar)
+				v1.Get("/management/ranking/preview", h.previewRankingDay)
+				v1.Put("/management/ranking/settings", h.putRankingSettings)
+				v1.Post("/management/ranking/register/start", h.postRankingRegisterStart)
+				v1.Post("/management/ranking/register/complete", h.postRankingRegisterComplete)
+				v1.Delete("/management/ranking/register/pending", h.deleteRankingRegisterPending)
+				v1.Post("/management/ranking/sync", h.postRankingSync)
+				v1.Post("/management/ranking/withdraw", h.postRankingWithdraw)
+				v1.Post("/management/ranking/reset", h.postRankingReset)
 				v1.Get("/management/logs", h.managementLogs)
 				v1.Delete("/management/logs", h.clearManagementLogs)
 				v1.Get("/management/logs/status", h.managementLogsStatus)
@@ -1304,8 +1328,13 @@ func securityHeaders(next http.Handler) http.Handler {
 		writer.Header().Set("X-Frame-Options", "SAMEORIGIN")
 		writer.Header().Set("X-Robots-Tag", robotsTagValue)
 		writer.Header().Set("Permissions-Policy", "geolocation=(), camera=(), microphone=(), payment=()")
-		// The console reads Google Fonts' stylesheet for its CJK faces (web/src/theme/cjkFont.ts)
-		// and loads the faces, and a conversation export fetches them, from gstatic.
+		// Console responses send Content-Security-Policy-Report-Only strictly for browser
+		// diagnostics, not as an enforced security boundary. External HTTP(S) images (such as
+		// published plugin logos and OpenUI source/brand marks) load directly from the browser
+		// under Referrer-Policy: no-referrer without an OMC outbound image proxy; Google Fonts
+		// hosts cover the optional CJK stylesheet (web/src/theme/cjkFont.ts) and faces from
+		// gstatic. Enforced CSP is set on isolated/portable surfaces instead: frame-src on the
+		// console/plugin shells, sandbox on uploaded assets, present_html frames, and exported HTML.
 		writer.Header().Set("Content-Security-Policy-Report-Only", "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data: https://fonts.gstatic.com; img-src 'self' data: blob: http: https:; connect-src 'self' blob: https://fonts.googleapis.com https://fonts.gstatic.com; worker-src 'self' blob:; frame-ancestors 'self';")
 		if request.TLS != nil || strings.EqualFold(request.Header.Get("X-Forwarded-Proto"), "https") {
 			writer.Header().Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")

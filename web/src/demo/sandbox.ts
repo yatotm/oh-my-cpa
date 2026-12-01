@@ -56,7 +56,7 @@ import type {
   SaveProviderModelItem,
   SaveProviderPayload,
 } from '../types/providers';
-import type { QuotaOverviewResponse } from '../types/quota';
+import type { CodexResetCredit, CodexResetCreditsInfo, QuotaItem, QuotaOverviewResponse, QuotaOverviewSummary } from '../types/quota';
 import type {
   RoutingBoard,
   RoutingMember,
@@ -126,6 +126,18 @@ interface DemoAuditEntry {
   details?: Record<string, unknown>;
 }
 
+interface SandboxVerifiedCooldown {
+  verifiedAt: number;
+  reason?: string;
+  backoffLevel?: number;
+  // Offsets relative to baseline observed_at_ms stay invariant when the Cloudflare
+  // demo Worker rebases every *_at_ms timestamp forward by one delta per request.
+  deadlineOffsetMs?: number;
+  correlatedOffsetMs?: number;
+  untilAtMs?: number;
+  correlatedAtMs?: number;
+}
+
 export interface DemoSandboxState {
   version: number;
   revisionSeq: number;
@@ -186,9 +198,11 @@ export interface DemoSandboxState {
   };
   quota: {
     clearedCooldowns: Record<string, number>;
+    verifiedCooldowns?: Record<string, SandboxVerifiedCooldown>;
     refreshedAt: Record<string, number>;
     resetAt: Record<string, number>;
     redeemedCredits: Record<string, number>;
+    redeemedCreditIds?: Record<string, string[]>;
     warmupTasks?: WarmupTask[];
     warmupRunsAdded: WarmupRun[];
     warmupRunsClearedAtMs?: number;
@@ -237,7 +251,7 @@ function emptySandboxState(): DemoSandboxState {
     routing: { settingsOverrides: {}, memberOverrides: {} },
     plugins: { enabledOverrides: {}, deletedIds: [], installed: [], configs: {} },
     pricing: { modelOverrides: {}, channelModelOverrides: {}, dismissedCandidates: {}, channelOverrides: {} },
-    quota: { clearedCooldowns: {}, refreshedAt: {}, resetAt: {}, redeemedCredits: {}, warmupRunsAdded: [] },
+    quota: { clearedCooldowns: {}, verifiedCooldowns: {}, refreshedAt: {}, resetAt: {}, redeemedCredits: {}, redeemedCreditIds: {}, warmupRunsAdded: [] },
     customIcons: { created: [], updated: {}, deletedIds: [], dataUrls: {} },
     fonts: { deletedIds: [] },
     system: {},
@@ -248,6 +262,7 @@ function emptySandboxState(): DemoSandboxState {
 
 let memoryState: DemoSandboxState | null = null;
 const baselineCache = new Map<string, unknown>();
+let baselineCacheGeneration = 0;
 const oauthSessions = new Map<string, DemoOAuthSessionState>();
 const siwcSessions = new Map<string, DemoSiwcSessionState>();
 const listeners = new Set<() => void>();
@@ -368,6 +383,7 @@ export function countDemoSandboxChanges(state = loadState()): number {
   count += Object.keys(state.pricing.channelOverrides).length;
   if (state.pricing.syncIntervalHours !== undefined) count += 1;
   count += Object.keys(state.quota.clearedCooldowns).length;
+  count += Object.keys(state.quota.verifiedCooldowns ?? {}).length;
   count += Object.keys(state.quota.resetAt).length;
   count += Object.keys(state.quota.redeemedCredits).length;
   if (state.quota.warmupTasks) count += 1;
@@ -401,6 +417,7 @@ export function resetDemoSandbox(): void {
   oauthSessions.clear();
   siwcSessions.clear();
   baselineCache.clear();
+  baselineCacheGeneration += 1;
   clearDemoConversationStorage();
   if (hasLocalStorage()) {
     try {
@@ -455,6 +472,315 @@ function jsonResponse(data: unknown, status = 200): Response {
   });
 }
 
+function projectSandboxCodexResetCredits(
+  credits: CodexResetCreditsInfo,
+  redeemedCount: number,
+  redeemedIds: readonly string[],
+): { availableCount: number; applicableCount: number; remainingCredits?: CodexResetCredit[] } {
+  const nextCount = Math.max(0, credits.available_count - redeemedCount);
+  const applicableCount = Math.min(credits.applicable_available_count, nextCount);
+  if (!credits.credits) {
+    return { availableCount: nextCount, applicableCount };
+  }
+  const spentSet = new Set(redeemedIds.map((id) => id.trim()).filter(Boolean));
+  const orderedAvailable = credits.credits
+    .filter((credit) => !credit.status || credit.status.trim() === 'available')
+    .sort((a, b) => {
+      const expDiff = (a.expires_at_ms ?? Number.MAX_SAFE_INTEGER) - (b.expires_at_ms ?? Number.MAX_SAFE_INTEGER);
+      if (expDiff !== 0) return expDiff;
+      const grantDiff = (a.granted_at_ms ?? Number.MAX_SAFE_INTEGER) - (b.granted_at_ms ?? Number.MAX_SAFE_INTEGER);
+      if (grantDiff !== 0) return grantDiff;
+      const left = a.id.trim();
+      const right = b.id.trim();
+      return left < right ? -1 : left > right ? 1 : 0;
+    });
+  const withoutSpent = orderedAvailable.filter((credit) => !spentSet.has(credit.id.trim()));
+  const removedById = orderedAvailable.length - withoutSpent.length;
+  const extraUntargeted = Math.max(0, redeemedCount - removedById);
+  return {
+    availableCount: nextCount,
+    applicableCount,
+    remainingCredits: withoutSpent.slice(extraUntargeted),
+  };
+}
+
+function isForceCooldownReason(reason?: string): boolean {
+  return (reason ?? '').trim().toLowerCase() === 'force_cooldown';
+}
+
+function cooldownDeadlineMs(cooldown?: { recover_at_ms?: number; retry_at_ms?: number }): number | undefined {
+  if (!cooldown) return undefined;
+  let deadline: number | undefined;
+  if (typeof cooldown.recover_at_ms === 'number' && Number.isFinite(cooldown.recover_at_ms) && cooldown.recover_at_ms > 0) {
+    deadline = cooldown.recover_at_ms;
+  }
+  if (
+    typeof cooldown.retry_at_ms === 'number' &&
+    Number.isFinite(cooldown.retry_at_ms) &&
+    cooldown.retry_at_ms > 0 &&
+    (deadline === undefined || cooldown.retry_at_ms > deadline)
+  ) {
+    deadline = cooldown.retry_at_ms;
+  }
+  return deadline;
+}
+
+function sandboxQuotaAnchorMs(item: QuotaItem, quotas?: readonly QuotaItem[]): number | undefined {
+  if (typeof item.observed_at_ms === 'number' && Number.isFinite(item.observed_at_ms) && item.observed_at_ms > 0) {
+    return item.observed_at_ms;
+  }
+  const fallback = quotas?.find(
+    (entry) => typeof entry.observed_at_ms === 'number' && Number.isFinite(entry.observed_at_ms) && entry.observed_at_ms > 0,
+  );
+  return fallback?.observed_at_ms;
+}
+
+function captureSandboxVerifiedCooldown(item: QuotaItem | undefined, quotas?: readonly QuotaItem[]): SandboxVerifiedCooldown | null {
+  const active = item?.active_cooldown;
+  if (!item || !active?.is_active || isForceCooldownReason(active.reason)) return null;
+  const untilAtMs = cooldownDeadlineMs(active);
+  const correlatedAtMs =
+    typeof active.correlated_at_ms === 'number' && Number.isFinite(active.correlated_at_ms) && active.correlated_at_ms > 0
+      ? active.correlated_at_ms
+      : undefined;
+  if (untilAtMs === undefined && correlatedAtMs === undefined) return null;
+  const anchor = sandboxQuotaAnchorMs(item, quotas);
+  return {
+    verifiedAt: Date.now(),
+    ...(active.reason !== undefined ? { reason: active.reason } : {}),
+    ...(active.backoff_level !== undefined ? { backoffLevel: active.backoff_level } : {}),
+    ...(anchor !== undefined
+      ? {
+          ...(untilAtMs !== undefined ? { deadlineOffsetMs: untilAtMs - anchor } : {}),
+          ...(correlatedAtMs !== undefined ? { correlatedOffsetMs: correlatedAtMs - anchor } : {}),
+        }
+      : {
+          ...(untilAtMs !== undefined ? { untilAtMs } : {}),
+          ...(correlatedAtMs !== undefined ? { correlatedAtMs } : {}),
+        }),
+  };
+}
+
+function matchesVerifiedCooldown(
+  record: SandboxVerifiedCooldown | undefined,
+  item: QuotaItem,
+  quotas?: readonly QuotaItem[],
+): boolean {
+  const active = item.active_cooldown;
+  if (!record || !active?.is_active || isForceCooldownReason(active.reason)) return false;
+  if (record.reason !== undefined && active.reason !== record.reason) return false;
+  if (record.backoffLevel !== undefined && active.backoff_level !== record.backoffLevel) return false;
+  const untilAtMs = cooldownDeadlineMs(active);
+  const correlatedAtMs =
+    typeof active.correlated_at_ms === 'number' && Number.isFinite(active.correlated_at_ms) && active.correlated_at_ms > 0
+      ? active.correlated_at_ms
+      : undefined;
+  if (record.deadlineOffsetMs !== undefined || record.correlatedOffsetMs !== undefined) {
+    const anchor = sandboxQuotaAnchorMs(item, quotas);
+    if (anchor === undefined) return false;
+    if (record.deadlineOffsetMs !== undefined && (untilAtMs === undefined || untilAtMs - anchor !== record.deadlineOffsetMs)) {
+      return false;
+    }
+    if (
+      record.correlatedOffsetMs !== undefined &&
+      (correlatedAtMs === undefined || correlatedAtMs - anchor !== record.correlatedOffsetMs)
+    ) {
+      return false;
+    }
+    return true;
+  }
+  if (record.untilAtMs !== undefined) {
+    if (untilAtMs === undefined || untilAtMs !== record.untilAtMs) return false;
+    if (record.correlatedAtMs !== undefined && correlatedAtMs !== record.correlatedAtMs) {
+      return false;
+    }
+    return true;
+  }
+  return record.correlatedAtMs !== undefined && correlatedAtMs !== undefined && correlatedAtMs === record.correlatedAtMs;
+}
+
+const SANDBOX_AUTH_FAILURE_PATTERN =
+  /(?:^|[^a-z0-9_])(unauthorized|forbidden|invalid_api_key|invalid api key|authentication failed|auth failed|token expired|credential expired|401|403)(?:$|[^a-z0-9_])/i;
+
+function looksLikeSandboxAuthFailure(text: string): boolean {
+  return SANDBOX_AUTH_FAILURE_PATTERN.test(text);
+}
+
+function recomputeSandboxQuotaItem(item: QuotaItem): QuotaItem {
+  const next: QuotaItem = { ...item };
+  const hasActiveCooldown = Boolean(next.active_cooldown?.is_active);
+  if (hasActiveCooldown) {
+    next.status = 'cooldown';
+    next.quota_exceeded = true;
+    next.quota_reason = next.active_cooldown?.reason;
+    next.next_recover_at_ms = next.active_cooldown?.recover_at_ms;
+    next.next_retry_after_ms = next.active_cooldown?.retry_after_seconds != null
+      ? next.active_cooldown.retry_after_seconds * 1000
+      : undefined;
+    next.recommendation = {
+      status: 'cooldown',
+      priority: 'high',
+      action: 'clear_cooldown',
+      reason: next.active_cooldown?.reason || next.recommendation.reason,
+    };
+    return next;
+  }
+
+  next.quota_exceeded = false;
+  next.quota_reason = undefined;
+  next.next_recover_at_ms = undefined;
+  next.next_retry_after_ms = undefined;
+
+  if (next.disabled) {
+    next.status = 'idle';
+    next.recommendation = {
+      status: 'idle',
+      priority: 'none',
+      action: 'none',
+      reason: 'Credential is disabled',
+    };
+    return next;
+  }
+
+  if (next.error) {
+    if (looksLikeSandboxAuthFailure(next.error)) {
+      next.status = 'error';
+      next.recommendation = {
+        status: 'needs_reauth',
+        priority: 'critical',
+        action: 'reauth',
+        reason: 'Upstream authentication failed',
+      };
+      return next;
+    }
+    if (next.status !== 'stale') {
+      next.status = 'error';
+    }
+    next.recommendation = {
+      status: 'warning',
+      priority: 'medium',
+      action: 'refresh',
+      reason: 'Quota refresh failed; keeping last snapshot',
+    };
+    return next;
+  }
+
+  const remainingPercents = next.windows
+    .map((w) => w.remaining_percent)
+    .filter((value): value is number => typeof value === 'number' && Number.isFinite(value));
+
+  if (remainingPercents.length > 0) {
+    const minRemaining = Math.min(...remainingPercents);
+    const hasCredits = (next.reset_credits?.available_count ?? 0) > 0;
+    if (minRemaining <= 0) {
+      next.status = 'exhausted';
+      next.quota_exceeded = true;
+      next.quota_reason = 'quota_exhausted';
+      next.recommendation = hasCredits
+        ? { status: 'credits_available', priority: 'high', action: 'redeem_credit', reason: 'Quota exhausted; Codex reset credits available' }
+        : { status: 'exhausted', priority: 'medium', action: 'none', reason: 'Quota exhausted' };
+      return next;
+    }
+    if (minRemaining < 20) {
+      next.status = 'warning';
+      next.recommendation = hasCredits
+        ? { status: 'credits_available', priority: 'medium', action: 'redeem_credit', reason: 'Quota below 20%; Codex reset credits available' }
+        : { status: 'warning', priority: 'low', action: 'none', reason: 'Quota below 20%' };
+      return next;
+    }
+    next.status = 'healthy';
+    next.recommendation = {
+      status: 'healthy',
+      priority: 'none',
+      action: 'none',
+      reason: 'Quota healthy',
+    };
+    return next;
+  }
+
+  if (next.status === 'cooldown') {
+    next.status = 'idle';
+    next.recommendation = {
+      status: 'idle',
+      priority: 'none',
+      action: 'refresh',
+      reason: 'No live quota data yet',
+    };
+  }
+  return next;
+}
+
+function summarizeSandboxQuotas(quotas: QuotaItem[], nowMS: number): QuotaOverviewSummary {
+  let healthyCount = 0;
+  let warningCount = 0;
+  let exhaustedCount = 0;
+  let cooldownCount = 0;
+  let attentionCount = 0;
+  let soonestRecoveryMS: number | undefined;
+
+  const trackRecovery = (ts?: number) => {
+    if (ts != null && ts > nowMS && (soonestRecoveryMS === undefined || ts < soonestRecoveryMS)) {
+      soonestRecoveryMS = ts;
+    }
+  };
+
+  for (const item of quotas) {
+    if (item.active_cooldown?.is_active) {
+      trackRecovery(cooldownDeadlineMs(item.active_cooldown));
+    }
+    for (const modelCooldown of item.model_cooldowns ?? []) {
+      trackRecovery(cooldownDeadlineMs(modelCooldown));
+    }
+    for (const window of item.windows) {
+      trackRecovery(window.reset_at_ms);
+    }
+
+    const hasPartialCooldown = !item.disabled && (item.model_cooldowns?.length ?? 0) > 0;
+    switch (item.status) {
+      case 'healthy':
+        if (hasPartialCooldown) {
+          warningCount += 1;
+          attentionCount += 1;
+        } else {
+          healthyCount += 1;
+        }
+        break;
+      case 'idle':
+      case 'unpublished':
+        if (hasPartialCooldown) {
+          warningCount += 1;
+          attentionCount += 1;
+        }
+        break;
+      case 'warning':
+        warningCount += 1;
+        attentionCount += 1;
+        break;
+      case 'exhausted':
+        exhaustedCount += 1;
+        attentionCount += 1;
+        break;
+      case 'cooldown':
+        cooldownCount += 1;
+        attentionCount += 1;
+        break;
+      case 'error':
+        attentionCount += 1;
+        break;
+    }
+  }
+
+  return {
+    total_credentials: quotas.length,
+    healthy_count: healthyCount,
+    warning_count: warningCount,
+    exhausted_count: exhaustedCount,
+    cooldown_count: cooldownCount,
+    attention_count: attentionCount,
+    ...(soonestRecoveryMS !== undefined ? { soonest_recovery_ms: soonestRecoveryMS } : {}),
+  };
+}
+
 function errorResponse(error: string, code: string, status = 400): Response {
   return jsonResponse({ error, code }, status);
 }
@@ -465,11 +791,14 @@ async function ensureBaseline<T>(cacheKey: string, pathWithQuery: string, fetchB
   if (baselineCache.has(cacheKey)) {
     return structuredClone(baselineCache.get(cacheKey)) as T;
   }
+  const generation = baselineCacheGeneration;
   try {
     const res = await fetchBaseline(pathWithQuery, { method: 'GET' });
     if (!res.ok) return null;
     const data = (await res.json()) as T;
-    baselineCache.set(cacheKey, structuredClone(data));
+    if (generation === baselineCacheGeneration) {
+      baselineCache.set(cacheKey, structuredClone(data));
+    }
     return data;
   } catch {
     return null;
@@ -477,8 +806,11 @@ async function ensureBaseline<T>(cacheKey: string, pathWithQuery: string, fetchB
 }
 
 async function readBaselineJson<T>(cacheKey: string, res: Response): Promise<T> {
+  const generation = baselineCacheGeneration;
   const data = (await res.json()) as T;
-  baselineCache.set(cacheKey, structuredClone(data));
+  if (generation === baselineCacheGeneration) {
+    baselineCache.set(cacheKey, structuredClone(data));
+  }
   return data;
 }
 
@@ -2360,40 +2692,51 @@ export async function interceptDemoRequest(
           const auth = authByIndex.get(q.auth_index);
           const refreshedAt = state.quota.refreshedAt[q.auth_index];
           const clearedAt = state.quota.clearedCooldowns[q.auth_index];
+          const verifiedCooldown = state.quota.verifiedCooldowns?.[q.auth_index];
           const resetAt = state.quota.resetAt[q.auth_index];
           const redeemed = state.quota.redeemedCredits[q.auth_index] ?? 0;
-          let next = {
+          let next: QuotaItem = {
             ...q,
             disabled: auth ? auth.disabled : q.disabled,
             observed_at_ms: refreshedAt ? Math.max(q.observed_at_ms, refreshedAt) : q.observed_at_ms,
           };
+          let mutatedCooldownOrQuota = false;
           if (clearedAt) {
             next.active_cooldown = undefined;
             next.quota_exceeded = false;
+            mutatedCooldownOrQuota = true;
+          } else if (matchesVerifiedCooldown(verifiedCooldown, q, base.quotas)) {
+            next.active_cooldown = undefined;
+            next.quota_exceeded = false;
+            mutatedCooldownOrQuota = true;
           }
           if (resetAt) {
             next.windows = next.windows.map((w) => ({ ...w, used_percent: 0, remaining_percent: 100 }));
+            mutatedCooldownOrQuota = true;
           }
           if (redeemed > 0 && next.reset_credits) {
             next.windows = next.windows.map((w) => ({ ...w, used_percent: 0, remaining_percent: 100 }));
             next.active_cooldown = undefined;
             next.quota_exceeded = false;
-            const nextCount = Math.max(0, next.reset_credits.available_count - redeemed);
-            const nextCredits = next.reset_credits.credits
-              ? [...next.reset_credits.credits]
-                  .sort((a, b) => (a.expires_at_ms ?? Number.MAX_SAFE_INTEGER) - (b.expires_at_ms ?? Number.MAX_SAFE_INTEGER))
-                  .slice(redeemed)
-              : undefined;
+            mutatedCooldownOrQuota = true;
+            const projected = projectSandboxCodexResetCredits(
+              next.reset_credits,
+              redeemed,
+              state.quota.redeemedCreditIds?.[q.auth_index] ?? [],
+            );
             next.reset_credits = {
               ...next.reset_credits,
-              available_count: nextCount,
-              applicable_available_count: Math.min(next.reset_credits.applicable_available_count, nextCount),
-              ...(nextCredits !== undefined ? { credits: nextCredits } : {}),
+              available_count: projected.availableCount,
+              applicable_available_count: projected.applicableCount,
+              ...(projected.remainingCredits !== undefined ? { credits: projected.remainingCredits } : {}),
             };
+          }
+          if (mutatedCooldownOrQuota || next.disabled !== q.disabled) {
+            next = recomputeSandboxQuotaItem(next);
           }
           return next;
         });
-      return jsonResponse({ ...base, quotas });
+      return jsonResponse({ ...base, quotas, summary: summarizeSandboxQuotas(quotas, Date.now()), total: quotas.length });
     }
 
     if (pathname === '/management/quota/warmup/settings') {
@@ -2409,7 +2752,9 @@ export async function interceptDemoRequest(
       return jsonResponse({ ...base, tasks, runs });
     }
 
-    // Usage routing (apply cleared cooldowns so clearing cooldown on Quota/OAuth reflects live!)
+    // Usage routing (apply explicit cleared cooldowns; simulated live routing rests
+    // have no shared event identity with the captured quota baseline, so verify does
+    // not suppress them by deadline).
     if (pathname === '/usage/routing') {
       const res = await fetchBaseline(pathWithQuery, options);
       if (!res.ok) return res;
@@ -3159,12 +3504,46 @@ export async function interceptDemoRequest(
   }
 
   if (pathname === '/management/auth-files/verify' && method === 'POST') {
-    const body = parseJsonBody<{ name?: string }>(options);
+    const body = parseJsonBody<{ name?: string; auth_index?: string }>(options);
     const name = (body?.name ?? '').trim();
-    if (!name) return errorResponse('Missing credential name', 'invalid_request', 400);
-    const prev = state.authFiles.recoveredNames[name];
-    state.authFiles.recoveredNames[name] = { refreshedAt: prev?.refreshedAt ?? new Date().toISOString(), verified: true };
-    recordSandboxAudit(state, 'auth_file.verify', 'auth_file', name);
+    const authIndex = (body?.auth_index ?? '').trim();
+    if (!name && !authIndex) return errorResponse('Missing credential name', 'invalid_request', 400);
+    const [authBase, quotaBase] = await Promise.all([
+      ensureBaseline<ManagementAuthFilesResponse>('auth-files', '/management/auth-files', fetchBaseline),
+      ensureBaseline<QuotaOverviewResponse>('quota', '/management/quota', fetchBaseline),
+    ]);
+    // Discard stale completion if the sandbox was reset while awaiting baseline data.
+    if (loadState() !== state) return errorResponse('Sandbox was reset during verification', 'sandbox_reset', 409);
+    const matchTarget = (file: ManagementAuthFile) => {
+      if (name && file.name !== name) return false;
+      if (authIndex && file.auth_index !== authIndex) return false;
+      return true;
+    };
+    let matches: ManagementAuthFile[];
+    if (authBase === null) {
+      // Baseline read failed: only resolve an unambiguous sandbox-created credential
+      // locally, and return a temporary read error instead of a misleading 404.
+      matches = mergeAuthFiles({ files: [], total: 0 }, state).files.filter(matchTarget);
+      if (matches.length !== 1) {
+        return errorResponse('Credential list is temporarily unavailable', 'cpa_unavailable', 503);
+      }
+    } else {
+      matches = mergeAuthFiles(authBase, state).files.filter(matchTarget);
+      if (matches.length !== 1) return errorResponse('auth file not found', 'not_found', 404);
+    }
+    const resolved = matches[0];
+    if (resolved.runtime_only) return errorResponse('OAuth recovery target or provider is invalid', 'invalid_oauth_target', 400);
+    const prev = state.authFiles.recoveredNames[resolved.name];
+    state.authFiles.recoveredNames[resolved.name] = { refreshedAt: prev?.refreshedAt ?? new Date().toISOString(), verified: true };
+    if (resolved.auth_index) {
+      const quotaItem = quotaBase?.quotas.find((q) => q.auth_index === resolved.auth_index);
+      const captured = captureSandboxVerifiedCooldown(quotaItem, quotaBase?.quotas);
+      if (captured) {
+        state.quota.verifiedCooldowns = state.quota.verifiedCooldowns ?? {};
+        state.quota.verifiedCooldowns[resolved.auth_index] = captured;
+      }
+    }
+    recordSandboxAudit(state, 'auth_file.verify', 'auth_file', resolved.name);
     saveState(state);
     return jsonResponse({ status: 'ok', verified: true });
   }
@@ -3803,15 +4182,49 @@ export async function interceptDemoRequest(
   }
 
   if (pathname === '/management/quota/redeem-credit' && method === 'POST') {
-    const body = parseJsonBody<{ auth_index?: string }>(options);
+    const body = parseJsonBody<{ auth_index?: string; credit_id?: string }>(options);
     const authIndex = body?.auth_index ?? '';
-    state.quota.redeemedCredits[authIndex] = (state.quota.redeemedCredits[authIndex] ?? 0) + 1;
-    state.quota.clearedCooldowns[authIndex] = Date.now();
+    const requestedCreditId = body?.credit_id?.trim() ?? '';
     const base = await ensureBaseline<QuotaOverviewResponse>('quota', '/management/quota', fetchBaseline);
     const quota = base?.quotas.find((q) => q.auth_index === authIndex);
-    recordSandboxAudit(state, 'quota.redeem_credit', 'quota', authIndex);
+    const redeemedCount = state.quota.redeemedCredits[authIndex] ?? 0;
+    const spentIds = state.quota.redeemedCreditIds?.[authIndex] ?? [];
+    const projected = quota?.reset_credits
+      ? projectSandboxCodexResetCredits(quota.reset_credits, redeemedCount, spentIds)
+      : null;
+    const nowMS = Date.now();
+    const eligibleCredits = (projected?.remainingCredits ?? []).filter(
+      (credit) =>
+        credit.id.trim() !== '' &&
+        !(credit.expires_at_ms != null && Number.isFinite(credit.expires_at_ms) && credit.expires_at_ms > 0 && credit.expires_at_ms <= nowMS),
+    );
+    let chosenCreditId = '';
+    if (requestedCreditId) {
+      const matched = eligibleCredits.find((credit) => credit.id.trim() === requestedCreditId);
+      if (!matched) {
+        return errorResponse('Requested Codex reset credit is not available', 'reset_credit_not_available', 409);
+      }
+      chosenCreditId = matched.id.trim();
+    } else {
+      if (!projected || projected.availableCount <= 0) {
+        return errorResponse('No available Codex reset credit', 'reset_credit_unavailable', 409);
+      }
+      if (projected.remainingCredits !== undefined) {
+        if (eligibleCredits.length === 0) {
+          return errorResponse('No available Codex reset credit', 'reset_credit_unavailable', 409);
+        }
+        chosenCreditId = eligibleCredits[0].id.trim();
+      }
+    }
+    if (chosenCreditId) {
+      state.quota.redeemedCreditIds = state.quota.redeemedCreditIds ?? {};
+      state.quota.redeemedCreditIds[authIndex] = [...spentIds, chosenCreditId];
+    }
+    state.quota.redeemedCredits[authIndex] = redeemedCount + 1;
+    state.quota.clearedCooldowns[authIndex] = nowMS;
+    recordSandboxAudit(state, 'quota.redeem_credit', 'quota', authIndex, chosenCreditId ? { credit_id: chosenCreditId } : undefined);
     saveState(state);
-    return jsonResponse({ status: 'ok', quota, cooldown_cleared: true });
+    return jsonResponse({ status: 'ok', ...(chosenCreditId ? { credit_id: chosenCreditId } : {}), quota, cooldown_cleared: true });
   }
 
   if (pathname === '/management/quota/warmup/tasks' && method === 'POST') {

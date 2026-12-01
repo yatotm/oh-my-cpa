@@ -34,6 +34,7 @@ var knownPreferences = map[string]bool{
 	repository.PreferenceUsageEventsColumns:     true,
 	repository.PreferenceOAuthManagementView:    true,
 	repository.PreferenceProviderOrder:          true,
+	repository.PreferenceProviderListView:       true,
 	repository.PreferenceRoutingCardOrder:       true,
 	repository.PreferenceCredentialOrder:        true,
 	repository.PreferenceOAuthSectionOrder:      true,
@@ -51,7 +52,9 @@ var knownPreferences = map[string]bool{
 	repository.PreferenceFonts:                  true,
 	repository.PreferenceNavHidden:              true,
 	repository.PreferenceNavOrder:               true,
+	repository.PreferenceNavFolded:              true,
 	repository.PreferenceSidebarCollapsed:       true,
+	repository.PreferenceSidebarWidth:           true,
 	repository.PreferenceDrawerWidths:           true,
 	repository.PreferenceDashboardLayout:        true,
 	repository.PreferenceDashboardOrder:         true,
@@ -240,6 +243,13 @@ func (h *Handler) putPreference(writer http.ResponseWriter, request *http.Reques
 				writeError(writer, http.StatusBadRequest, "a model icon preference must be an object of strings")
 				return
 			}
+		}
+	}
+	if key == repository.PreferenceSidebarWidth {
+		var width *float64
+		if json.Unmarshal(body, &width) != nil || width == nil {
+			writeError(writer, http.StatusBadRequest, "the sidebar width preference must be a number")
+			return
 		}
 	}
 	if key == repository.PreferenceSidebarCollapsed {

@@ -7,15 +7,16 @@ import React from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Select } from '@/components/ui/select';
 import { Button } from '@/components/ui/button';
-import { AppstoreOutlined, ArrowDownOutlined, ArrowUpOutlined, HistoryOutlined, KeyOutlined, QuestionCircleOutlined, ReceiptOutlined, RightOutlined, SwapOutlined } from '../components/icons';
+import { AppstoreOutlined, ArrowDownOutlined, ArrowUpOutlined, HistoryOutlined, KeyOutlined, QuestionCircleOutlined, ReceiptOutlined, RightOutlined, SwapOutlined, TrophyOutlined } from '../components/icons';
 import { calendarPresetLabel } from '../components/common/timeRange/presetGroups';
 import { changeTrend, formatChange, formatCountBaseline } from '../types/insightsFormat';
 import { useComparisonTip } from '../hooks/useCompareWindowLabel';
 import { tipCard } from '../components/common/tipCard';
 import { PageHeader } from '../components/common/PageHeader';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useQueryClient } from '@tanstack/react-query';
 import dayjs from '../utils/time';
 import { api, ApiError } from '../api/client';
+import { DEFAULT_SWR_STALE_TIME_MS } from '../api/queryKeys';
 import { useT } from '../i18n';
 import { PRICING_QUERY_KEYS } from '../components/pricing/pricingQueries';
 import { usePreference } from '../hooks/usePreference';
@@ -39,7 +40,7 @@ import { TimeRangeControl } from '../components/dashboard/TimeRangeControl';
 import { RollingNumber, RollingNumberGroup } from '../components/dashboard/RollingNumber';
 import { TokenHeatmap, TOKEN_HEATMAP_QUERY_KEY } from '../components/dashboard/TokenHeatmap';
 import { RoutingPanel } from '../components/dashboard/routing/RoutingPanel';
-import { RoutingMapSkeleton } from '../components/dashboard/routing/RoutingMapSkeleton';
+import { RoutingPanelPlaceholder } from '../components/dashboard/routing/RoutingMapSkeleton';
 import {
   CredentialQuota,
   CREDENTIAL_FILES_QUERY_KEY,
@@ -62,8 +63,8 @@ import {
   dashboardWindowSwr,
   managementOverviewSwr,
 } from '../components/dashboard/dashboardQueries';
-import { invalidateSwrScopes, useSwrQuery } from '../performance/swrContract';
-import { preloadRegisteredRoute, useIsRouteActive, useTransitionNavigate } from '../performance/routeContract';
+import { defineSwrQuery, invalidateSwrScopes, useSwrQuery } from '../performance/swrContract';
+import { preloadRegisteredRoute, useIsRouteActive, useIsRoutePollingActive, useTransitionNavigate } from '../performance/routeContract';
 import {
   applyTail,
   DASHBOARD_COMPARISON_PREFERENCE,
@@ -97,7 +98,7 @@ import {
 import { LoadFailure, Notice, useToast } from '../components/feedback';
 import { EmptyState } from '../components/common/EmptyState';
 import { Panel } from '../components/common/Panel';
-import { LoadingRegion, Placeholder } from '../components/common/Placeholder';
+import { LoadingRegion } from '../components/common/Placeholder';
 import { ToolButton } from '../components/common/ToolButton';
 import '../components/dashboard/dashboard.css';
 import { Tooltip } from '../components/common/Tooltip';
@@ -182,20 +183,34 @@ const KpiDelta: React.FC<{
 
 let rememberedDashboardApiKey: string | undefined;
 
+const dashboardPricingAttentionSwr = defineSwrQuery({
+  scope: 'pricing-attention',
+  tags: ['pricing'],
+  staleTime: DEFAULT_SWR_STALE_TIME_MS,
+  silent: true,
+  key: (_params: void) => PRICING_QUERY_KEYS.attention,
+  fetcher: () => api.getPricingAttention(),
+});
+
+const dashboardClientKeysSwr = defineSwrQuery({
+  scope: 'management-client-keys',
+  staleTime: 60_000,
+  silent: true,
+  key: (_params: void) => ['management-client-keys'] as const,
+  fetcher: () => api.getClientAPIKeys(),
+});
+
 export const DashboardPage: React.FC = () => {
   useTimeZone();
   const t = useT();
   const isPhone = useIsPhoneViewport();
   const isRouteActive = useIsRouteActive();
+  const isPollingActive = useIsRoutePollingActive();
   const rawNavigate = useNavigate();
   const { navigateTo } = useTransitionNavigate(rawNavigate);
   const queryClient = useQueryClient();
 
-  const { data: pricingAttention } = useQuery({
-    queryKey: PRICING_QUERY_KEYS.attention,
-    queryFn: api.getPricingAttention,
-    staleTime: 60_000,
-  });
+  const { data: pricingAttention } = useSwrQuery(dashboardPricingAttentionSwr, undefined);
   const unpricedModels = pricingAttention?.unpriced?.length ?? 0;
   const { style: tokenStyle } = useTokenDisplayStyle();
   const { currency } = useDisplayCurrency();
@@ -246,11 +261,7 @@ export const DashboardPage: React.FC = () => {
     setLayoutDraft((draft) => (draft !== null ? null : draft));
   }, [isRouteActive]);
 
-  const keysQuery = useQuery({
-    queryKey: ['management-client-keys'],
-    queryFn: () => api.getClientAPIKeys(),
-    staleTime: 60_000,
-  });
+  const keysQuery = useSwrQuery(dashboardClientKeysSwr, undefined);
 
   const clientKeyOptions = React.useMemo(() => {
     return (keysQuery.data?.keys ?? [])
@@ -311,7 +322,7 @@ export const DashboardPage: React.FC = () => {
     },
   );
 
-  const tailEnabled = rangeReady && sliding && Boolean(full) && !isPlaceholderData;
+  const tailEnabled = isPollingActive && rangeReady && sliding && Boolean(full) && !isPlaceholderData;
   const tailBusyRef = React.useRef(false);
   const { revision: tailRevision, notifySettled: notifyTailSettled } = useLiveRevision({
     isEnabled: tailEnabled,
@@ -328,9 +339,13 @@ export const DashboardPage: React.FC = () => {
   const refetchTail = tailQuery.refetch;
   const lastTailRevisionRef = React.useRef(tailRevision);
   React.useEffect(() => {
+    if (!tailEnabled) {
+      lastTailRevisionRef.current = tailRevision;
+      return;
+    }
     if (tailRevision === lastTailRevisionRef.current) return;
     lastTailRevisionRef.current = tailRevision;
-    if (tailEnabled) void refetchTail();
+    void refetchTail();
   }, [tailRevision, tailEnabled, refetchTail]);
 
   React.useEffect(() => {
@@ -376,12 +391,12 @@ export const DashboardPage: React.FC = () => {
 
   const healRef = React.useRef(0);
   React.useEffect(() => {
-    if (!merged?.broken) return;
+    if (!isPollingActive || !merged?.broken) return;
     const now = Date.now();
     if (now - healRef.current < 3000) return;
     healRef.current = now;
     void refetch();
-  }, [merged?.broken, refetch]);
+  }, [isPollingActive, merged?.broken, refetch]);
 
   const arrangeActions = (
     <>
@@ -448,6 +463,13 @@ export const DashboardPage: React.FC = () => {
               disabled={!canDrillDown}
             />
             <ToolButton
+              icon={<TrophyOutlined />}
+              label={t('nav.ranking')}
+              onMouseEnter={() => preloadRegisteredRoute('/ranking')}
+              onFocus={() => preloadRegisteredRoute('/ranking')}
+              onClick={() => navigateTo('/ranking')}
+            />
+            <ToolButton
               icon={<AppstoreOutlined />}
               label={t('dash.layout.arrange')}
               onMouseEnter={preloadDashboardBoardEditor}
@@ -492,6 +514,14 @@ export const DashboardPage: React.FC = () => {
             onFocus={() => preloadRegisteredRoute('/usage/events')}
             onClick={handleDrillDown}
             disabled={!canDrillDown}
+          />
+          <ToolButton
+            icon={<TrophyOutlined />}
+            label={t('nav.ranking')}
+            onMouseEnter={() => preloadRegisteredRoute('/ranking')}
+            onFocus={() => preloadRegisteredRoute('/ranking')}
+            onClick={() => navigateTo('/ranking')}
+            data-testid="dashboard-open-ranking"
           />
           <ToolButton
             icon={<AppstoreOutlined />}
@@ -780,15 +810,7 @@ export const DashboardPage: React.FC = () => {
           <DeferredPanel
             priority="p1"
             immediate={isArranging}
-            fallback={(
-              <Panel className="dashboard-tile">
-                <div className="dash-skeleton-tile-head" aria-hidden="true">
-                  <Placeholder width={88} className="placeholder-line is-meta" />
-                  <Placeholder width={56} className="placeholder-line is-meta" />
-                </div>
-                <RoutingMapSkeleton className="tile-placeholder-spark" />
-              </Panel>
-            )}
+            fallback={<RoutingPanelPlaceholder />}
           >
             <RoutingPanel />
           </DeferredPanel>

@@ -2,6 +2,7 @@ package quota
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"regexp"
@@ -90,6 +91,15 @@ type RawClaudeProfileResponse struct {
 	Organization *RawClaudeProfileOrg     `json:"organization"`
 }
 
+// Sanitized status codes for supplementary Claude reset-grants read failures.
+// They distinguish a refusal or upstream failure from an account with zero grants.
+const (
+	ClaudeResetGrantsErrorRateLimited    = "rate_limited"
+	ClaudeResetGrantsErrorAuth           = "auth_error"
+	ClaudeResetGrantsErrorUpstream       = "upstream_error"
+	ClaudeResetGrantsErrorInvalidPayload = "invalid_payload"
+)
+
 // ClaudeResetGrant is one Anthropic rate-limit reset grant, display-only. OMC
 // lists grants beside the Claude quota; claiming one spends an entitlement
 // and is deliberately not implemented.
@@ -160,11 +170,13 @@ func ParseClaudeResetGrants(raw []byte) []ClaudeResetGrant {
 		}
 		var endsAtMS *int64
 		if rawGrant.EndsAt != nil {
-			parsed, ok := parseGrantInstant(*rawGrant.EndsAt)
-			if !ok {
-				return nil
+			if trimmed := strings.TrimSpace(*rawGrant.EndsAt); trimmed != "" {
+				parsed, ok := parseGrantInstant(trimmed)
+				if !ok {
+					return nil
+				}
+				endsAtMS = &parsed
 			}
-			endsAtMS = &parsed
 		}
 		// A grant that names a window this parser does not know is not partly
 		// described by the windows it does know: a launch grant for one model's
@@ -455,33 +467,86 @@ func ParseClaudeBalances(raw []byte) []QuotaBalance {
 //  4. Everything else (malformed JSON, inactive orgs without personal flags,
 //     or free tiers) falls back to Free.
 func ParseClaudeProfile(raw []byte) *QuotaPlan {
-	var profile RawClaudeProfileResponse
-	if err := json.Unmarshal(raw, &profile); err != nil {
+	plan, err := parseClaudeProfile(raw)
+	if err != nil || plan == nil {
 		return claudeFreePlan()
+	}
+	return plan
+}
+
+type rawClaudeProfileStrictAccount struct {
+	HasClaudeMax *bool `json:"has_claude_max"`
+	HasClaudePro *bool `json:"has_claude_pro"`
+}
+
+type rawClaudeProfileStrictResponse struct {
+	Account      *rawClaudeProfileStrictAccount `json:"account"`
+	Organization *RawClaudeProfileOrg           `json:"organization"`
+}
+
+// parseClaudeProfile decodes /api/oauth/profile strictly so a live refresh can
+// distinguish a valid Free account payload from a malformed or empty HTTP 200
+// response and avoid overwriting or caching a valid subscription plan on errors.
+func parseClaudeProfile(raw []byte) (*QuotaPlan, error) {
+	var object map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &object); err != nil {
+		return nil, err
+	}
+	if object == nil {
+		return nil, errors.New("claude profile payload is not a JSON object")
+	}
+	var strict rawClaudeProfileStrictResponse
+	if err := json.Unmarshal(raw, &strict); err != nil {
+		return nil, err
+	}
+	var account *RawClaudeProfileAccount
+	if strict.Account != nil {
+		account = &RawClaudeProfileAccount{
+			HasClaudeMax: strict.Account.HasClaudeMax != nil && *strict.Account.HasClaudeMax,
+			HasClaudePro: strict.Account.HasClaudePro != nil && *strict.Account.HasClaudePro,
+		}
 	}
 
 	var activeOrg *RawClaudeProfileOrg
-	if profile.Organization != nil && !isClaudeOrgSubscriptionInactive(profile.Organization.SubscriptionStatus) {
-		activeOrg = profile.Organization
+	if strict.Organization != nil && !isClaudeOrgSubscriptionInactive(strict.Organization.SubscriptionStatus) {
+		activeOrg = strict.Organization
 	}
 
 	if activeOrg != nil {
 		if plan := resolveClaudeOrgPlan(activeOrg); plan != nil {
-			return plan
+			return plan, nil
 		}
 	}
 
-	if plan := resolveClaudeConsumerPlan(profile.Account, activeOrg); plan != nil {
-		return plan
+	if plan := resolveClaudeConsumerPlan(account, activeOrg); plan != nil {
+		return plan, nil
 	}
 
 	if activeOrg != nil {
 		if plan := resolveClaudeUnknownTierFallback(activeOrg); plan != nil {
-			return plan
+			return plan, nil
 		}
 	}
 
-	return claudeFreePlan()
+	if hasExplicitClaudeFreeEvidence(strict.Account, strict.Organization) {
+		return claudeFreePlan(), nil
+	}
+	return nil, errors.New("claude profile payload has no subscription evidence")
+}
+
+func hasExplicitClaudeFreeEvidence(account *rawClaudeProfileStrictAccount, org *RawClaudeProfileOrg) bool {
+	if account != nil && account.HasClaudePro != nil && account.HasClaudeMax != nil {
+		return true
+	}
+	if org != nil {
+		if isClaudeOrgSubscriptionInactive(org.SubscriptionStatus) {
+			return true
+		}
+		if strings.EqualFold(strings.TrimSpace(org.RateLimitTier), "default_claude_ai") {
+			return true
+		}
+	}
+	return false
 }
 
 func claudeFreePlan() *QuotaPlan {

@@ -1,4 +1,16 @@
-import { renewalDetail, renewalKind, renewalLabel, renewalTone } from '../../src/components/authFiles/credentialRecovery.ts';
+import { ApiError } from '../../src/api/client.ts';
+import {
+  isVerificationNotApplied,
+  renewalDetail,
+  renewalKind,
+  renewalLabel,
+  renewalTone,
+  VERIFICATION_OUTCOME_MESSAGES,
+  VERIFICATION_OUTCOME_TONES,
+  VERIFICATION_OUTCOMES,
+  verificationOutcomeFromError,
+  verificationOutcomeFromResult,
+} from '../../src/components/authFiles/credentialRecovery.ts';
 import { buildCredentialQuotaBoard, resolveCredentialQuotaStatusDetail } from '../../src/components/dashboard/credentialQuotaLogic.ts';
 import assert from 'node:assert/strict';
 import { test } from 'vitest';
@@ -27,7 +39,17 @@ import { orderQuotaWindows, quotaWindowFullName, quotaWindowGroupKey, quotaWindo
 import { applyKeyOrder, moveKey, parseGroupedOrder, parseRankOrder, rankedKeys, ranksOf } from '../../src/types/displayOrder.ts';
 import { credentialStatusOf, compareSections, quotaCellsOf, quotaDetailWindowFullName, quotaDetailWindowName, quotaLinesOf, quotaReadingLabels, quotaReadingName, packQuotaLines, sortByQuotaColumn, isListQuotaFamilyExcluded, buildCredentialSections, orderBySection, providersInSectionOrder } from '../../src/pages/oauthManagement/credentialSections.ts';
 import type { QuotaWindow } from '../../src/types/quota.ts';
-import { formatShortDateTime, isUnusedFullCodexFiveHourWindow, quotaPlanLabel, quotaResetCountdown, quotaResetText, resetAccuracyMarker } from '../../src/pages/quota/quotaFormat.ts';
+import {
+  claudeResetGrantTotalLeft,
+  formatResetReadError,
+  formatShortDateTime,
+  isUnusedFullCodexFiveHourWindow,
+  orderClaudeResetGrants,
+  quotaPlanLabel,
+  quotaResetCountdown,
+  quotaResetText,
+  resetAccuracyMarker,
+} from '../../src/pages/quota/quotaFormat.ts';
 import { matchesStatusFilter } from '../../src/components/authFiles/authFileLogic.ts';
 import { healthBucketOf, healthCounts, matchesHealthLens, parseHealthLens, providerSummaries } from '../../src/pages/oauthManagement/fleetPresentation.ts';
 import { siwcBadgeState } from '../../src/components/authFiles/siwcBadge.ts';
@@ -883,6 +905,28 @@ test('an unresolved refresh has specific guidance without changing independent e
   }
 });
 
+test('verification outcomes classify 409 verification_not_applied separately from plain failure', () => {
+  assert.deepEqual(VERIFICATION_OUTCOMES, ['verified', 'unconfirmed', 'verification_not_applied', 'failed']);
+  assert.equal(verificationOutcomeFromResult({ verified: true }), 'verified');
+  assert.equal(verificationOutcomeFromResult({ verified: false }), 'unconfirmed');
+
+  const notApplied = new ApiError('not applied', 409, { code: 'verification_not_applied' });
+  const genericConflict = new ApiError('conflict', 409, { code: 'cpa_unavailable' });
+  const transportError = new Error('network down');
+
+  assert.equal(verificationOutcomeFromError(notApplied), 'verification_not_applied');
+  assert.equal(verificationOutcomeFromError(genericConflict), 'failed');
+  assert.equal(verificationOutcomeFromError(transportError), 'failed');
+
+  assert.equal(isVerificationNotApplied('verification_not_applied'), true);
+  assert.equal(isVerificationNotApplied('failed'), false);
+  assert.equal(isVerificationNotApplied(null), false);
+
+  assert.equal(VERIFICATION_OUTCOME_MESSAGES.verification_not_applied, 'recovery.verify_not_applied');
+  assert.equal(VERIFICATION_OUTCOME_TONES.verification_not_applied, 'warning');
+  assert.equal(VERIFICATION_OUTCOME_TONES.failed, 'error');
+});
+
 test('a section keeps one plan shape together, richest first, unread last', () => {
   const group = (name: string, hours: number): QuotaWindow => ({ id: `ag_${name}_${hours}`, label: `${name} · ${hours}h`, scope: 'group', period_hours: hours, remaining_percent: 90 });
   const pro = (name: string) => quotaRecord(name, [group('Gemini Models', 5), group('Gemini Models', 168), group('Claude and GPT models', 5), group('Claude and GPT models', 168), group('Gemini 4 Argon', 168)]);
@@ -1160,4 +1204,66 @@ test('workspaceProviderOptions uses PRIMARY_CREDENTIAL_PROVIDERS including copil
   assert.equal(projection.records[0].displayProvider, 'copilot');
   assert.equal(providerDisplayName(projection.records[0].displayProvider), 'GitHub Copilot');
   assert.equal(projection.records[0].authorizationProviderId, 'copilot');
+});
+
+test('Claude reset grants ordering, totals, error formatting, and workspace observation detection', () => {
+  const nowMS = 1_750_000_000_000;
+  const grants = [
+    { id: 'grant-undated-b', label: 'Bonus B', resets_total: 1, resets_left: 1 },
+    { id: 'grant-expired', label: 'Expired', resets_total: 2, resets_left: 1, ends_at_ms: nowMS - 1_000 },
+    { id: 'grant-at-now', label: 'Ended', resets_total: 2, resets_left: 1, ends_at_ms: nowMS },
+    { id: 'grant-later', label: 'Monthly', resets_total: 3, resets_left: 2, ends_at_ms: 2_000_000_000_000 },
+    { id: 'grant-spent', label: 'Spent', resets_total: 2, resets_left: 0, ends_at_ms: 1_900_000_000_000 },
+    { id: 'grant-soonest', label: 'Weekly', resets_total: 2, resets_left: 1, ends_at_ms: 1_800_000_000_000 },
+    { id: 'grant-undated-a', label: 'Bonus A', resets_total: 1, resets_left: 1 },
+  ];
+  const ordered = orderClaudeResetGrants(grants, nowMS);
+  assert.deepEqual(ordered.map((grant) => grant.id), ['grant-soonest', 'grant-later', 'grant-undated-a', 'grant-undated-b']);
+  assert.equal(claudeResetGrantTotalLeft(grants, nowMS), 5);
+  assert.equal(claudeResetGrantTotalLeft([{ id: 'expired', resets_total: 1, resets_left: 1, ends_at_ms: nowMS - 1 }], nowMS), 0);
+  assert.equal(claudeResetGrantTotalLeft([{ id: 'spent', resets_total: 1, resets_left: 0 }], nowMS), 0);
+
+  const en = makeT('en');
+  assert.equal(formatResetReadError('rate_limited', en), 'Upstream rate limited; reset info will retry shortly');
+  assert.equal(formatResetReadError('auth_error', en), 'Authorization failed while reading reset info');
+  assert.equal(formatResetReadError('upstream_error', en), 'Could not load reset info from upstream');
+  assert.equal(formatResetReadError('invalid_payload', en), 'Upstream returned an unexpected reset info payload');
+  assert.equal(formatResetReadError('HTTP 403', en), 'Could not load reset info (HTTP 403)');
+  assert.equal(formatResetReadError('   ', en), null);
+
+  // Claude credentials carrying reset grants or a reset-grants error count as observed without enabling Codex redemption.
+  const claudeFile = file({ name: 'claude-pro.json', auth_index: 'idx-claude', type: 'claude', provider: 'claude' });
+  const withoutGrants = buildOAuthWorkspaceProjection(
+    [claudeFile],
+    [quota({ auth_index: 'idx-claude', provider: 'claude', status: 'unpublished', windows: [] })],
+    choices,
+  );
+  assert.equal(withoutGrants.records[0].isQuotaObserved, false);
+
+  const withGrants = buildOAuthWorkspaceProjection(
+    [claudeFile],
+    [quota({
+      auth_index: 'idx-claude',
+      provider: 'claude',
+      status: 'unpublished',
+      windows: [],
+      reset_grants: [{ id: 'g-1', label: 'Weekly', resets_total: 2, resets_left: 2 }],
+    })],
+    choices,
+  );
+  assert.equal(withGrants.records[0].isQuotaObserved, true);
+  assert.equal(withGrants.records[0].canRedeemCredit, false);
+
+  const withError = buildOAuthWorkspaceProjection(
+    [claudeFile],
+    [quota({
+      auth_index: 'idx-claude',
+      provider: 'claude',
+      status: 'unpublished',
+      windows: [],
+      reset_grants_error: 'rate_limited',
+    })],
+    choices,
+  );
+  assert.equal(withError.records[0].isQuotaObserved, true);
 });

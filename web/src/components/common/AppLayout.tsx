@@ -1,8 +1,10 @@
 import React from 'react';
 import { clsx } from 'clsx';
 import { Sheet, SheetBody, SheetContent } from '@/components/ui/sheet';
+import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from '@/components/ui/collapsible';
 import { Button } from '@/components/ui/button';
 import {
+  DownOutlined,
   MenuFoldOutlined,
   MenuUnfoldOutlined,
   RightOutlined,
@@ -18,7 +20,7 @@ import { CpaManagementDisabled } from './CpaManagementDisabled';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { api } from '../../api/client';
 import { BrandArtwork } from './BrandArtwork';
-import { FlaggedMark } from './AttentionDot';
+import { AttentionDot, FlaggedMark } from './AttentionDot';
 import { OverlayScrollArea } from './OverlayScrollArea';
 import { useT } from '../../i18n';
 import { PricingEditorProvider } from '../pricing/PricingEditorContext';
@@ -36,12 +38,26 @@ import { useTimeZone } from '../../utils/TimeZoneProvider';
 import { collectPluginPages, PLUGIN_PAGE_ROUTE_PREFIX } from '../plugins/pluginPages';
 import { clearMirroredCPAMCCredential } from '../plugins/pluginHostCredential';
 import { buildNavGroups } from './navigation';
-import { navEntryLabel, type NavEntry } from '../../types/sidebarNav';
+import {
+  DEFAULT_FOLDED_NAV,
+  NAV_FOLDED_PREFERENCE,
+  navEntryLabel,
+  parseFoldedNavGroups,
+  parseSiderWidth,
+  setNavGroupFolded,
+  SIDER_COLLAPSED_WIDTH,
+  SIDER_WIDTH,
+  SIDER_WIDTH_PREFERENCE,
+  type NavEntry,
+  type NavGroup,
+} from '../../types/sidebarNav';
 import { usePreference } from '../../hooks/usePreference';
 import { useNavLayout } from '../../hooks/useNavLayout';
 import { usePendingUpdates } from '../../hooks/useUpdateNotice';
 import { Tooltip } from './Tooltip';
 import { NavSelectionHighlight } from './NavSelectionHighlight';
+import { CollapsedNavGroups } from './CollapsedNavGroups';
+import { PanelResizeHandle } from './PanelResizeHandle';
 import {
   clearReloadRecoveryState,
   consumeScrollSnapshot,
@@ -77,7 +93,8 @@ function routeViewKey(pathname: string): string {
  * The entry's icon with the update dot on its corner.
  *
  * The dot rides the icon rather than the label because the icon is the one part of an entry
- * all three renderings keep: the expanded rail, the collapsed rail and the phone sheet.
+ * all three renderings keep: the expanded rail, the collapsed rail and the phone sheet. A folded
+ * group has no rows to carry it, so its heading - or its mark on the collapsed rail - does.
  */
 function flagIcon(icon: React.ReactNode): React.ReactNode {
   return <FlaggedMark testId="nav-update-dot">{icon}</FlaggedMark>;
@@ -273,6 +290,8 @@ export const AppLayout: React.FC = () => {
     // A toggle derived from the fallback must not overwrite a stored choice still being read.
     if (sidebarPreference.loaded) void sidebarPreference.set(next);
   };
+  const siderWidthPreference = usePreference<number>(SIDER_WIDTH_PREFERENCE, SIDER_WIDTH.default, parseSiderWidth);
+  const siderRef = React.useRef<HTMLElement>(null);
   const [isMobile, setIsMobile] = React.useState(isNarrowViewport);
   const [isMobileNavOpen, setIsMobileNavOpen] = React.useState(false);
 
@@ -584,6 +603,25 @@ export const AppLayout: React.FC = () => {
 
   const goToDashboard = () => navigateToKey('/dashboard');
 
+  // Which groups are folded is the operator's, per account. Arriving on a page in a folded group -
+  // by a link, the address bar or the collapsed rail's flyout - opens that group once so the rail
+  // shows where they are; folding it again afterwards holds until they go somewhere else.
+  const foldPreference = usePreference<readonly string[]>(NAV_FOLDED_PREFERENCE, DEFAULT_FOLDED_NAV, parseFoldedNavGroups);
+  const foldedGroups = foldPreference.value;
+  const setFoldedGroups = foldPreference.set;
+  const foldedSet = React.useMemo(() => new Set(foldedGroups), [foldedGroups]);
+  const setGroupFolded = (groupKey: string, isFolded: boolean) => {
+    if (!foldPreference.loaded || foldedSet.has(groupKey) === isFolded) return;
+    void setFoldedGroups(setNavGroupFolded(foldedGroups, groupKey, isFolded));
+  };
+  const unfoldedForKeyRef = React.useRef<string | null>(null);
+  React.useEffect(() => {
+    if (!foldPreference.loaded || unfoldedForKeyRef.current === selectedKey) return;
+    unfoldedForKeyRef.current = selectedKey;
+    const group = visibleNavGroups.find((candidate) => candidate.items.some((entry) => entry.key === selectedKey));
+    if (group && foldedGroups.includes(group.key)) void setFoldedGroups(setNavGroupFolded(foldedGroups, group.key, false));
+  }, [foldPreference.loaded, selectedKey, visibleNavGroups, foldedGroups, setFoldedGroups]);
+
   React.useEffect(() => {
     if (isMobile) return undefined;
     return consoleRouteRegistry.scheduleIdlePrewarm(location.pathname);
@@ -596,9 +634,17 @@ export const AppLayout: React.FC = () => {
   };
 
   const selectedGroupKey = visibleNavGroups.find((group) => group.items.some((entry) => entry.key === menuSelectedKey))?.key ?? null;
+  const flaggedGroups = React.useMemo(
+    () => new Set(visibleNavGroups.filter((group) => group.items.some((entry) => pendingUpdateRoutes.has(entry.key))).map((group) => group.key)),
+    [visibleNavGroups, pendingUpdateRoutes],
+  );
+  // A page in a folded group has no row: the collapsed rail marks the group's own mark instead, and
+  // the open rail marks nothing, its heading saying the page is inside.
+  const isSelectedFolded = selectedGroupKey !== null && foldedSet.has(selectedGroupKey);
+  const highlightKey = !isSelectedFolded ? menuSelectedKey : isCollapsedRail ? `group:${selectedGroupKey}` : '';
   const navLayoutKey = [
     isCollapsedRail ? 'collapsed' : 'expanded',
-    ...visibleNavGroups.map((group) => `${group.key}:${group.items.map((entry) => entry.key).join(',')}`),
+    ...visibleNavGroups.map((group) => `${group.key}:${foldedSet.has(group.key) ? '' : group.items.map((entry) => entry.key).join(',')}`),
   ].join('|');
 
   const renderNavItem = (entry: NavEntry) => {
@@ -636,29 +682,85 @@ export const AppLayout: React.FC = () => {
     );
   };
 
-  const menu = (
-    <NavSelectionHighlight selectedKey={menuSelectedKey} groupKey={selectedGroupKey} layoutKey={navLayoutKey}>
-      <nav
-        aria-label={t('header.nav_sheet')}
-        className="app-menu"
-        onMouseOver={preloadMenuTarget}
-        onFocus={preloadMenuTarget}
-        onTouchStart={preloadMenuTarget}
+  // The collapsed rail's flyout lists a folded group's pages with their names, whatever the rail's state.
+  const renderFlyoutEntries = (entries: readonly NavEntry[]) => entries.map((entry) => {
+    const isSelected = entry.key === menuSelectedKey;
+    const isFlagged = pendingUpdateRoutes.has(entry.key);
+    const label = navEntryLabel(entry, t);
+    return (
+      <button
+        key={entry.key}
+        type="button"
+        data-route-path={entry.key}
+        aria-current={isSelected ? 'page' : undefined}
+        className={clsx('app-menu-item', isSelected && 'app-menu-item-selected')}
+        onClick={() => navigateToKey(entry.key)}
       >
-        {isCollapsedRail
-          ? visibleNavGroups.flatMap((group) => group.items).map(renderNavItem)
-          : visibleNavGroups.map((group) => (
-              <div key={group.key} className="app-menu-group" role="group" aria-labelledby={`nav-group-${group.key}`}>
-                <div id={`nav-group-${group.key}`} className="app-menu-group-title">
-                  {t(group.labelKey)}
-                </div>
-                <div className="app-menu-group-list">
-                  {group.items.map(renderNavItem)}
-                </div>
-              </div>
-            ))}
-      </nav>
-    </NavSelectionHighlight>
+        <span className="app-menu-item-icon" aria-hidden="true">{isFlagged ? flagIcon(entry.icon) : entry.icon}</span>
+        <span className="app-menu-item-label">
+          {label}
+          {isFlagged && <span className="sr-only"> ({t('nav.update_available')})</span>}
+        </span>
+      </button>
+    );
+  });
+
+  const renderGroup = (group: NavGroup) => {
+    const isFolded = foldedSet.has(group.key);
+    const isFlagged = isFolded && flaggedGroups.has(group.key);
+    return (
+      <Collapsible
+        key={group.key}
+        className="app-menu-group"
+        open={!isFolded}
+        onOpenChange={(open) => setGroupFolded(group.key, !open)}
+      >
+        <CollapsibleTrigger
+          className="app-menu-group-title"
+          data-nav-group={group.key}
+          data-has-current={group.key === selectedGroupKey ? '' : undefined}
+        >
+          <span id={`nav-group-${group.key}`} className="app-menu-group-name">{t(group.labelKey)}</span>
+          <DownOutlined className="app-menu-group-chevron" aria-hidden="true" />
+          {isFlagged && (
+            <span className="app-menu-group-dot" data-testid="nav-update-dot">
+              <AttentionDot />
+              <span className="sr-only"> ({t('nav.update_available')})</span>
+            </span>
+          )}
+        </CollapsibleTrigger>
+        <CollapsiblePanel className="app-menu-group-list" role="group" aria-labelledby={`nav-group-${group.key}`}>
+          {group.items.map(renderNavItem)}
+        </CollapsiblePanel>
+      </Collapsible>
+    );
+  };
+
+  const navTargets = {
+    onMouseOver: preloadMenuTarget,
+    onFocus: preloadMenuTarget,
+    onTouchStart: preloadMenuTarget,
+  };
+
+  const menu = (
+    <nav aria-label={t('header.nav_sheet')} className="app-menu-nav" {...navTargets}>
+      <OverlayScrollArea className="app-sider-scroll" viewportClassName="app-sider-viewport">
+        <NavSelectionHighlight selectedKey={highlightKey} groupKey={selectedGroupKey} layoutKey={navLayoutKey}>
+          <div className="app-menu">
+            {isCollapsedRail ? (
+              <CollapsedNavGroups
+                groups={visibleNavGroups}
+                folded={foldedSet}
+                currentGroupKey={selectedGroupKey}
+                flaggedGroups={flaggedGroups}
+                renderIcon={renderNavItem}
+                renderEntries={renderFlyoutEntries}
+              />
+            ) : visibleNavGroups.map(renderGroup)}
+          </div>
+        </NavSelectionHighlight>
+      </OverlayScrollArea>
+    </nav>
   );
 
   const brand = (
@@ -675,10 +777,18 @@ export const AppLayout: React.FC = () => {
     </button>
   );
 
+  const siderWidth = isMobile ? 0 : isCollapsed ? SIDER_COLLAPSED_WIDTH : siderWidthPreference.value;
+  const latestSiderWidth = React.useRef(siderWidthPreference);
+  latestSiderWidth.current = siderWidthPreference;
+  const siderBounds = React.useCallback(() => ({ min: SIDER_WIDTH.min, max: SIDER_WIDTH.max }), []);
+  const siderDefaultWidth = React.useCallback(() => SIDER_WIDTH.default, []);
+  const commitSiderWidth = React.useCallback((width: number) => { void latestSiderWidth.current.set(width); }, []);
+  const resetSiderWidth = React.useCallback(() => { void latestSiderWidth.current.set(SIDER_WIDTH.default); }, []);
+  const describeSiderWidth = React.useCallback((px: number) => t('common.drawer_width', { px }), [t]);
+
   React.useLayoutEffect(() => {
-    const width = isMobile ? 0 : isCollapsed ? 58 : 236;
-    document.documentElement.style.setProperty('--app-sider-width', `${width}px`);
-  }, [isMobile, isCollapsed]);
+    document.documentElement.style.setProperty('--app-sider-width', `${siderWidth}px`);
+  }, [siderWidth]);
 
   const isCpaUnsupported = health?.cpa_management_api === 'unsupported';
   const isCpaManagementDisabled = health?.cpa_management_api === 'disabled';
@@ -712,10 +822,10 @@ export const AppLayout: React.FC = () => {
   return (
     <div
       className="app-shell"
-      style={{ '--sider-width': isMobile ? '0px' : isCollapsed ? '58px' : '236px' } as React.CSSProperties}
+      style={{ '--sider-width': `${siderWidth}px` } as React.CSSProperties}
     >
       {!isMobile && (
-        <aside className={clsx('app-sider', isCollapsed && 'app-sider-collapsed')}>
+        <aside ref={siderRef} className={clsx('app-sider', isCollapsed && 'app-sider-collapsed')}>
           {isCollapsed ? (
             <button
               type="button"
@@ -728,8 +838,24 @@ export const AppLayout: React.FC = () => {
               <BrandArtwork shape="mark" height={20} />
             </button>
           ) : brand}
-          <OverlayScrollArea className="app-sider-scroll" viewportClassName="app-sider-viewport">{menu}</OverlayScrollArea>
+          {menu}
         </aside>
+      )}
+      {/* The handle sits beside the rail rather than in it: the rail clips its contents, and the
+          grip straddles the seam with the page. The live width goes on the shell, which the rail
+          and the handle both read. */}
+      {!isMobile && !isCollapsed && siderWidthPreference.loaded && (
+        <PanelResizeHandle
+          edge="right"
+          liveProperty="--sider-live"
+          panel={() => siderRef.current}
+          label={t('header.resize_sidebar')}
+          describe={describeSiderWidth}
+          bounds={siderBounds}
+          defaultWidth={siderDefaultWidth}
+          onCommit={commitSiderWidth}
+          onReset={resetSiderWidth}
+        />
       )}
       <div className="app-body">
         <header className="app-header">
@@ -844,7 +970,7 @@ export const AppLayout: React.FC = () => {
           >
             <SheetBody className="flex flex-col p-0">
               {brand}
-              <OverlayScrollArea className="app-sider-scroll" viewportClassName="app-sider-viewport">{menu}</OverlayScrollArea>
+              {menu}
             </SheetBody>
           </SheetContent>
         </Sheet>

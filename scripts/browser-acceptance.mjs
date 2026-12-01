@@ -30,6 +30,7 @@ import { runRequestListAcceptance } from './acceptance/request-list.mjs';
 import { runAddProviderAcceptance } from './acceptance/add-provider.mjs';
 import { runMcpAcceptance } from './acceptance/mcp.mjs';
 import { auditNativePluginHostResponse, isNativePluginHostResponse, settleNativeResponseAudits, runPluginHostedPageAcceptance } from './acceptance/plugin-host.mjs';
+import { createFakeRankingServer, runRankingAcceptance } from './acceptance/ranking.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -56,6 +57,7 @@ let appProcess;
 let browser;
 let network;
 let fakeCpa;
+let fakeRanking;
 let appURL;
 let page;
 const nativeResponseAudits = [];
@@ -189,6 +191,13 @@ try {
     fakeCpa.server.listen(0, '127.0.0.1', resolve);
   });
   const cpaPort = fakeCpa.server.address().port;
+  fakeRanking = createFakeRankingServer();
+  await new Promise((resolve, reject) => {
+    fakeRanking.server.once('error', reject);
+    fakeRanking.server.listen(0, '127.0.0.1', resolve);
+  });
+  const rankingPort = fakeRanking.server.address().port;
+  const fakeRankingURL = `http://127.0.0.1:${rankingPort}`;
   const appPort = await freePort();
   appURL = `http://127.0.0.1:${appPort}/omc`;
 
@@ -243,6 +252,7 @@ try {
       // runner's locale rather than anything this suite asserts. Pinning it keeps a run
       // reproducible on a developer's machine and in CI alike.
       OMCPA_DEFAULT_LANGUAGE: 'zh',
+      OMCPA_RANKING_SERVICE_URL: fakeRankingURL,
       OMCPA_MASTER_KEY: MASTER_KEY,
       OMCPA_CPA_BASE_URL: `http://127.0.0.1:${cpaPort}`,
       OMCPA_CPA_MANAGEMENT_KEY: FAKE_CPA_MANAGEMENT_KEY,
@@ -283,6 +293,14 @@ try {
   const health = await Promise.race([waitFor(`${appURL}/api/healthz`), appExited]);
   const identity = await health.json();
   if (identity.version !== fixtureVersion) throw new Error('Acceptance port is served by an unrelated process');
+  check('console API sends report-only CSP permitting external HTTP(S) images and no enforced global CSP',
+    health.headers.get('content-security-policy-report-only')?.includes("img-src 'self' data: blob: http: https:")
+    && !health.headers.get('content-security-policy')
+    && health.headers.get('referrer-policy') === 'no-referrer');
+  const faviconResponse = await fetch(`${appURL}/favicon.svg`, { signal: cancellation.signal });
+  check('console serves same-origin /favicon.svg',
+    faviconResponse.status === 200 && (faviconResponse.headers.get('content-type') ?? '').includes('image/svg+xml'),
+    `status=${faviconResponse.status}`);
   cancellation.signal.throwIfAborted();
   const redirect = await fetch(appURL, { redirect: 'manual', signal: cancellation.signal });
   check('startup prints build info banner on stderr', appStderr.join('').includes(`Oh My CPA Version: ${fixtureVersion}, Commit: `));
@@ -291,14 +309,18 @@ try {
 
   cancellation.signal.throwIfAborted();
   const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
-  network = await guardBrowserContext(context, [appURL, FAKE_INSTALLED_PLUGIN_LOGO_URL, FAKE_UNINSTALLED_PLUGIN_LOGO_URL]);
+  network = await guardBrowserContext(context, [appURL, fakeRankingURL, FAKE_INSTALLED_PLUGIN_LOGO_URL, FAKE_UNINSTALLED_PLUGIN_LOGO_URL]);
   page = await context.newPage();
+  const externalImageReferers = new Map();
   // These two declared images are synthetic; no publisher is contacted by acceptance.
   for (const logoURL of [FAKE_INSTALLED_PLUGIN_LOGO_URL, FAKE_UNINSTALLED_PLUGIN_LOGO_URL]) {
-    await page.route(logoURL, (route) => route.fulfill({
-      contentType: 'image/svg+xml',
-      body: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect width="24" height="24" fill="#2a78d6"/></svg>',
-    }));
+    await page.route(logoURL, (route) => {
+      externalImageReferers.set(logoURL, route.request().headers().referer ?? '');
+      return route.fulfill({
+        contentType: 'image/svg+xml',
+        body: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect width="24" height="24" fill="#2a78d6"/></svg>',
+      });
+    });
   }
   const responseBodies = [];
   const auditedAssetURLs = new Set();
@@ -333,9 +355,28 @@ try {
     } catch { /* navigation may dispose a response */ }
   });
 
-  await page.goto(`${appURL}/dashboard`, { waitUntil: 'domcontentloaded' });
+  const initialDocument = await page.goto(`${appURL}/dashboard`, { waitUntil: 'domcontentloaded' });
+  const initialHeaders = initialDocument?.headers() ?? {};
+  check('console document sends report-only CSP allowing external HTTP(S) images',
+    (initialHeaders['content-security-policy-report-only'] ?? '').includes("img-src 'self' data: blob: http: https:")
+    && !initialHeaders['content-security-policy']
+    && initialHeaders['referrer-policy'] === 'no-referrer',
+    `report-only=${initialHeaders['content-security-policy-report-only'] ?? ''} enforced=${initialHeaders['content-security-policy'] ?? ''} referrer=${initialHeaders['referrer-policy'] ?? ''}`);
   await page.locator('input[type="password"]').waitFor({ state: 'visible' });
   check('unauthenticated route shows sign-in', await page.locator('input[type="password"]').isVisible());
+
+  const loginLanguage = page.getByRole('button', { name: '界面语言', exact: true });
+  const loginLanguageMenu = page.getByRole('menu');
+  await loginLanguage.press('ArrowDown');
+  await loginLanguageMenu.waitFor({ state: 'visible' });
+  await page.keyboard.press('Escape');
+  await checkEventually('closing the sign-in language menu returns keyboard focus to its trigger',
+    () => loginLanguage.and(page.locator(':focus')).isVisible());
+  await loginLanguage.press('ArrowDown');
+  await loginLanguageMenu.getByRole('menuitemradio', { name: /English/ }).click();
+  await checkEventually('the sign-in language menu switches the document language',
+    () => page.locator('html[lang="en"]').count());
+
   await page.locator('input[type="password"]').fill('wrong-fixture-key');
   await page.locator('button[type="submit"]').click();
   await page.locator('.auth-alert').waitFor({ state: 'visible' });
@@ -344,6 +385,26 @@ try {
   await page.locator('button[type="submit"]').click();
   await page.locator('.app-shell:not(.shell-loading)').waitFor({ state: 'visible', timeout: 15000 });
   check('valid sign-in creates an administrator session', await page.locator('.app-shell:not(.shell-loading)').isVisible());
+
+  await page.goto(`${appURL}/omc-settings`, { waitUntil: 'domcontentloaded' });
+  await page.getByRole('combobox', { name: 'Language', exact: true }).click();
+  await page.getByPlaceholder('Search', { exact: true }).fill('tieng');
+  const languageOptions = page.getByRole('listbox', { name: 'Language' }).getByRole('option');
+  await checkEventually('the settings language search filters to the matching option',
+    async () => (await languageOptions.count()) === 1 && await languageOptions.filter({ hasText: 'Tiếng Việt' }).isVisible());
+  await languageOptions.filter({ hasText: 'Tiếng Việt' }).click();
+  await checkEventually('settings can switch to the on-demand Vietnamese catalog',
+    () => page.locator('html[lang="vi-VN"]').count());
+
+  const desktopViewport = page.viewportSize();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.getByRole('button', { name: 'Công cụ console' }).click();
+  await page.getByRole('group', { name: 'Công cụ console' }).getByRole('combobox', { name: 'Ngôn ngữ' }).click();
+  const languageSheet = page.getByRole('dialog', { name: /^(Ngôn ngữ|界面语言)$/ });
+  await languageSheet.getByRole('option', { name: /简体中文/ }).click();
+  await checkEventually('selecting a language in the phone tools sheet applies it and closes the sheet',
+    async () => (await page.locator('html[lang="zh-CN"]').count()) === 1 && !(await languageSheet.isVisible()));
+  await page.setViewportSize(desktopViewport);
 
   const withProviderSecrets = { pageSecrets: providerSecrets };
   await auditRoutes(page, responseBodies, [
@@ -382,11 +443,17 @@ try {
     await cardArtwork.evaluate((image) => image.decode());
     check(`the ${storeID} store card loads the artwork its registry publishes`,
       await cardArtwork.getAttribute('src') === logoURL);
+    check(`external plugin artwork ${storeID} loads without a Referer header`,
+      externalImageReferers.has(logoURL) && externalImageReferers.get(logoURL) === '',
+      `referer=${externalImageReferers.get(logoURL)}`);
   }
+  const frameCsp = await page.locator('meta[http-equiv="Content-Security-Policy"]').getAttribute('content');
+  check('console document retains enforced frame-src CSP meta policy', frameCsp === "frame-src 'self' blob:", frameCsp ?? '');
 
   await runRequestListAcceptance({ appURL, page, check });
   await runMcpAcceptance({ appURL, page, check });
   if (!smokeOnly) {
+    await runRankingAcceptance({ appURL, page, check, checkEventually, fakeRanking, fakeRankingURL });
     await runAddProviderAcceptance({ appURL, page, check, checkEventually, fakeCpa });
     await runPluginHostedPageAcceptance({ appURL, page, check });
   }
@@ -443,7 +510,10 @@ try {
     finally {
       try { await stopApp().catch(error => { failures.push(`App teardown: ${error.message}`); throw error; }); }
       finally {
-        try { if (fakeCpa) await closeServer(fakeCpa.server).catch(error => { failures.push(`Fixture teardown: ${error.message}`); throw error; }); }
+        try {
+          if (fakeCpa) await closeServer(fakeCpa.server).catch(error => { failures.push(`Fixture teardown: ${error.message}`); throw error; });
+          if (fakeRanking) await closeServer(fakeRanking.server).catch(error => { failures.push(`Ranking fixture teardown: ${error.message}`); throw error; });
+        }
         finally {
           fs.rmSync(temporary, { recursive: true, force: true });
           process.removeListener('SIGINT', onInterrupt);

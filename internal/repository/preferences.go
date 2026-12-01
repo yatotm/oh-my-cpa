@@ -33,6 +33,10 @@ const (
 	// which provider serves a request is the routing arrangement's business, never this order.
 	PreferenceProviderOrder = "provider_order"
 
+	// PreferenceProviderListView is the AI providers list's stored view: the order it is drawn in,
+	// the custom order above or CPA's routing priority. It only reads priority; it never writes it.
+	PreferenceProviderListView = "provider_list_view"
+
 	// PreferenceCredentialOrder is the OAuth list's display order: each provider section mapped
 	// to its credential file names in the order the operator arranged them. A credential the
 	// document does not name follows the named ones, so an added credential needs no rewrite.
@@ -91,6 +95,10 @@ const (
 	// own order, so a release that adds a group or an entry needs no rewrite of what is stored.
 	PreferenceNavOrder = "omc_nav_order"
 
+	// PreferenceNavFolded is the console rail's folded groups, as an array of group keys. A folded
+	// group shows only its heading; an absent document leaves the console's own default folds.
+	PreferenceNavFolded = "omc_nav_folded"
+
 	// PreferenceDashboardOrder is the display order of the dashboard's own lists: each list's name
 	// mapped to its row keys in the order the operator dragged them into. A row the document does
 	// not name follows the named ones in the list's own order, so new rows need no rewrite, and a
@@ -101,6 +109,11 @@ const (
 
 	// PreferenceSidebarCollapsed remembers the desktop rail independently of the transient phone drawer.
 	PreferenceSidebarCollapsed = "omc_sidebar_collapsed"
+
+	// PreferenceSidebarWidth is the width in pixels the operator dragged the expanded desktop rail
+	// to. The console pulls it into the rail's own range when it draws, so a later release that
+	// changes the range needs no rewrite.
+	PreferenceSidebarWidth = "omc_sidebar_width"
 
 	// PreferenceDrawerWidths maps a side panel's width key to the width in pixels the operator
 	// dragged it to. It records the width asked for; the console clamps it to the window when it
@@ -287,6 +300,9 @@ func (r *Repository) putPreferences(ctx context.Context, values map[string]strin
 	}
 	if hasTimezone {
 		r.timezone.Apply(zoneLocation)
+	}
+	if _, hasTpsMode := values[PreferenceTpsCalculationMode]; hasTimezone || hasTpsMode {
+		r.bumpAnalyticsMetaRevision()
 	}
 	return nil
 }

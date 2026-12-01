@@ -10,13 +10,31 @@ times have passed. That release is credential-wide, so it is withheld while any 
 the credential is still resting. Claude quota reads serialize and respect `Retry-After`
 backoff; Meta Muse credentials refresh only on manual request.
 
+Each Claude credential reuses the subscription plan from its last successful profile
+read for six hours, while usage windows, extra usage, and balances update whenever a
+usage read succeeds. A live profile read runs on the first refresh after startup, after
+the six-hour window expires, or when CPA replaces the credential at the same runtime
+index. If the profile endpoint returns HTTP 429, the refresh stops before reading usage
+and enters the provider pause, during which deferred refreshes contact neither endpoint
+and keep the credential's cached profile plan when available. After a profile failure or
+invalid payload, the refresh keeps the last profile observed for that credential in the
+current process when available. Without such an observation, a refresh whose usage read
+succeeds leaves the plan tier unknown until a live profile succeeds for the current
+credential. After a restart, a refresh whose usage read also fails retains the stored
+snapshot's stale plan. After a detected credential replacement, the replaced credential's
+stored plan and usage windows are withheld until live reads succeed for the replacement.
+The refresh retries the profile on the next refresh permitted by backoff.
+
 ## Cooldown scope
 
 CPA cools a credential or one of its models. The Quota page lists a
 model-scoped cooldown with its own recovery and retry instant and the gateway's backoff
 level, and reports it as partial: the credential keeps serving its other models. Spellings
 that resolve to one upstream model - a mixed-case id, or an OAuth alias recorded before CPA
-resolved it - are listed once, keeping the later recovery time.
+resolved it - are listed once, keeping the later recovery time. When CPA's live credential
+projection affirmatively reports a credential available, quota reads reconcile stale local
+credential-scoped cooldown evidence up to the pre-read watermark without issuing a
+credential-wide CPA reset, leaving independent model cooldowns intact.
 
 ## Window warmup
 

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -26,13 +27,111 @@ type RateLimitSignal struct {
 	RetryAfter time.Duration
 }
 
+// ClaudeResetGrantsState pairs a provider gate's remembered reset-grants result
+// with its observed status and error code so queued or retrying reads carry the
+// newest grant observation rather than an older prior snapshot.
+type ClaudeResetGrantsState struct {
+	Grants   []ClaudeResetGrant
+	Observed bool
+	Error    string
+}
+
+// CloneClaudeResetGrants returns a deep copy of grants so cached gate state and
+// callers never share mutable slice or pointer fields.
+func CloneClaudeResetGrants(grants []ClaudeResetGrant) []ClaudeResetGrant {
+	if grants == nil {
+		return nil
+	}
+	cloned := make([]ClaudeResetGrant, len(grants))
+	for i, grant := range grants {
+		if grant.EndsAtMS != nil {
+			endsAtMS := *grant.EndsAtMS
+			grant.EndsAtMS = &endsAtMS
+		}
+		grant.Clears = slices.Clone(grant.Clears)
+		cloned[i] = grant
+	}
+	return cloned
+}
+
+// CloneClaudeProfilePlan returns a deep copy of the subscription-identity fields
+// on plan while omitting usage-derived fields (ExtraUsage, Balances, Credits,
+// UsageBreakdown, Metrics) so every usage read derives those from its own response.
+// Returns nil when plan is nil or has no typed PlanType.
+func CloneClaudeProfilePlan(plan *QuotaPlan) *QuotaPlan {
+	if plan == nil || plan.PlanType == "" {
+		return nil
+	}
+	cloned := &QuotaPlan{
+		PlanType:      plan.PlanType,
+		PlanLabel:     plan.PlanLabel,
+		Tier:          plan.Tier,
+		BillingPeriod: plan.BillingPeriod,
+		ExpiresLabel:  plan.ExpiresLabel,
+		ExpiresSource: plan.ExpiresSource,
+	}
+	if plan.IsSubscriptionActive != nil {
+		active := *plan.IsSubscriptionActive
+		cloned.IsSubscriptionActive = &active
+	}
+	if plan.StartsAtMS != nil {
+		startsAtMS := *plan.StartsAtMS
+		cloned.StartsAtMS = &startsAtMS
+	}
+	if plan.ExpiresAtMS != nil {
+		expiresAtMS := *plan.ExpiresAtMS
+		cloned.ExpiresAtMS = &expiresAtMS
+	}
+	if plan.IsAutoRenewing != nil {
+		renews := *plan.IsAutoRenewing
+		cloned.IsAutoRenewing = &renews
+	}
+	return cloned
+}
+
+// ApplyClaudeProfileIdentity overlays profile-derived subscription fields onto
+// a copy of existing without mutating prior plans or overwriting stale usage fields.
+func ApplyClaudeProfileIdentity(existing, profile *QuotaPlan) *QuotaPlan {
+	profileCopy := CloneClaudeProfilePlan(profile)
+	if profileCopy == nil {
+		return existing
+	}
+	if existing == nil {
+		return profileCopy
+	}
+	updated := *existing
+	updated.PlanType = profileCopy.PlanType
+	updated.PlanLabel = profileCopy.PlanLabel
+	updated.Tier = profileCopy.Tier
+	updated.BillingPeriod = profileCopy.BillingPeriod
+	updated.ExpiresLabel = profileCopy.ExpiresLabel
+	updated.ExpiresSource = profileCopy.ExpiresSource
+	updated.IsSubscriptionActive = profileCopy.IsSubscriptionActive
+	updated.StartsAtMS = profileCopy.StartsAtMS
+	updated.ExpiresAtMS = profileCopy.ExpiresAtMS
+	updated.IsAutoRenewing = profileCopy.IsAutoRenewing
+	return &updated
+}
+
 // ReadOptions names the supplementary reads a refresh may leave out because the caller holds a
 // recent answer for them. The zero value reads everything.
 type ReadOptions struct {
-	// IsClaudeProfileFresh reuses the prior reading's plan instead of reading the profile.
+	// IsClaudeProfileFresh reuses the cached Claude profile plan instead of reading the profile.
 	IsClaudeProfileFresh bool
-	// IsClaudeResetGrantsFresh carries the prior reading's reset grants instead of listing them.
+	// ClaudeProfilePlan is the gate's last observed Claude profile plan for this credential.
+	// When IsClaudeProfileFresh is true it is reused directly; when false it serves as the
+	// fallback preserved on a failed profile or primary usage read, superseding an older prior.
+	ClaudeProfilePlan *QuotaPlan
+	// SuppressPriorClaudeProfile withholds prior.Plan as a fallback when the gate knows a
+	// different credential replaced the previous one at the same auth_index and has not yet
+	// completed its own live profile observation.
+	SuppressPriorClaudeProfile bool
+	// IsClaudeResetGrantsFresh carries the cached reset grants instead of listing them.
 	IsClaudeResetGrantsFresh bool
+	// ClaudeResetGrants is the gate's last known grant state for this credential. When
+	// IsClaudeResetGrantsFresh is true it is reused directly; when false it serves as the
+	// fallback preserved on a failed grants read, superseding an older prior snapshot.
+	ClaudeResetGrants *ClaudeResetGrantsState
 }
 
 // RateLimitedError is a read the provider refused with a rate limit. Its text is the same
