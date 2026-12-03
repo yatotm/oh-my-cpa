@@ -159,6 +159,7 @@ export type RankingCompleteOutcomeKind =
   | 'disabled'
   | 'withdrawn'
   | 'closed'
+  | 'seat_limit'
   | 'error';
 
 export interface RankingCompleteOutcome {
@@ -227,6 +228,79 @@ export function describeRankingWindow(
   const lastDay = new Date(endMS - DAY_MS).toISOString().slice(0, 10);
   if (lastDay <= start) return { key: 'ranking.table.utc_day', params: { day: shortDay(start) } };
   return { key: 'ranking.table.utc_window', params: { start: shortDay(start), end: shortDay(lastDay) } };
+}
+
+/** When a board's period next turns over, and how long until then, as catalog keys and values. */
+export interface RankingRollover {
+  atMS: number;
+  /** The running day closes; a closed period hands over to the next one. */
+  phraseKey: 'ranking.rollover.closes' | 'ranking.rollover.next';
+  countdown:
+    | { key: 'ranking.rollover.days'; params: { d: number; h: number } }
+    | { key: 'ranking.rollover.hours'; params: { h: number; m: number } }
+    | { key: 'ranking.rollover.minutes'; params: { m: number } };
+}
+
+/** The UTC calendar day (`YYYY-MM-DD`) that contains `nowMS`, or `""` when not a positive finite instant. */
+export function formatRankingUTCDay(nowMS: number): string {
+  if (!Number.isFinite(nowMS) || nowMS <= 0) return '';
+  return new Date(nowMS).toISOString().slice(0, 10);
+}
+
+/** The next UTC midnight (`00:00:00.000Z`) strictly after `nowMS`. */
+export function nextRankingUTCDayStartMS(nowMS: number): number {
+  const now = new Date(nowMS);
+  return Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1);
+}
+
+/**
+ * Caps a ranking query's freshness at the UTC midnight after it was fetched so cached status,
+ * previews and standings never read as fresh across 00:00 UTC on remount or dialog reopen.
+ */
+export function rankingUTCDayStaleTime(freshMS: number) {
+  return (query: { state: { dataUpdatedAt: number } }): number => {
+    const updatedAt = query.state.dataUpdatedAt;
+    if (!Number.isFinite(updatedAt) || updatedAt <= 0) return freshMS;
+    return Math.max(0, Math.min(freshMS, nextRankingUTCDayStartMS(updatedAt) - updatedAt));
+  };
+}
+
+/**
+ * The service cuts every period on UTC boundaries (days at 00:00, weeks on Monday), which a reader
+ * east or west of UTC does not expect; this names the next cut for the boards that roll. The running
+ * year and the all-time board have no cut worth counting down to.
+ */
+export function describeRankingRollover(period: RankingPeriod, nowMS: number): RankingRollover | null {
+  const now = new Date(nowMS);
+  const year = now.getUTCFullYear();
+  const month = now.getUTCMonth();
+  const date = now.getUTCDate();
+  let atMS: number;
+  switch (period) {
+    case 'today':
+    case 'yesterday':
+      atMS = Date.UTC(year, month, date + 1);
+      break;
+    case 'week':
+      atMS = Date.UTC(year, month, date + 7 - ((now.getUTCDay() + 6) % 7));
+      break;
+    case 'month':
+      atMS = Date.UTC(year, month + 1, 1);
+      break;
+    default:
+      return null;
+  }
+  // Rounded up, so the last minute reads as one minute rather than none.
+  const minutes = Math.max(1, Math.ceil((atMS - nowMS) / 60_000));
+  const d = Math.floor(minutes / 1440);
+  const h = Math.floor((minutes % 1440) / 60);
+  const m = minutes % 60;
+  const countdown: RankingRollover['countdown'] = d > 0
+    ? { key: 'ranking.rollover.days', params: { d, h } }
+    : h > 0
+      ? { key: 'ranking.rollover.hours', params: { h, m } }
+      : { key: 'ranking.rollover.minutes', params: { m } };
+  return { atMS, phraseKey: period === 'today' ? 'ranking.rollover.closes' : 'ranking.rollover.next', countdown };
 }
 
 /**

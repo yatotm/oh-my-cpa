@@ -15,7 +15,8 @@ export interface NumberInputProps<T extends number | string = number>
   stringMode?: boolean;
   controls?: boolean;
   keyboard?: boolean;
-  size?: 'default' | 'sm' | 'small' | 'middle' | 'large';
+  size?: 'sm' | 'default' | 'lg';
+  variant?: 'filled' | 'borderless';
   status?: 'error' | 'warning';
   prefix?: React.ReactNode;
   suffix?: React.ReactNode;
@@ -55,36 +56,34 @@ function formatDisplay<T extends number | string>(val: T | null | undefined, pre
   return precision !== undefined ? val.toFixed(precision) : String(val);
 }
 
-function NumberInputInner<T extends number | string = number>(
-  {
-    value,
-    defaultValue,
-    onChange,
-    min,
-    max,
-    step = 1,
-    precision,
-    stringMode = false,
-    controls = true,
-    keyboard = true,
-    size = 'default',
-    status,
-    prefix,
-    suffix,
-    addonAfter,
-    disabled,
-    readOnly,
-    className,
-    style,
-    onFocus,
-    onBlur,
-    onKeyDown,
-    'aria-invalid': ariaInvalid,
-    ref,
-    ...props
-  }: NumberInputProps<T>,
-  forwardedRef: React.ForwardedRef<HTMLInputElement>,
-) {
+export function NumberInput<T extends number | string = number>({
+  value,
+  defaultValue,
+  onChange,
+  min,
+  max,
+  step = 1,
+  precision,
+  stringMode = false,
+  controls = true,
+  keyboard = true,
+  size = 'default',
+  variant = 'filled',
+  status,
+  prefix,
+  suffix,
+  addonAfter,
+  disabled,
+  readOnly,
+  className,
+  style,
+  onFocus,
+  onBlur,
+  onKeyDown,
+  'aria-invalid': ariaInvalid,
+  ref,
+  ...props
+}: NumberInputProps<T>) {
   const isControlled = value !== undefined;
   const [internal, setInternal] = React.useState<T | null>(() => (defaultValue ?? null) as T | null);
   const committed = isControlled ? (value ?? null) : internal;
@@ -103,11 +102,20 @@ function NumberInputInner<T extends number | string = number>(
   const attachInput = React.useCallback(
     (node: HTMLInputElement | null) => {
       inputRef.current = node;
-      const targetRef = ref ?? forwardedRef;
-      if (typeof targetRef === 'function') targetRef(node);
-      else if (targetRef) (targetRef as React.MutableRefObject<HTMLInputElement | null>).current = node;
+      if (typeof ref === 'function') {
+        const cleanup = ref(node);
+        if (typeof cleanup === 'function') {
+          return () => {
+            inputRef.current = null;
+            cleanup();
+          };
+        }
+      } else if (ref) {
+        (ref as React.MutableRefObject<HTMLInputElement | null>).current = node;
+      }
+      return undefined;
     },
-    [forwardedRef, ref],
+    [ref],
   );
 
   const minNum = toFiniteNumber(min);
@@ -205,15 +213,17 @@ function NumberInputInner<T extends number | string = number>(
     }
   };
 
-  const isSmall = size === 'sm' || size === 'small';
-  const isLarge = size === 'large';
+  const isSmall = size === 'sm';
+  const isLarge = size === 'lg';
   const isInvalid = ariaInvalid === true || ariaInvalid === 'true' || status === 'error';
+  const isWarning = status === 'warning' && !isInvalid;
   const currentNumeric = toFiniteNumber(isFocused ? draft : (committed as number | string | null));
 
   return (
     <div
       ref={attachRoot}
       data-slot="number-input"
+      data-status={status}
       data-disabled={disabled ? '' : undefined}
       data-invalid={isInvalid ? '' : undefined}
       style={style}
@@ -223,13 +233,23 @@ function NumberInputInner<T extends number | string = number>(
         inputRef.current?.focus();
       }}
       className={cn(
-        'group/num inline-flex items-center gap-1.5 rounded-md border-0 bg-field text-foreground shadow-well font-mono tabular-nums',
-        'transition-[background-color,box-shadow]',
-        'hover:not-focus-within:not-data-disabled:bg-field-hover hover:not-focus-within:not-data-disabled:shadow-field-hover',
-        'focus-within:shadow-field-focus',
-        isInvalid && 'shadow-field-invalid focus-within:shadow-field-invalid-focus',
+        'group/num inline-flex items-center gap-1.5 rounded-md border-0 text-foreground font-mono tabular-nums',
+        variant === 'borderless'
+          ? [
+              'bg-transparent shadow-none focus-within:shadow-field-focus',
+              isInvalid && 'focus-within:shadow-field-invalid-focus',
+              isWarning && 'focus-within:shadow-field-warning-focus',
+            ]
+          : [
+              'bg-field shadow-well',
+              'transition-[background-color,box-shadow]',
+              'hover:not-focus-within:not-data-disabled:bg-field-hover hover:not-focus-within:not-data-disabled:shadow-field-hover',
+              'focus-within:shadow-field-focus',
+              isInvalid && 'shadow-field-invalid focus-within:shadow-field-invalid-focus',
+              isWarning && 'shadow-field-warning hover:not-focus-within:not-data-disabled:shadow-field-warning focus-within:shadow-field-warning-focus',
+            ],
         disabled && 'cursor-not-allowed opacity-50',
-        isSmall ? 'h-7 pl-2 pr-1.5 text-md' : isLarge ? 'h-9 pl-3 pr-2 text-base' : 'h-8 pl-2.5 pr-1.5 text-base',
+        isSmall ? 'h-7 pl-2 pr-1.5 text-body' : isLarge ? 'h-9 pl-3 pr-2 text-body' : 'h-8 pl-2.5 pr-1.5 text-body',
         !controls && (isSmall ? 'pr-2' : isLarge ? 'pr-3' : 'pr-2.5'),
         className,
       )}
@@ -277,12 +297,12 @@ function NumberInputInner<T extends number | string = number>(
         className="flex-1 min-w-0 w-full h-full border-0 bg-transparent p-0 font-mono tabular-nums text-inherit placeholder:font-sans placeholder:text-muted-foreground focus:outline-none disabled:cursor-not-allowed"
       />
       {(suffix !== undefined && suffix !== null) && (
-        <span data-slot="number-input-suffix" className="inline-flex items-center shrink-0 text-muted-foreground text-sm font-sans select-none">
+        <span data-slot="number-input-suffix" className="inline-flex items-center shrink-0 text-muted-foreground text-caption font-sans select-none">
           {suffix}
         </span>
       )}
       {(addonAfter !== undefined && addonAfter !== null) && (
-        <span data-slot="number-input-addon" className="inline-flex items-center shrink-0 text-muted-foreground text-sm font-sans select-none">
+        <span data-slot="number-input-addon" className="inline-flex items-center shrink-0 text-muted-foreground text-caption font-sans select-none">
           {addonAfter}
         </span>
       )}
@@ -324,7 +344,3 @@ function NumberInputInner<T extends number | string = number>(
     </div>
   );
 }
-
-export const NumberInput = React.forwardRef(NumberInputInner) as <T extends number | string = number>(
-  props: NumberInputProps<T> & React.RefAttributes<HTMLInputElement>,
-) => React.ReactElement;

@@ -1,7 +1,7 @@
 import type React from 'react';
 import { useEffect, useState } from 'react';
 
-import { Collapse } from '@/components/ui/accordion';
+import { Collapse } from '@/components/common/Collapse';
 import { Combobox } from '@/components/ui/combobox';
 import { Select } from '@/components/ui/select';
 import { Button } from '@/components/ui/button';
@@ -311,7 +311,7 @@ export const PayloadRulesEditor: React.FC<PayloadRulesEditorProps> = ({
             <div className="payload-adv-field">
               <label className="payload-adv-label">{t('cfg.payload_adv_from_proto')}</label>
               <Select
-                size="small"
+                size="sm"
                 style={{ width: '100%' }}
                 allowClear
                 placeholder="openai / responses / gemini / claude"
@@ -352,7 +352,7 @@ export const PayloadRulesEditor: React.FC<PayloadRulesEditorProps> = ({
               <label className="payload-adv-label">{t('cfg.payload_adv_exist')}</label>
               <Combobox<string[]>
                 mode="tags"
-                size="small"
+                size="sm"
                 style={{ width: '100%' }}
                 placeholder={t('cfg.payload_adv_add_path')}
                 value={advDraft.exist ?? []}
@@ -365,7 +365,7 @@ export const PayloadRulesEditor: React.FC<PayloadRulesEditorProps> = ({
               <label className="payload-adv-label">{t('cfg.payload_adv_not_exist')}</label>
               <Combobox<string[]>
                 mode="tags"
-                size="small"
+                size="sm"
                 style={{ width: '100%' }}
                 placeholder={t('cfg.payload_adv_add_path')}
                 value={advDraft.notExist ?? []}

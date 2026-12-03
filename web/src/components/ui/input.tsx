@@ -20,9 +20,9 @@ export interface InputProps extends Omit<React.InputHTMLAttributes<HTMLInputElem
 }
 
 const SIZE_CLASSES: Record<InputSize, string> = {
-  default: 'h-8 px-2.5 text-base',
-  sm: 'h-7 px-2 text-md',
-  lg: 'h-9 px-3 text-base',
+  default: 'h-8 px-2.5 text-body',
+  sm: 'h-7 px-2 text-body',
+  lg: 'h-9 px-3 text-body',
 };
 
 const FIELD_SURFACE = [
@@ -62,6 +62,7 @@ export function Input({
     () => defaultValue !== undefined && defaultValue !== null && String(defaultValue).length > 0,
   );
   const isInvalid = ariaInvalid === true || ariaInvalid === 'true' || status === 'error';
+  const isWarning = status === 'warning' && !isInvalid;
   const hasAffix = prefix !== undefined || suffix !== undefined || Boolean(allowClear) || (showCount && props.maxLength !== undefined);
 
   const attachRef = React.useCallback(
@@ -93,6 +94,7 @@ export function Input({
         ref={attachRef}
         type={type}
         data-slot="input"
+        data-status={status}
         disabled={disabled}
         readOnly={readOnly}
         value={value}
@@ -108,6 +110,7 @@ export function Input({
                 FIELD_SURFACE,
                 'focus-visible:outline-none focus-visible:shadow-field-focus',
                 'aria-invalid:shadow-field-invalid aria-invalid:focus-visible:shadow-field-invalid-focus',
+                isWarning && 'shadow-field-warning hover:not-focus-within:not-disabled:shadow-field-warning focus-visible:shadow-field-warning-focus',
               ],
           SIZE_CLASSES[size],
           monospace && 'font-mono',
@@ -142,6 +145,7 @@ export function Input({
   return (
     <span
       data-slot="input"
+      data-status={status}
       data-disabled={disabled ? '' : undefined}
       data-invalid={isInvalid ? '' : undefined}
       style={style}
@@ -158,7 +162,9 @@ export function Input({
               FIELD_SURFACE,
               'focus-within:shadow-field-focus',
               isInvalid && 'shadow-field-invalid focus-within:shadow-field-invalid-focus',
-              disabled && 'cursor-not-allowed opacity-50 hover:bg-field hover:shadow-well',
+              isWarning && 'shadow-field-warning hover:not-focus-within:not-disabled:shadow-field-warning focus-within:shadow-field-warning-focus',
+              disabled && 'cursor-not-allowed opacity-50 hover:bg-field',
+              disabled && !isInvalid && !isWarning && 'hover:shadow-well',
             ],
         SIZE_CLASSES[size],
         monospace && 'font-mono',
@@ -198,7 +204,7 @@ export function Input({
         </button>
       )}
       {showCount && props.maxLength !== undefined && (
-        <span data-slot="input-count" className="inline-flex items-center shrink-0 font-mono text-xs text-meta tabular-nums select-none" aria-hidden="true">
+        <span data-slot="input-count" className="inline-flex items-center shrink-0 font-mono text-caption text-meta tabular-nums select-none" aria-hidden="true">
           {`${value !== undefined && value !== null ? String(value).length : 0} / ${props.maxLength}`}
         </span>
       )}
@@ -215,15 +221,20 @@ export interface PasswordInputProps extends Omit<InputProps, 'type' | 'suffix'> 
   visibilityToggle?: boolean;
   revealLabel?: string;
   hideLabel?: string;
+  /** The reader showed or hid the value. */
+  onVisibleChange?: (isVisible: boolean) => void;
 }
 
 export function PasswordInput({
   visibilityToggle = true,
   revealLabel = 'Show password',
   hideLabel = 'Hide password',
+  onVisibleChange,
   ...props
 }: PasswordInputProps) {
   const [isVisible, setIsVisible] = React.useState(false);
+  const [hasToggled, setHasToggled] = React.useState(false);
+  const swap = hasToggled ? ' omc-icon-swap' : '';
   const label = isVisible ? hideLabel : revealLabel;
   return (
     <Input
@@ -235,10 +246,17 @@ export function PasswordInput({
             type="button"
             aria-label={label}
             aria-pressed={isVisible}
-            onClick={() => setIsVisible((prev) => !prev)}
+            onClick={() => {
+              setIsVisible(!isVisible);
+              setHasToggled(true);
+              onVisibleChange?.(!isVisible);
+            }}
             className="inline-flex items-center justify-center border-0 bg-transparent p-0 text-muted-foreground hover:text-foreground cursor-pointer rounded-xs"
           >
-            {isVisible ? <Eye className="size-3.5" aria-hidden="true" /> : <EyeOff className="size-3.5" aria-hidden="true" />}
+            {/* Keyed, so each change plays the swap: the new eye turns in where the old one was. */}
+            {isVisible
+              ? <Eye key="shown" className={`size-3.5${swap}`} aria-hidden="true" />
+              : <EyeOff key="hidden" className={`size-3.5${swap}`} aria-hidden="true" />}
           </button>
         ) : undefined
       }

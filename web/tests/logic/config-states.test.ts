@@ -5,7 +5,13 @@ import {
   updateFieldWithBaseline,
   isConfigSemanticallyEqual,
 } from '../../src/components/config/configDirty.ts';
-import { ALL_CONFIG_FIELDS, type ConfigFieldDefinition } from '../../src/types/configSchema.ts';
+import {
+  ALL_CONFIG_FIELDS,
+  ANTIGRAVITY_AICODE_ENDPOINT_MODES,
+  CLAUDE_CLOAK_ENTRYPOINTS,
+  CONFIG_GROUPS,
+  type ConfigFieldDefinition,
+} from '../../src/types/configSchema.ts';
 import { readOutline } from '../../src/components/config/outlineReading.ts';
 import { describeConfigSaveError } from '../../src/components/config/configSaveErrors.ts';
 import { ApiError } from '../../src/api/client.ts';
@@ -54,6 +60,60 @@ test('Every session-affinity rebind mode CPA accepts is offered', () => {
     schemaField('routingSessionAffinityRebindOn').options?.map((option) => option.value),
     ['any', 'quota', 'never'],
   );
+
+  const modelsField = schemaField('routingSessionAffinityRebindOnModels');
+  assert.equal(modelsField.sectionId, 'network');
+  assert.equal(modelsField.type, 'string_list');
+  assert.equal(modelsField.placeholderKey, 'cfg.string_list_placeholder');
+  assert.deepEqual(modelsField.yamlPath, ['routing', 'session-affinity-rebind-on-models']);
+
+  const group = CONFIG_GROUPS.find((item) => item.id === 'grp_routing_affinity');
+  assert.ok(group);
+  const rebindOnIndex = group.fieldIds.indexOf('routingSessionAffinityRebindOn');
+  assert.ok(rebindOnIndex >= 0);
+  assert.equal(group.fieldIds[rebindOnIndex + 1], 'routingSessionAffinityRebindOnModels');
+});
+
+test('Antigravity behavior exposes AICode endpoint modes from the shared tuple and TOS refresh skip', () => {
+  const modeField = schemaField('antigravityAICodeEndpointMode');
+  assert.deepEqual(
+    modeField.options?.map((option) => option.value),
+    [...ANTIGRAVITY_AICODE_ENDPOINT_MODES],
+  );
+  assert.deepEqual(modeField.yamlPath, ['oauth', 'providers', 'antigravity', 'aicode-endpoint-mode']);
+  assert.equal(modeField.defaultValue, 'v1internal');
+
+  const skipField = schemaField('antigravitySkipRefreshOnTOSViolation');
+  assert.deepEqual(skipField.yamlPath, ['oauth', 'providers', 'antigravity', 'skip-refresh-on-tos-violation']);
+  assert.equal(skipField.defaultValue, false);
+
+  const group = CONFIG_GROUPS.find((item) => item.id === 'grp_antigravity_behavior');
+  assert.ok(group?.fieldIds.includes('antigravityAICodeEndpointMode'));
+  assert.ok(group?.fieldIds.includes('antigravitySkipRefreshOnTOSViolation'));
+});
+
+test('Claude behavior exposes cloak entrypoint from the shared tuple and system-prompt prefix fields', () => {
+  const entrypointField = schemaField('claudeCloakEntrypoint');
+  assert.equal(entrypointField.type, 'select');
+  assert.deepEqual(
+    entrypointField.options?.map((option) => option.value),
+    [...CLAUDE_CLOAK_ENTRYPOINTS],
+  );
+  assert.deepEqual(entrypointField.yamlPath, ['upstream', 'claude', 'cloak', 'entrypoint']);
+  assert.equal(entrypointField.defaultValue, 'cli');
+
+  const prefixField = schemaField('claudeCloakSystemPromptPrefix');
+  assert.equal(prefixField.type, 'textarea');
+  assert.deepEqual(prefixField.yamlPath, ['upstream', 'claude', 'cloak', 'system-prompt-prefix']);
+
+  const prefixFileField = schemaField('claudeCloakSystemPromptPrefixFile');
+  assert.equal(prefixFileField.type, 'string');
+  assert.deepEqual(prefixFileField.yamlPath, ['upstream', 'claude', 'cloak', 'system-prompt-prefix-file']);
+
+  const group = CONFIG_GROUPS.find((item) => item.id === 'grp_claude_behavior');
+  assert.ok(group?.fieldIds.includes('claudeCloakEntrypoint'));
+  assert.ok(group?.fieldIds.includes('claudeCloakSystemPromptPrefix'));
+  assert.ok(group?.fieldIds.includes('claudeCloakSystemPromptPrefixFile'));
 });
 
 test('State Machine: Initial -> Loading -> Error blocks editing and saving', () => {

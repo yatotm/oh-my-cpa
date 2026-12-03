@@ -11,7 +11,7 @@ This guide explains design intent. Theme values and component APIs live in code.
 | Motion tokens and CSS variable projection | [`themeConfig.ts`](../../web/src/theme/themeConfig.ts) |
 | Global CSS, Tailwind token bridge and initial render | [`index.css`](../../web/src/index.css) |
 | Corner scale for UI primitives, canvas painters and exports | [`radius.ts`](../../web/src/theme/radius.ts) |
-| Typeface selection and assets | [`web/src/theme`](../../web/src/theme) |
+| Type scale, typefaces and font roles | [`index.css`](../../web/src/index.css), [`typography.ts`](../../web/src/theme/typography.ts), [`fonts.ts`](../../web/src/types/fonts.ts) |
 | Headless Base UI / shadcn primitives | [`web/src/components/ui`](../../web/src/components/ui) |
 | Shared console primitives | [`web/src/components/common`](../../web/src/components/common) |
 | Event and state feedback | [`web/src/components/feedback`](../../web/src/components/feedback) |
@@ -36,12 +36,8 @@ Surfaces are edged by soft layered shadows rather than drawn borders (see
 [Edges and elevation](#edges-and-elevation)). Group related content through enclosure rather
 than a stack of headings and dividers.
 
-Use the UI font role for interface prose, the mono role for code and aligned values,
-and tabular numerals for changing measurements. The default typeface is
-Sarasa Mono SC: its Latin side is bundled and hinted, the CJK glyphs it leaves out come from Google
-Fonts' Noto Sans SC, the same Source Han Sans design (`web/src/theme/cjkFont.ts`).
-Operator-selected fonts must preserve readability.
-Publisher-owned plugin logos are optional assets, as described below.
+Text follows the [type system](#typography). Publisher-owned plugin logos are optional assets,
+as described below.
 
 Text inks have roles with their own contrast floors (`CONTRAST_FLOORS` in `palette.ts`): body
 text, the hint step (`--muted`) and the footnote step (`--meta`). The footnote step is for quiet
@@ -70,6 +66,34 @@ request detail and keeps the secondary ink. The duration ramp's stops are solved
 the blends they produce, on row, hover and selection fills, so every reading between them
 keeps its contrast; the cache-rate ramp holds only its two stops and promises nothing
 about the blends between them.
+
+## Typography
+
+The console ships no typeface. Each role defaults to the platform's own stack, chosen before the
+first frame by platform family (`data-font-platform`): Apple's system faces on macOS and Linux,
+Segoe UI with Microsoft YaHei on Windows, so a Windows face an office suite installs on a Mac
+never draws that Mac's Chinese. An operator may choose a built-in, a family from the deployment's
+font library, or a family installed on their own device; the first two are shared through the
+`omc_fonts` preference, while a device family stays in that browser, because another device may not
+have it (`types/fonts.ts`).
+
+There are two roles, and what a piece of text *is* decides its role, not where it sits:
+
+- **Mono (`--font-mono`)** for every data value: numbers and measurements in a data position,
+  timestamps, model ids and names, keys and masks, request ids, hashes, file names, paths, URLs,
+  status codes, header names, config keys, versions and code. Put the role on the element that
+  holds the value, or use `.terminal-mono`; `code`, `pre`, `kbd` and `time` take it already.
+- **Interface (`--font-ui`)** for labels, headings, prose, controls, status words and the names
+  people give things. A translated sentence keeps the interface face even when it carries a
+  number, and a container that pairs a label with a value is never mono as a whole.
+
+The scale has six sizes named by role - `caption` 12, `body` 13, `title` 16, `heading` 20,
+`figure` 24, `display` 32 - three weights (400, 500 for a label that must hold beside a value,
+600 for titles and figures), three leadings and three trackings; `index.css` documents each step
+and `TEXT` in `theme/typography.ts` carries the sizes to charts and editors. A stylesheet names a
+step, never a length: the only literal sizes are icon glyphs drawn from a font, marked
+`/* glyph */`. A logic test holds every stylesheet and Tailwind class to the scale and the two
+roles.
 
 ## Corners
 
@@ -376,6 +400,10 @@ A tooltip earns its place when it:
 
 It does not repeat visible text, restate what the control's label already says ("click to
 filter", "click to select"), carry content the reader needs to complete a task, or hold an action.
+One exception: a stacked-column readout pinned by a tap stays open for reading, and its rows choose
+the series they name, because a finger cannot hit a segment a few pixels tall. On a plot too
+narrow to hold it beside a column, the readout docks above the plot, or below it when the screen
+has no room above, so it never covers the columns.
 The delegated layers and `Tooltip` refuse to open a plain hint whose text equals the trigger's own
 visible text, so an exact count beside a count already printed in full stays quiet on its own.
 
@@ -396,7 +424,10 @@ separators or by stacking ad-hoc `<div>` lines.
 
 ## Feedback and loading
 
-- Toasts describe events: a completed save, a failed operation, a copied value.
+- Toasts describe events: a completed save, a failed operation, a copied value. They sit at the top
+  centre (up to three visible), hug compact single-line confirmations, stay for a uniform 4s (6s
+  with an action; persistent only for per-target reports, active work, or explicit diagnostics),
+  and pause while hovered, keyboard-focused, swiped, or while the tab is hidden.
 - Inline notices describe persistent state: unavailable data or required configuration.
 - Field validation belongs beside the field. Do not repeat the same failure in a toast,
   banner and dialog.
@@ -437,13 +468,22 @@ Charts are the exception. A chart's marks are hundreds of SVG nodes, so a new da
 once inside an element-scoped view transition
 ([`useChartMorph`](../../web/src/charts/useChartMorph.ts)) that cross-fades the chart on the
 compositor, and the chart library's own tween stays off. Where motion is reduced the new data simply
-lands, and so does a cross-fade where scoped transitions are missing. A stacked bar chart whose next
-drawing keeps its buckets and some of its series (a series picked out of the stack, a legend toggle,
-another metric, a revision) glides instead ([`barGlide`](../../web/src/charts/barGlide.tsx)): each
-segment drawn on both sides travels from its old box to its new one on one Web Animations transform,
-an arriving segment fades in where it belongs once the others are nearly home, and a leaving one
-goes at once, so the reader sees the same bars change rather than one picture replace another.
-Another grouping, window or bucket size, or more segments than a frame can move, still cross-fades.
+lands, and so does a cross-fade where scoped transitions are missing.
+
+Stacked columns over time are the console's own drawing
+([`StackedColumns`](../../web/src/charts/StackedColumns.tsx)) rather than a library's, because they
+are read by running along them. The column under the pointer, a finger or the arrow keys is picked
+up onto the selected plate at once while the others step back - their colour mixed toward the
+ground, never faded - and one readout glides beside it on the `answer` spring. A pointer on a segment
+reads that series: the rest of its column steps back too, its row leads the readout and a click
+chooses it; the arrow keys reach the same with up and down. Empty plot above the columns reads
+nothing under a cursor. A finger reads the whole column band under it at any height and pins that
+reading; the readout's rows then choose a series. A chosen series stays lit in every column while
+another is read. A share too thin to
+draw apart from its neighbours is left out of the drawing, never out of the readout. A new drawing eases each segment to
+its new height a beat after its left neighbour, and the first one grows out of the baseline once it
+is on screen, so a poll, a regrouping or a series picked out of the stack reads as the same columns
+changing. A drawing with more segments than a frame can move lands at once.
 
 The request list is the other exception. Its rows are virtualized and placed by transforms the list
 owns, so a record arriving at the live edge is carried in by the list itself

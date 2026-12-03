@@ -1,7 +1,7 @@
 import { prefixedKey } from '../../i18n/catalog';
 import React from 'react';
 
-import { Table } from '@/components/ui/table';
+import { DataTable } from '@/components/common/DataTable';
 import { Button } from '@/components/ui/button';
 import { NumberInput } from '../common/NumberInput';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
@@ -140,7 +140,7 @@ export const ConfigBackupsButton: React.FC<ConfigBackupsButtonProps> = ({ isDirt
           <div className={styles['backups-retention']}>
             <span>{t('cfg.backups_retention')}</span>
             <NumberInput
-              size="small"
+              size="sm"
               min={settings?.retention_min ?? 5}
               max={settings?.retention_max ?? 100}
               precision={0}
@@ -170,9 +170,9 @@ export const ConfigBackupsButton: React.FC<ConfigBackupsButtonProps> = ({ isDirt
             {t('cfg.backups_create')}
           </Button>
         </div>
-        <Table<ConfigBackup>
+        <DataTable<ConfigBackup>
           className={styles['backups-table']}
-          size="small"
+          size="sm"
           rowKey="id"
           pagination={false}
           loading={backupsQuery.isPending}

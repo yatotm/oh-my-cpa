@@ -1,15 +1,15 @@
 import { useTimeZone } from '../../utils/TimeZoneProvider';
 import React from 'react';
-import { Collapse } from '@/components/ui/accordion';
+import { Collapse } from '@/components/common/Collapse';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Segmented } from '@/components/ui/segmented';
 import { ResponsiveSegmented } from '../common/ResponsiveSegmented';
-import { Tabs } from '@/components/ui/tabs';
+import { DeclarativeTabs } from '@/components/common/DeclarativeTabs';
 import { NumberInput } from '../common/NumberInput';
 import { ParagraphPlaceholder } from '../common/ContentPlaceholder';
 import dayjs from '../../utils/time';
-import clsx from 'clsx';
+import { cn } from '@/lib/utils';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { EditOutlined, LinkOutlined, PlusOutlined, ThunderboltOutlined } from '../icons';
 import { api } from '../../api/client';
@@ -360,7 +360,7 @@ export const PriceEditorDrawer: React.FC<PriceEditorDrawerProps> = ({ model, cha
       data-testid="pricing-editor"
     >
       {scopes.length > 1 && (
-        <Tabs
+        <DeclarativeTabs
           className={styles.scopes}
           listClassName="scroll-fade-x"
           activeKey={scope}
@@ -530,7 +530,7 @@ export const PriceEditorDrawer: React.FC<PriceEditorDrawerProps> = ({ model, cha
                         <span className={styles['rate-reference']}>
                           {t('pricing.editor.reference', { price: formatRatePer1M(reference[referenceField]) })}
                           {delta !== null && Math.abs(delta) >= 0.0005 && (
-                            <span className={clsx(styles['rate-delta'], delta > 0 ? styles['rate-up'] : styles['rate-down'])}>
+                            <span className={cn(styles['rate-delta'], delta > 0 ? styles['rate-up'] : styles['rate-down'])}>
                               {delta > 0 ? '+' : ''}{(delta * 100).toFixed(delta > -0.1 && delta < 0.1 ? 1 : 0)}%
                             </span>
                           )}
@@ -592,7 +592,7 @@ export const PriceEditorDrawer: React.FC<PriceEditorDrawerProps> = ({ model, cha
 
           <Collapse
             ghost
-            size="small"
+            size="sm"
             items={[{
               key: 'history',
               label: t('pricing.editor.history'),
@@ -812,7 +812,7 @@ const PriceHistory: React.FC<{ versions: PriceVersion[] }> = ({ versions }) => {
   return (
     <ol className={styles.history}>
       {versions.map((version) => (
-        <li key={version.id} className={clsx(styles['history-item'], !version.available && styles['history-retired'])}>
+        <li key={version.id} className={cn(styles['history-item'], !version.available && styles['history-retired'])}>
           <time dateTime={new Date(version.effective_from_ms).toISOString()}>
             {dayjs(version.effective_from_ms).format('YYYY-MM-DD HH:mm')}
           </time>

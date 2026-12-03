@@ -278,7 +278,7 @@ export const PricingPage: React.FC = () => {
       <label className={styles['sync-schedule']}>
         <span>{t('pricing.sync.auto_label')}</span>
         <Select
-          size="small"
+          size="sm"
           value={data?.sync.state.auto_sync_interval_hours ?? 24}
           onChange={(value) => scheduleMutation.mutate(value)}
           loading={scheduleMutation.isPending}
@@ -346,7 +346,7 @@ export const PricingPage: React.FC = () => {
                 )}
               />
               <PopoverContent placement="bottomRight">
-                <PopoverTitle className="m-0 mb-2 text-base font-semibold text-foreground">
+                <PopoverTitle className="m-0 mb-2 text-body font-semibold text-foreground">
                   {t('pricing.sync.title')}
                 </PopoverTitle>
                 {syncPanel}

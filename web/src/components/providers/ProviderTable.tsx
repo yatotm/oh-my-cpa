@@ -1,10 +1,12 @@
 import React from 'react';
 import { MetaLine } from '../common/MetaLine';
-import clsx from 'clsx';
+import { cn } from '@/lib/utils';
 import {
   DropdownMenu,
   DropdownMenuContent,
+  DropdownMenuGroup,
   DropdownMenuItem,
+  DropdownMenuLinkItem,
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
@@ -14,7 +16,7 @@ import { Switch } from '../common/Switch';
 import { PriorityBadge } from '../common/PriorityBadge';
 import { GlyphBadge } from '../common/GlyphBadge';
 import { BoxOutlined, DeleteOutlined, EditOutlined, ExternalLinkOutlined, KeyOutlined, MoreOutlined, PictureOutlined, RenameOutlined, TagOutlined } from '../icons';
-import type { ColumnsType } from '@/components/ui/table';
+import type { ColumnsType } from '@/components/common/DataTable';
 
 import { useT } from '../../i18n';
 import { LobeIcon, ProviderMark } from '../LobeIcon';
@@ -201,7 +203,7 @@ export function ProviderTable({
             >
               <ProviderMark provider={record} sources={{ providerIcons, pluginLogos }} size={22} />
             </div>
-            <div className={clsx(styles['provider-text'], inlineNameEditableClass, inlineNamePersistentClass)}>
+            <div className={cn(styles['provider-text'], inlineNameEditableClass, inlineNamePersistentClass)}>
               <div className={styles['provider-name']}>
                 {renamingID === record.id ? (
                   <InlineNameEditor
@@ -377,8 +379,8 @@ export function ProviderTable({
       render: (_, record) => {
         // The switch shows the operator's newest intent while a toggle is in
         // flight, so a second click is visible immediately instead of the row
-        // flicking back to the state the server has not updated yet. Do not use
-        // antd's loading prop here: it forces the switch disabled and swallows
+        // flicking back to the state the server has not updated yet. Do not pass
+        // `loading` to `Switch` here: it forces the switch disabled and swallows
         // the rapid reversal the queue exists to preserve. Keep the pending
         // state available to assistive tech without blocking input.
         return (
@@ -485,7 +487,7 @@ export function ProviderTable({
               <MetaLine>
                 {t('pro.window_24h')}
                 {row.total === 0 ? t('pro.traffic_none') : t('pro.traffic_requests', { n: row.total.toLocaleString() })}
-                {row.total > 0 && <span className={clsx(isLowRate && styles[`tone-${tone}`])}>{`${(row.successRate ?? 0).toFixed(1)}%`}</span>}
+                {row.total > 0 && <span className={cn(isLowRate && styles[`tone-${tone}`])}>{`${(row.successRate ?? 0).toFixed(1)}%`}</span>}
               </MetaLine>
             </span>
           )}
@@ -531,27 +533,33 @@ export function ProviderTable({
               }
             />
             <DropdownMenuContent placement="bottomRight">
-              <DropdownMenuItem icon={<EditOutlined />} onClick={() => handleOpenEdit(record)}>
-                {t('common.edit')}
-              </DropdownMenuItem>
-              <DropdownMenuItem icon={<RenameOutlined />} onClick={() => setRenamingID(record.id)}>
-                {t('af.rename')}
-              </DropdownMenuItem>
-              <DropdownMenuItem icon={<PictureOutlined />} onClick={() => openIconPicker(record)}>
-                {t('pro.change_icon')}
-              </DropdownMenuItem>
-              {website && (
-                <DropdownMenuItem
-                  icon={<ExternalLinkOutlined />}
-                  render={<a href={website} target="_blank" rel="noopener noreferrer" />}
-                >
-                  {t('pro.field_website')}
+              <DropdownMenuGroup>
+                <DropdownMenuItem icon={<EditOutlined />} onClick={() => handleOpenEdit(record)}>
+                  {t('common.edit')}
                 </DropdownMenuItem>
-              )}
+                <DropdownMenuItem icon={<RenameOutlined />} onClick={() => setRenamingID(record.id)}>
+                  {t('af.rename')}
+                </DropdownMenuItem>
+                <DropdownMenuItem icon={<PictureOutlined />} onClick={() => openIconPicker(record)}>
+                  {t('pro.change_icon')}
+                </DropdownMenuItem>
+                {website && (
+                  <DropdownMenuLinkItem
+                    icon={<ExternalLinkOutlined />}
+                    href={website}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                  >
+                    {t('pro.field_website')}
+                  </DropdownMenuLinkItem>
+                )}
+              </DropdownMenuGroup>
               <DropdownMenuSeparator />
-              <DropdownMenuItem icon={<DeleteOutlined />} danger onClick={confirmDelete}>
-                {t('common.delete')}
-              </DropdownMenuItem>
+              <DropdownMenuGroup>
+                <DropdownMenuItem icon={<DeleteOutlined />} danger onClick={confirmDelete}>
+                  {t('common.delete')}
+                </DropdownMenuItem>
+              </DropdownMenuGroup>
             </DropdownMenuContent>
           </DropdownMenu>
           <RowContextHandle name={record.name} variant="inline" />

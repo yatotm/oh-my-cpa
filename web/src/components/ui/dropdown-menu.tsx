@@ -2,6 +2,7 @@ import * as React from 'react';
 import { Menu as MenuPrimitive } from '@base-ui/react/menu';
 import { Check } from 'lucide-react';
 import { cn } from '@/lib/utils';
+import { OVERLAY_Z } from '@/components/ui/overlay-z';
 import { resolveFloatingPlacement, type FloatingPlacement } from './popover';
 
 export interface DropdownMenuProps extends Omit<MenuPrimitive.Root.Props, 'onOpenChange'> {
@@ -48,8 +49,8 @@ export function DropdownMenuContent({
         sideOffset={sideOffset}
         alignOffset={alignOffset}
         collisionPadding={12}
-        style={{ zIndex: 1060 }}
-        className="z-[1060] outline-none"
+        style={{ zIndex: OVERLAY_Z.dropdownMenu }}
+        className="outline-none"
       >
         <MenuPrimitive.Popup
           data-slot="dropdown-menu-content"
@@ -63,6 +64,24 @@ export function DropdownMenuContent({
         </MenuPrimitive.Popup>
       </MenuPrimitive.Positioner>
     </MenuPrimitive.Portal>
+  );
+}
+
+export type DropdownMenuGroupProps = MenuPrimitive.Group.Props;
+
+export function DropdownMenuGroup(props: DropdownMenuGroupProps) {
+  return <MenuPrimitive.Group data-slot="dropdown-menu-group" {...props} />;
+}
+
+function dropdownMenuItemClassName(danger: boolean, className?: string) {
+  return cn(
+    'flex min-h-8 [@media(pointer:coarse)]:min-h-10 w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-body text-foreground no-underline outline-none cursor-pointer',
+    'transition-colors',
+    'data-highlighted:bg-hover',
+    danger && 'text-danger data-highlighted:bg-[color-mix(in_srgb,var(--danger)_12%,transparent)] data-highlighted:text-danger',
+    'data-disabled:cursor-not-allowed data-disabled:opacity-50',
+    '[&_svg]:size-4 [&_svg]:shrink-0',
+    className,
   );
 }
 
@@ -83,15 +102,7 @@ export function DropdownMenuItem({
     <MenuPrimitive.Item
       data-slot="dropdown-menu-item"
       data-danger={danger ? '' : undefined}
-      className={cn(
-        'flex min-h-8 [@media(pointer:coarse)]:min-h-10 w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-md text-foreground no-underline outline-none cursor-pointer',
-        'transition-colors',
-        'data-highlighted:bg-hover',
-        danger && 'text-danger data-highlighted:bg-[color-mix(in_srgb,var(--danger)_12%,transparent)] data-highlighted:text-danger',
-        'data-disabled:cursor-not-allowed data-disabled:opacity-50',
-        '[&_svg]:size-4 [&_svg]:shrink-0',
-        className,
-      )}
+      className={dropdownMenuItemClassName(danger, className)}
       {...props}
     >
       {icon !== undefined && icon !== null && (
@@ -101,6 +112,38 @@ export function DropdownMenuItem({
       )}
       <span className="flex-1 min-w-0">{children}</span>
     </MenuPrimitive.Item>
+  );
+}
+
+export interface DropdownMenuLinkItemProps extends Omit<MenuPrimitive.LinkItem.Props, 'className'> {
+  icon?: React.ReactNode;
+  danger?: boolean;
+  className?: string;
+}
+
+export function DropdownMenuLinkItem({
+  icon,
+  danger = false,
+  closeOnClick = true,
+  className,
+  children,
+  ...props
+}: DropdownMenuLinkItemProps) {
+  return (
+    <MenuPrimitive.LinkItem
+      closeOnClick={closeOnClick}
+      data-slot="dropdown-menu-link-item"
+      data-danger={danger ? '' : undefined}
+      className={dropdownMenuItemClassName(danger, className)}
+      {...props}
+    >
+      {icon !== undefined && icon !== null && (
+        <span className={cn('inline-flex items-center shrink-0', !danger && 'text-muted-foreground')} aria-hidden="true">
+          {icon}
+        </span>
+      )}
+      <span className="flex-1 min-w-0">{children}</span>
+    </MenuPrimitive.LinkItem>
   );
 }
 
@@ -121,7 +164,7 @@ export function DropdownMenuRadioItem({
       closeOnClick={closeOnClick}
       data-slot="dropdown-menu-radio-item"
       className={cn(
-        'flex min-h-8 [@media(pointer:coarse)]:min-h-10 w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-md text-foreground outline-none cursor-pointer',
+        'flex min-h-8 [@media(pointer:coarse)]:min-h-10 w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-body text-foreground outline-none cursor-pointer',
         'transition-colors',
         'data-highlighted:bg-hover',
         'data-checked:bg-selected data-checked:font-medium',
@@ -153,11 +196,15 @@ export function DropdownMenuSeparator({ className, ...props }: React.HTMLAttribu
   );
 }
 
-export function DropdownMenuLabel({ className, ...props }: React.HTMLAttributes<HTMLDivElement>) {
+export interface DropdownMenuLabelProps extends Omit<MenuPrimitive.GroupLabel.Props, 'className'> {
+  className?: string;
+}
+
+export function DropdownMenuLabel({ className, ...props }: DropdownMenuLabelProps) {
   return (
-    <div
+    <MenuPrimitive.GroupLabel
       data-slot="dropdown-menu-label"
-      className={cn('px-2.5 py-1 text-xs font-medium text-muted-foreground', className)}
+      className={cn('px-2.5 py-1 text-caption font-medium text-muted-foreground', className)}
       {...props}
     />
   );

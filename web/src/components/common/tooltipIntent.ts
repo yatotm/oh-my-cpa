@@ -2,7 +2,7 @@
  * When a tooltip may open. Shared by the console's `Tooltip` and the request list's delegated
  * popup, so every hint in the console answers the same gestures the same way.
  *
- * A tooltip is an answer to a reader who has stopped on something and wants its name. Ant Design's
+ * A tooltip is an answer to a reader who has stopped on something and wants its name. A plain
  * hover trigger answers any `mouseenter`, and three of those are not a reader stopping: a click,
  * whose pointer then rests on the control it pressed (so the hint rose over the menu the press
  * opened); a layout that moved a control under a still pointer; and a tap, which a touch browser
@@ -29,6 +29,11 @@ export function hoverIntentDelay(now = performance.now()): number {
 /** Records that a shown hint closed, which opens the warm window. */
 export function noteHintClosed(): void {
   lastClosedAt = performance.now();
+}
+
+/** Resets fallback hover-warmup state between tests. */
+export function resetHintWarmup(): void {
+  lastClosedAt = Number.NEGATIVE_INFINITY;
 }
 
 const CONTROL_SELECTOR = [

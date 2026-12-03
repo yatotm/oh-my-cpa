@@ -1,5 +1,5 @@
 import React, { type ReactNode } from 'react';
-import clsx from 'clsx';
+import { cn } from '@/lib/utils';
 import { useProgressTask } from '../../hooks/useProgressTask';
 import {
   CodeLinesPlaceholder,
@@ -75,7 +75,7 @@ export function StatTilesPlaceholder({
 }) {
   return (
     <div
-      className={clsx('placeholder-stat-tiles', className)}
+      className={cn('placeholder-stat-tiles', className)}
       style={{ '--placeholder-tile-count': count } as React.CSSProperties}
       aria-hidden="true"
     >
@@ -105,7 +105,7 @@ export function ToolbarPlaceholder({
   className?: string;
 }) {
   return (
-    <div className={clsx('placeholder-toolbar', className)} aria-hidden="true">
+    <div className={cn('placeholder-toolbar', className)} aria-hidden="true">
       <Placeholder width={236} height={32} row={row} className="is-control placeholder-toolbar-search" />
       {hasFilter && (
         <Placeholder width={116} height={32} row={row} className="is-control placeholder-toolbar-filter" />
@@ -146,7 +146,7 @@ export function CardsPlaceholder({
   className?: string;
 }) {
   return (
-    <div className={clsx('placeholder-cards', variant === 'model' && 'is-model-cards', className)} aria-hidden="true">
+    <div className={cn('placeholder-cards', variant === 'model' && 'is-model-cards', className)} aria-hidden="true">
       {Array.from({ length: count }, (_, index) => {
         const cardRow = row + Math.floor(index / 2);
         if (variant === 'model') {
@@ -184,7 +184,7 @@ export function CardsPlaceholder({
               <Placeholder width="68%" row={cardRow + 1} className="placeholder-line is-meta" />
             </div>
             <div className="placeholder-card-foot">
-              <Placeholder width={56} height={20} row={cardRow + 2} className="is-pill" />
+              <Placeholder width={56} height={20} row={cardRow + 2} />
               <Placeholder width={36} height={20} row={cardRow + 2} className="is-pill" />
             </div>
           </div>
@@ -237,7 +237,7 @@ export function ChartLinesPlaceholder({
           return (
             <span
               key={cell}
-              className={clsx('placeholder-rhythm-cell', isMid && 'is-mid')}
+              className={cn('placeholder-rhythm-cell', isMid && 'is-mid')}
               style={{ '--placeholder-row': row + (col % 6) } as React.CSSProperties}
             />
           );
@@ -334,7 +334,7 @@ export function TrendsSkeleton({
   isImmediate?: boolean;
 }) {
   return (
-    <div className={clsx(hasHeader && 'terminal-page')}>
+    <div className={cn(hasHeader && 'terminal-page')}>
       <LoadingRegion isImmediate={isImmediate} className="placeholder-stack">
         {hasHeader && (
           <PageHeadPlaceholder
@@ -379,7 +379,7 @@ export function InsightsSkeleton({
   isImmediate?: boolean;
 }) {
   return (
-    <div className={clsx(hasHeader && 'terminal-page')}>
+    <div className={cn(hasHeader && 'terminal-page')}>
       <LoadingRegion isImmediate={isImmediate} className="placeholder-stack">
         {hasHeader && (
           <PageHeadPlaceholder
@@ -428,7 +428,7 @@ export function InsightsSkeleton({
                       <Placeholder width={92 + ((panel + item) % 3) * 18} row={4 + item} className="placeholder-line" />
                       <Placeholder width={42} row={4 + item} className="placeholder-line is-meta" />
                     </div>
-                    <Placeholder width={`${bar}%`} height={6} row={4 + item} className="is-pill" />
+                    <Placeholder width={`${bar}%`} height={6} row={4 + item} className="is-mark" />
                   </div>
                 ))}
               </div>
@@ -487,7 +487,7 @@ export function RankingStandingsPlaceholder({
               </span>
             </span>
             <span className="placeholder-standing-metric">
-              <Placeholder width={64} height={4} row={rowIndex} className="is-pill placeholder-standing-bar" />
+              <Placeholder width={64} height={4} row={rowIndex} className="is-mark placeholder-standing-bar" />
               <Placeholder width={48} row={rowIndex} className="placeholder-line" />
             </span>
             {details.map((col) => (
@@ -526,7 +526,7 @@ export function RankingBoardPlaceholder({
             </div>
             <div className="placeholder-stand-reading">
               <Placeholder width="38%" height={18} row={1} className="placeholder-stand-value" />
-              <Placeholder width="100%" height={4} row={1} className="is-pill" />
+              <Placeholder width="100%" height={4} row={1} className="is-mark" />
             </div>
             <div className="placeholder-stand-facts">
               {[0, 1, 2].map((fact) => (
@@ -578,7 +578,7 @@ export function RankingSkeleton({
   isImmediate?: boolean;
 }) {
   return (
-    <div className={clsx(hasHeader && 'terminal-page')}>
+    <div className={cn(hasHeader && 'terminal-page')}>
       <LoadingRegion isImmediate={isImmediate} className="placeholder-stack">
         {/* The real head's own boxes: the title in its line, the seat line under it, and on a phone
             the seat line alone beside the one action, as the page draws them. */}
@@ -609,9 +609,6 @@ export function RankingSkeleton({
           extra={<Placeholder width={280} height={28} className="is-control placeholder-desktop-only" />}
         >
           <RankingBoardPlaceholder />
-          <span className="placeholder-board-credit">
-            <Placeholder width={180} row={8} className="placeholder-line is-meta" />
-          </span>
         </Panel>
       </LoadingRegion>
     </div>
@@ -627,7 +624,7 @@ export function CatalogSkeleton({
   isImmediate?: boolean;
 }) {
   return (
-    <div className={clsx(hasHeader && 'terminal-page')}>
+    <div className={cn(hasHeader && 'terminal-page')}>
       <LoadingRegion isImmediate={isImmediate} className="placeholder-stack">
         {hasHeader && (
           <PageHeadPlaceholder
@@ -664,7 +661,7 @@ export function DirectorySkeleton({
   isImmediate?: boolean;
 }) {
   return (
-    <div className={clsx(hasHeader && 'terminal-page terminal-page-stack')}>
+    <div className={cn(hasHeader && 'terminal-page terminal-page-stack')}>
       <LoadingRegion isImmediate={isImmediate} className="placeholder-stack">
         {hasHeader && (
           <PageHeadPlaceholder
@@ -697,7 +694,7 @@ export function FleetSkeleton({
   isImmediate?: boolean;
 }) {
   return (
-    <div className={clsx(hasHeader && 'terminal-page')}>
+    <div className={cn(hasHeader && 'terminal-page')}>
       <LoadingRegion isImmediate={isImmediate} className="placeholder-stack">
         {hasHeader && (
           <PageHeadPlaceholder
@@ -735,7 +732,7 @@ export function RoutingSkeleton({
   isImmediate?: boolean;
 }) {
   return (
-    <div className={clsx(hasHeader && 'terminal-page terminal-page-stack')}>
+    <div className={cn(hasHeader && 'terminal-page terminal-page-stack')}>
       <LoadingRegion isImmediate={isImmediate} className="placeholder-stack">
         {hasHeader && <PageHeadPlaceholder titleWidth={132} />}
         <div className="placeholder-routing-workspace">
@@ -794,7 +791,7 @@ export function TableSkeleton({
   isImmediate?: boolean;
 }) {
   return (
-    <div className={clsx(hasHeader && 'terminal-page')}>
+    <div className={cn(hasHeader && 'terminal-page')}>
       <LoadingRegion isImmediate={isImmediate} className="placeholder-stack">
         {hasHeader && (
           <PageHeadPlaceholder
@@ -828,7 +825,7 @@ export function LogsSkeleton({
   isImmediate?: boolean;
 }) {
   return (
-    <div className={clsx(hasHeader && 'terminal-page logs-page')}>
+    <div className={cn(hasHeader && 'terminal-page logs-page')}>
       <LoadingRegion isImmediate={isImmediate} className="placeholder-stack">
         {hasHeader && (
           <PageHeadPlaceholder
@@ -858,7 +855,7 @@ export function WorkbenchSkeleton({
   isImmediate?: boolean;
 }) {
   return (
-    <div className={clsx(hasHeader && 'terminal-page config-page')}>
+    <div className={cn(hasHeader && 'terminal-page config-page')}>
       <LoadingRegion isImmediate={isImmediate} className="placeholder-stack">
         {hasHeader && (
           <PageHeadPlaceholder
@@ -875,7 +872,7 @@ export function WorkbenchSkeleton({
         <div className="placeholder-workbench">
           <div className="placeholder-workbench-nav placeholder-desktop-only" aria-hidden="true">
             {[74, 88, 66, 82, 72, 92, 68].map((width, idx) => (
-              <div key={idx} className={clsx('placeholder-workbench-nav-item', idx === 0 && 'is-selected')}>
+              <div key={idx} className={cn('placeholder-workbench-nav-item', idx === 0 && 'is-selected')}>
                 <Placeholder width={14} height={14} row={idx} />
                 <Placeholder width={width} row={idx} className="placeholder-line" />
               </div>
@@ -933,7 +930,7 @@ export function SystemSkeleton({
   isImmediate?: boolean;
 }) {
   return (
-    <div className={clsx(hasHeader && 'terminal-page terminal-page-stack system-page')}>
+    <div className={cn(hasHeader && 'terminal-page terminal-page-stack system-page')}>
       <LoadingRegion isImmediate={isImmediate} className="placeholder-stack">
         {hasHeader && <PageHeadPlaceholder titleWidth={128} />}
         <Panel
@@ -999,7 +996,7 @@ export function PluginsSkeleton({
   isImmediate?: boolean;
 }) {
   return (
-    <div className={clsx(hasHeader && 'terminal-page terminal-page-stack plugins-page')}>
+    <div className={cn(hasHeader && 'terminal-page terminal-page-stack plugins-page')}>
       <LoadingRegion isImmediate={isImmediate} className="placeholder-stack">
         {hasHeader && (
           <PageHeadPlaceholder
@@ -1039,7 +1036,7 @@ export function PluginHostSkeleton({
   className?: string;
 }) {
   return (
-    <LoadingRegion isImmediate={isImmediate} className={clsx('placeholder-plugin-host', className)}>
+    <LoadingRegion isImmediate={isImmediate} className={cn('placeholder-plugin-host', className)}>
       {hasBar && (
         <div className="placeholder-plugin-bar" aria-hidden="true">
           <Placeholder width={32} height={32} row={0} className="is-control" />
@@ -1073,7 +1070,7 @@ export function AuthorizeCardSkeleton({
   isImmediate?: boolean;
 }) {
   return (
-    <LoadingRegion isImmediate={isImmediate} className={clsx(isFullCard && 'auth-card shell-loading-auth-card placeholder-auth-card')}>
+    <LoadingRegion isImmediate={isImmediate} className={cn(isFullCard && 'auth-card shell-loading-auth-card placeholder-auth-card')}>
       {isFullCard && (
         <>
           <Placeholder width="56%" height={26} row={0} className="placeholder-title" />
@@ -1177,7 +1174,7 @@ export function ListLoading({
   label?: string;
 }) {
   return (
-    <LoadingRegion className={clsx('block-loading', className)} label={label}>
+    <LoadingRegion className={cn('block-loading', className)} label={label}>
       <ListPlaceholder rows={rows} isFramed={isFramed} />
     </LoadingRegion>
   );

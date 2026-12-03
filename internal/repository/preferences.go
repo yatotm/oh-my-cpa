@@ -80,6 +80,7 @@ const (
 	PreferenceTokenStyle          = "omc_token_style"
 	PreferenceTpsCalculationMode  = "omc_tps_calculation_mode"
 	PreferenceModelView           = "omc_models_view"
+	PreferenceHeatmapView         = "omc_heatmap_view"
 	PreferenceRequestModelIcons   = "omc_request_model_icons"
 	PreferenceDashboardComparison = "omc_dashboard_comparison"
 	PreferenceTheme               = "omc_theme"
@@ -125,10 +126,11 @@ const (
 	// adds is missing from an older document, and the console places and shows it by default.
 	PreferenceDashboardLayout = "omc_dashboard_layout"
 
-	// PreferenceFonts maps a typographic role - `ui` for the interface, `mono` for code
-	// and figures - to a built-in typeface or an installed family (`font:<id>`). A role
-	// left out uses the console's default. References to installed families are checked
-	// on write, and deleting a family clears the roles that used it.
+	// PreferenceFonts maps a typographic role - `ui` for the interface, `mono` for every
+	// data value - to a built-in typeface or a library family (`font:<id>`), the choices
+	// every device can draw. A family on one reader's device is kept by that browser alone.
+	// A role left out uses the console's default. References to library families are
+	// checked on write, and deleting a family clears the roles that used it.
 	PreferenceFonts = "omc_fonts"
 
 	// PreferencePlaygroundSession persists the single latest playground session:
@@ -163,7 +165,7 @@ const (
 	// interval in hours (0 disables scheduled refreshes while keeping manual refresh working).
 	PreferenceExchangeRateRefresh = "omc_exchange_rate_refresh"
 
-	// PreferenceOMCPluginSource is whether Oh My CPA's own plugin registry is listed in
+	// PreferenceOMCPluginSource is whether the OMC-Community plugin registry is listed in
 	// the plugin store. The server reads it: the store reconciles CPA's
 	// `plugins.store-sources` with it, which is what keeps the registry present without
 	// anyone configuring it and removes it when the operator switches it off. A

@@ -1,10 +1,11 @@
 import React from 'react';
-import clsx from 'clsx';
+import { cn } from '@/lib/utils';
 import { Select } from '@/components/ui/select';
 import { ButtonGroup } from '@/components/ui/button-group';
 import {
   DropdownMenu,
   DropdownMenuContent,
+  DropdownMenuGroup,
   DropdownMenuItem,
   DropdownMenuRadioGroup,
   DropdownMenuRadioItem,
@@ -50,7 +51,7 @@ const BUCKET_LABELS: Record<HealthBucket, MessageKey> = {
 function HealthFilter({ counts, isPending, lens, onLens }: Pick<FleetToolbarProps, 'counts' | 'isPending' | 'lens' | 'onLens'>) {
   const t = useT();
   return (
-    <div className={clsx(styles.health, 'scroll-fade-x')} role="group" aria-label={t('omc.fleet_health')} data-testid="oauth-health-filter">
+    <div className={cn(styles.health, 'scroll-fade-x')} role="group" aria-label={t('omc.fleet_health')} data-testid="oauth-health-filter">
       {HEALTH_BUCKETS.map((bucket) => {
         const count = counts[bucket];
         const isActive = lens === bucket;
@@ -59,12 +60,12 @@ function HealthFilter({ counts, isPending, lens, onLens }: Pick<FleetToolbarProp
           <button
             key={bucket}
             type="button"
-            className={clsx(styles.lens, isActive && styles['lens-active'])}
+            className={cn(styles.lens, isActive && styles['lens-active'])}
             aria-pressed={isActive}
             onClick={() => onLens(isActive ? 'all' : bucket)}
             data-health-lens={bucket}
           >
-            <span className={clsx(styles.pip, styles[`pip-${bucket}`])} aria-hidden="true" />
+            <span className={cn(styles.pip, styles[`pip-${bucket}`])} aria-hidden="true" />
             <span className={styles['lens-label']}>{t(BUCKET_LABELS[bucket])}</span>
             <span className={styles['lens-count']}>{isPending ? '—' : count}</span>
           </button>
@@ -136,7 +137,7 @@ export function FleetToolbar({
       <HealthFilter counts={counts} isPending={isPending} lens={lens} onLens={onLens} />
       {/* What narrows and orders the list sits with the search; how it is drawn and refreshed, with
           the verdicts. On a wide page the two groups read as one row of tools. */}
-      <div className={clsx(styles.tools, styles['query-tools'])}>
+      <div className={cn(styles.tools, styles['query-tools'])}>
         <Popover>
           <PopoverTrigger
             render={
@@ -231,7 +232,7 @@ export function FleetToolbar({
           data-testid="oauth-select-mode"
         />
       </div>
-      <div className={clsx(styles.tools, styles['view-tools'])}>
+      <div className={cn(styles.tools, styles['view-tools'])}>
         <Segmented<OAuthWorkspaceLayout>
           className={styles.layout}
           value={layout}
@@ -265,15 +266,17 @@ export function FleetToolbar({
               }
             />
             <DropdownMenuContent placement="bottomRight">
-              <DropdownMenuItem onClick={() => refresh.onRefresh('page')}>
-                {t('omc.refresh_scope_page', { n: refresh.page })}
-              </DropdownMenuItem>
-              <DropdownMenuItem onClick={() => refresh.onRefresh('filtered')}>
-                {t('omc.refresh_scope_filtered', { n: refresh.filtered })}
-              </DropdownMenuItem>
-              <DropdownMenuItem onClick={() => refresh.onRefresh('all')}>
-                {t('omc.refresh_scope_all', { n: refresh.all })}
-              </DropdownMenuItem>
+              <DropdownMenuGroup>
+                <DropdownMenuItem onClick={() => refresh.onRefresh('page')}>
+                  {t('omc.refresh_scope_page', { n: refresh.page })}
+                </DropdownMenuItem>
+                <DropdownMenuItem onClick={() => refresh.onRefresh('filtered')}>
+                  {t('omc.refresh_scope_filtered', { n: refresh.filtered })}
+                </DropdownMenuItem>
+                <DropdownMenuItem onClick={() => refresh.onRefresh('all')}>
+                  {t('omc.refresh_scope_all', { n: refresh.all })}
+                </DropdownMenuItem>
+              </DropdownMenuGroup>
             </DropdownMenuContent>
           </DropdownMenu>
         </ButtonGroup>

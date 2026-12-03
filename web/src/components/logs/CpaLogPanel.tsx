@@ -3,7 +3,7 @@ import { MetaLine } from '../common/MetaLine';
 import { formatGatewayTimestamp } from '../../utils/time';
 import React from 'react';
 import { createPortal } from 'react-dom';
-import { Tabs } from '@/components/ui/tabs';
+import { DeclarativeTabs } from '@/components/common/DeclarativeTabs';
 import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Segmented } from '@/components/ui/segmented';
@@ -21,7 +21,7 @@ import {
 } from '../icons';
 import { keepPreviousData, useMutation, useQuery } from '@tanstack/react-query';
 import dayjs from '../../utils/time';
-import type { ColumnsType } from '@/components/ui/table';
+import type { ColumnsType } from '@/components/common/DataTable';
 import { api, apiErrorCode, ApiError, describeError } from '../../api/client';
 import { useT } from '../../i18n';
 import { useLogTail } from '../../hooks/useLogTail';
@@ -70,8 +70,16 @@ import { Tooltip } from '../common/Tooltip';
 // Status classes are shown as the numeric class, not as invented English words:
 // the log line itself says 400, and a localized UI must not caption it SUCCESS
 // under a different reading language.
-/** Anything of antd's that Escape should close before it closes the fullscreen viewer. */
-const OPEN_OVERLAY_SELECTOR = '[data-slot="select-content"], [data-slot="combobox-content"], [data-slot="popover-content"], [data-slot="dialog-popup"], [data-slot="sheet-content"]';
+/** Open overlays that Escape should dismiss before exiting the fullscreen viewer. */
+const OPEN_OVERLAY_SELECTOR = [
+  '[data-slot="select-content"][data-open]',
+  '[data-slot="combobox-content"][data-open]',
+  '[data-slot="popover-content"][data-open]',
+  '[data-slot="dropdown-menu-content"][data-open]',
+  '[data-slot="dialog-content"][data-open]',
+  '[data-slot="alert-dialog-content"][data-open]',
+  '[data-slot="sheet-content"][data-open]',
+].join(', ');
 
 const STATUS_CLASS_LABELS: Record<LogStatusClass, string> = {
   all: '',
@@ -212,7 +220,7 @@ const ErrorLogFiles: React.FC<{ onView: (file: ErrorLogFile) => void }> = ({ onV
       isLoading={false}
       emptyText={t('logs.errors_empty')}
       phone={{ identity: 'name', actions: ['actions'] }}
-      tableProps={{ size: 'small' }}
+      tableProps={{ size: 'sm' }}
     />
   );
 };
@@ -542,8 +550,8 @@ export const CpaLogPanel: React.FC = () => {
             </div>
           )}
 
-          <Tabs
-            size="small"
+          <DeclarativeTabs
+            size="sm"
             activeKey={tab}
             onChange={(key) => setTab(key as 'tail' | 'errors')}
             items={[

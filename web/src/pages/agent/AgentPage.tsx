@@ -1,9 +1,10 @@
 import type { MessageKey } from '../../i18n/catalog';
 import React from 'react';
-import { clsx } from 'clsx';
+import { cn } from '@/lib/utils';
 import {
   DropdownMenu,
   DropdownMenuContent,
+  DropdownMenuGroup,
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
@@ -520,17 +521,19 @@ export function AgentPage() {
             }
           />
           <DropdownMenuContent placement="bottomRight">
-            {(['html', 'image', 'json'] as const).map((format) => (
-              <DropdownMenuItem
-                key={format}
-                onClick={() => {
-                  setIsExportMenuOpen(false);
-                  exportConversation(format);
-                }}
-              >
-                {t(`agent.export.${format}`)}
-              </DropdownMenuItem>
-            ))}
+            <DropdownMenuGroup>
+              {(['html', 'image', 'json'] as const).map((format) => (
+                <DropdownMenuItem
+                  key={format}
+                  onClick={() => {
+                    setIsExportMenuOpen(false);
+                    exportConversation(format);
+                  }}
+                >
+                  {t(`agent.export.${format}`)}
+                </DropdownMenuItem>
+              ))}
+            </DropdownMenuGroup>
           </DropdownMenuContent>
         </DropdownMenu>
       )}
@@ -644,7 +647,7 @@ export function AgentPage() {
           <h1 className="sr-only">{t('nav.agent')}</h1>
           {bar}
           <main className={styles['shell-main']}>
-            <div className={clsx(workspace['notices'], styles['shell-notices'])}>{notices}</div>
+            <div className={cn(workspace['notices'], styles['shell-notices'])}>{notices}</div>
             {session.isPending ? (
               <ThreadPlaceholder testId="agent-loading" hasComposer={false} />
             ) : (

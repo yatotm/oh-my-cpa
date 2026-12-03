@@ -1,5 +1,5 @@
 import React from 'react';
-import { Tabs } from '@/components/ui/tabs';
+import { DeclarativeTabs } from './DeclarativeTabs';
 import { AppstoreOutlined } from '../icons';
 import { providerDisplayName } from '../../types/providerMetadata';
 import { CredentialMark } from '../LobeIcon';
@@ -19,9 +19,9 @@ export interface ProviderFilterTabsProps {
 }
 
 /**
- * Shared provider filter tabs built on Ant Design Tabs, bent to the
+ * Shared provider filter tabs built on `DeclarativeTabs`, styled to the
  * terminal-flat spec:
- * - quiet underline with a var(--fg) ink bar, never antd blue
+ * - quiet underline with a var(--fg) ink bar, never a saturated accent bar
  * - mono count pills over var(--surface)/var(--border-soft), tabular numerals
  * - the provider's own brand mark, from its plugin when a plugin owns it and from
  *   the vendored catalog otherwise (Codex, Claude, Antigravity, xAI, Kimi, Devin,
@@ -66,11 +66,11 @@ export const ProviderFilterTabs: React.FC<ProviderFilterTabsProps> = ({
 
   return (
     <div className={styles['tabs-wrap']}>
-      <Tabs
+      <DeclarativeTabs
         activeKey={active}
         onChange={onChange}
         items={items}
-        size="small"
+        size="sm"
       />
     </div>
   );

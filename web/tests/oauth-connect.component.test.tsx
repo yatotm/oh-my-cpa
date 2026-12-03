@@ -10,6 +10,7 @@ import { OAuthConnectPanel } from '../src/pages/oauthManagement/OAuthConnectPane
 import { OAuthSessionStrip } from '../src/pages/oauthManagement/OAuthSessionStrip';
 import { useOAuthSessions } from '../src/pages/oauthManagement/useOAuthSessions';
 import { builtinOAuthProviderChoices, pluginOAuthProviderChoices, type OAuthProviderChoice } from '../src/pages/oauthProviderLogic';
+import { ThemeProvider } from '../src/theme/ThemeContext';
 import { installOmcApi, json } from './support/omcApi';
 import { renderWithOmc } from './support/render';
 
@@ -151,7 +152,7 @@ it('keeps targeted recovery pinned across failure/minimizing and verifies creden
 
     fireEvent.click(screen.getByTestId('minimize'));
     fireEvent.click(surface.baseElement.querySelector('[data-credential-verify]')!);
-    const confirmation = await screen.findByRole('dialog');
+    const confirmation = await screen.findByRole('alertdialog');
     await act(async () => { fireEvent.click(within(confirmation).getByRole('button', { name: 'Verify inference (uses tokens)' })); });
     await waitFor(() => expect(server.writes('/management/auth-files/verify').map(request => request.body)).toEqual([{ name: 'selected.json', auth_index: 'selected' }]));
     await waitFor(() => expect(changed).toHaveBeenCalledOnce());
@@ -194,7 +195,7 @@ it('surfaces 409 verification_not_applied as its own warning state on the recove
   );
   try {
     fireEvent.click(surface.baseElement.querySelector('[data-credential-verify]')!);
-    const confirmation = await screen.findByRole('dialog');
+    const confirmation = await screen.findByRole('alertdialog');
     await act(async () => {
       fireEvent.click(within(confirmation).getByRole('button', { name: t('recovery.verify') }));
     });
@@ -207,7 +208,7 @@ it('surfaces 409 verification_not_applied as its own warning state on the recove
     // A later successful verify clears the not-applied notice.
     mode = 'verified';
     fireEvent.click(surface.baseElement.querySelector('[data-credential-verify]')!);
-    const secondConfirmation = await screen.findByRole('dialog');
+    const secondConfirmation = await screen.findByRole('alertdialog');
     await act(async () => {
       fireEvent.click(within(secondConfirmation).getByRole('button', { name: t('recovery.verify') }));
     });
@@ -218,7 +219,7 @@ it('surfaces 409 verification_not_applied as its own warning state on the recove
     // the verified credential's mutation target rather than showing it on the new credential.
     mode = 'deferred_not_applied';
     fireEvent.click(surface.baseElement.querySelector('[data-credential-verify]')!);
-    const thirdConfirmation = await screen.findByRole('dialog');
+    const thirdConfirmation = await screen.findByRole('alertdialog');
     fireEvent.click(within(thirdConfirmation).getByRole('button', { name: t('recovery.verify') }));
     await waitFor(() => expect(releaseDeferred).toBeTypeOf('function'));
     await act(async () => { setActiveFile(siblingFile); });
@@ -229,7 +230,7 @@ it('surfaces 409 verification_not_applied as its own warning state on the recove
     // sandbox_reset renders localized copy rather than raw English error text.
     mode = 'sandbox_reset';
     fireEvent.click(surface.baseElement.querySelector('[data-credential-verify]')!);
-    const fourthConfirmation = await screen.findByRole('dialog');
+    const fourthConfirmation = await screen.findByRole('alertdialog');
     await act(async () => {
       fireEvent.click(within(fourthConfirmation).getByRole('button', { name: t('recovery.verify') }));
     });
@@ -430,5 +431,74 @@ it('runs GitHub Copilot device sign-in from the picker and supports targeted dev
   } finally {
     recoverySurface.unmount();
     vi.useRealTimers();
+  }
+});
+
+it('uses an icon-only OMC mark tag on OAuth picker tiles and keeps the full label once selected', async () => {
+  const t = makeT('en');
+  installOmcApi();
+  const pluginChoices: OAuthProviderChoice[] = [
+    {
+      id: 'omc-portal', title: 'Doubao Work', description: 'Plugin portal', iconId: '',
+      flow: 'plugin', group: 'plugin', isOmcPlugin: true, pluginId: 'doubao', loginLabel: 'Sign in',
+    },
+    {
+      id: 'community-portal', title: 'Community Portal', description: 'Third-party portal', iconId: '',
+      flow: 'plugin', group: 'plugin', isOmcPlugin: false, pluginId: 'other', loginLabel: 'Sign in',
+    },
+  ];
+  function PickerHarness() {
+    const [providerId, setProviderId] = React.useState('');
+    const sessions = useOAuthSessions(pluginChoices);
+    return (
+      <ThemeProvider>
+        <OAuthConnectPanel
+          open
+          choices={pluginChoices}
+          selectedProviderId={providerId || undefined}
+          onSelectProvider={setProviderId}
+          onClose={() => {}}
+          onViewCredentials={() => {}}
+          sessions={sessions}
+        />
+      </ThemeProvider>
+    );
+  }
+  const surface = renderWithOmc(<PickerHarness />, { route: '/omc/oauth-management', isStrict: true });
+  try {
+    const omcTile = surface.baseElement.querySelector<HTMLButtonElement>('[data-oauth-card="omc-portal"]')!;
+    const compactBadge = omcTile.querySelector<HTMLElement>('[data-plugin-origin="omc"]')!;
+    expect(compactBadge).toBeTruthy();
+    expect(compactBadge.classList.contains('is-icon-only')).toBe(true);
+    expect(compactBadge.textContent?.trim()).toBe('');
+    expect(compactBadge.getAttribute('role')).toBe('img');
+    expect(compactBadge.getAttribute('aria-label')).toBe(t('plugin.badge_omc'));
+    expect(compactBadge.getAttribute('data-tip')).toBe(t('plugin.badge_omc'));
+
+    fireEvent.pointerMove(compactBadge, { pointerType: 'mouse' });
+    await waitFor(() => {
+      const tip = surface.baseElement.querySelector<HTMLElement>('[data-slot="tooltip"]');
+      expect(tip?.textContent).toBe(t('plugin.badge_omc'));
+    });
+
+    // Keyboard focus on the OMC tile surfaces the publisher hint for sighted keyboard users.
+    const origMatches = omcTile.matches.bind(omcTile);
+    omcTile.matches = (selector: string) => (selector === ':focus-visible' ? true : origMatches(selector));
+    fireEvent.focus(omcTile);
+    await waitFor(() => expect(screen.getByRole('tooltip').textContent).toBe(t('plugin.badge_omc')));
+    fireEvent.blur(omcTile);
+    omcTile.matches = origMatches;
+
+    const communityTile = surface.baseElement.querySelector<HTMLButtonElement>('[data-oauth-card="community-portal"]')!;
+    expect(communityTile.querySelector('[data-plugin-origin]')).toBeNull();
+    expect(communityTile.textContent).toContain(t('oauth.plugin_tag'));
+
+    // Selecting the OMC tile opens the single-provider header and select value with the full origin label.
+    await act(async () => { fireEvent.click(omcTile); });
+    const badges = [...surface.baseElement.querySelectorAll<HTMLElement>('[data-plugin-origin="omc"]')];
+    expect(badges.length).toBeGreaterThan(0);
+    expect(badges.every((badge) => !badge.classList.contains('is-icon-only') && badge.textContent?.trim() === t('plugin.badge_omc'))).toBe(true);
+  } finally {
+    surface.unmount();
   }
 });

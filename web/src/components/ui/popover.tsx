@@ -1,6 +1,7 @@
 import * as React from 'react';
 import { Popover as PopoverPrimitive } from '@base-ui/react/popover';
 import { cn } from '@/lib/utils';
+import { OVERLAY_Z } from '@/components/ui/overlay-z';
 
 export type FloatingPlacement =
   | 'top'
@@ -108,14 +109,14 @@ export function PopoverContent({
         sideOffset={sideOffset}
         alignOffset={alignOffset}
         collisionPadding={12}
-        style={{ zIndex: 1050, ...positionerStyle }}
-        className={cn('z-[1050] outline-none', positionerClassName)}
+        style={{ zIndex: OVERLAY_Z.popover, ...positionerStyle }}
+        className={cn('outline-none', positionerClassName)}
       >
         <PopoverPrimitive.Popup
           ref={ref}
           data-slot="popover-content"
           className={cn(
-            'omc-float-surface max-w-[calc(100vw-24px)] rounded-lg bg-popover p-3 text-base text-popover-foreground shadow-float outline-none',
+            'omc-float-surface max-w-[calc(100vw-24px)] rounded-lg bg-popover p-3 text-body text-popover-foreground shadow-float outline-none',
             className,
           )}
           {...props}

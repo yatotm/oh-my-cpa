@@ -336,7 +336,7 @@ export const ConfigPage: React.FC = () => {
             </ActionMenu>
           </div>
           {viewMode === 'visual' && (
-            <SearchInput size="small" className="config-search-input"
+            <SearchInput size="sm" className="config-search-input"
               label={t('cfg.search_placeholder')}
               value={searchQuery} onChange={setSearchQuery} />
           )}
@@ -540,8 +540,8 @@ export const ConfigPage: React.FC = () => {
                   </StatusLabel>
                 )}
                 {rawYaml && (
-                  <MetaLine className="mono-num text-xs">
-                    {`${(new Blob([rawYaml]).size / 1024).toFixed(1)} KB`}
+                  <MetaLine className="text-caption">
+                    <span className="terminal-mono">{`${(new Blob([rawYaml]).size / 1024).toFixed(1)} KB`}</span>
                     {t('cfg.lines_count', { n: rawYaml.split('\n').length })}
                   </MetaLine>
                 )}
@@ -567,8 +567,8 @@ export const ConfigPage: React.FC = () => {
                 <ActionMenu label={t('cfg.source_tools')}>
                   {sourceTools}
                   <span className="action-menu-label">
-                    <MetaLine className="mono-num">
-                      {`${(new Blob([rawYaml]).size / 1024).toFixed(1)} KB`}
+                    <MetaLine>
+                      <span className="terminal-mono">{`${(new Blob([rawYaml]).size / 1024).toFixed(1)} KB`}</span>
                       {t('cfg.lines_count', { n: rawYaml.split('\n').length })}
                     </MetaLine>
                   </span>
@@ -605,7 +605,7 @@ export const ConfigPage: React.FC = () => {
           </div>
 
           <div className="config-source-hint">
-            <span className="text-xs text-muted-foreground">
+            <span className="text-caption text-muted-foreground">
               <kbd>Ctrl+S</kbd> / <kbd>Cmd+S</kbd> {t('cfg.save_shortcut', { key: '' })}
             </span>
           </div>
@@ -636,7 +636,7 @@ export const ConfigPage: React.FC = () => {
         open={Boolean(conflictState)}
         title={t('cfg.conflict_title')}
         footer={[
-          <CopyButton key="copy" showLabel size="middle" text={rawYaml} label={t('cfg.conflict_copy')} />,
+          <CopyButton key="copy" showLabel size="default" text={rawYaml} label={t('cfg.conflict_copy')} />,
           <Button
             key="reload"
             variant="primary"

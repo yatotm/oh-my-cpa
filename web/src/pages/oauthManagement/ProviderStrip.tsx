@@ -1,5 +1,5 @@
 import React from 'react';
-import clsx from 'clsx';
+import { cn } from '@/lib/utils';
 import { CredentialMark } from '../../components/LobeIcon';
 import { AppModal } from '../../components/common/AppModal';
 import { ReorderHandle, RowReorder, useReorderRow } from '../../components/common/RowReorder';
@@ -65,7 +65,7 @@ export function ProviderStrip(props: ProviderStripProps) {
     <button
       key={provider}
       type="button"
-      className={clsx(styles.tab, active === provider && styles['tab-active'])}
+      className={cn(styles.tab, active === provider && styles['tab-active'])}
       aria-current={active === provider ? 'true' : undefined}
       onClick={() => onChange(provider)}
       data-testid={testId}
@@ -130,7 +130,7 @@ export function ProviderStrip(props: ProviderStripProps) {
   }
   return (
     <nav className={styles.strip} aria-label={t('omc.fleet_providers')}>
-      <div ref={scroller} className={clsx(styles.tabs, 'scroll-fade-x')}>
+      <div ref={scroller} className={cn(styles.tabs, 'scroll-fade-x')}>
         {tab('all', <AppstoreOutlined aria-hidden />, t('omc.fleet_all_accounts'), total, attention, 'oauth-provider-all')}
         {summaries.map((summary) => tab(
           summary.provider,
@@ -170,7 +170,7 @@ function ProviderList({
   return (
     <div className={styles.list}>
       {summaries.length >= SEARCHABLE_FROM && (
-        <SearchInput className={styles.search} value={query} onChange={setQuery} label={t('omc.fleet_find_provider')} size="small" />
+        <SearchInput className={styles.search} value={query} onChange={setQuery} label={t('omc.fleet_find_provider')} size="sm" />
       )}
       {!needle && (
         <RailItem
@@ -221,7 +221,7 @@ function RailItem({ isActive, mark, name, total, attention, onClick, handle, row
 }) {
   const t = useT();
   return (
-    <div {...rowProps} className={clsx(styles.item, isActive && styles['item-active'])}>
+    <div {...rowProps} className={cn(styles.item, isActive && styles['item-active'])}>
       {handle}
       <button
         type="button"

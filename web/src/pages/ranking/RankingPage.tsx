@@ -1,9 +1,9 @@
 import React from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useSearchParams } from 'react-router-dom';
-import clsx from 'clsx';
+import { cn } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
-import { TabsList, TabsRoot, TabsTrigger } from '@/components/ui/tabs';
+import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { api, apiErrorCode, describeError } from '../../api/client';
 import { QUERY_KEYS } from '../../api/queryKeys';
 import { MetaLine } from '../../components/common/MetaLine';
@@ -26,6 +26,7 @@ import {
   SettingOutlined,
 } from '../../components/icons';
 import { useDocumentTitle } from '../../hooks/useDocumentTitle';
+import { useVisibleNow } from '../../hooks/useVisibleNow';
 import { useIsPhoneViewport } from '../../hooks/useIsPhoneViewport';
 import { useI18n } from '../../i18n';
 import type { MessageKey } from '../../i18n/catalog';
@@ -33,18 +34,22 @@ import { isDemoMode } from '../../types/demoMode';
 import { useTokenDisplayStyle } from '../../types/tokenDisplayContext';
 import {
   RANKING_PERIODS,
+  describeRankingRollover,
   describeRankingWindow,
   filterRankingEntries,
   formatRankingCount,
   formatRankingExactCount,
+  formatRankingUTCDay,
   isRankingBoard,
   isRankingPeriod,
   rankingParticipationTone,
+  rankingUTCDayStaleTime,
   type RankingBoard,
   type RankingPeriod,
   type RankingStatus,
 } from '../../types/ranking';
-import dayjs from '../../utils/time';
+import dayjs, { formatTimeZoneOffset } from '../../utils/time';
+import { useTimeZone } from '../../utils/TimeZoneProvider';
 import { RankingAvatar } from './RankingAvatar';
 import { BOARD_FORMULA_KEYS, BOARD_LABEL_KEYS, RankingBoardList } from './RankingBoardList';
 import { RankingAttribution } from './RankingMark';
@@ -73,6 +78,9 @@ const PERIOD_LABEL_KEYS: Record<RankingPeriod, MessageKey> = {
 
 /** Past this many standings the board can be searched; a short board is read by eye. */
 const SEARCH_THRESHOLD = 12;
+
+const STATUS_STALE_TIME = rankingUTCDayStaleTime(15_000);
+const LEADERBOARD_STALE_TIME = rankingUTCDayStaleTime(30_000);
 
 type JoinMode = 'join' | 'rejoin' | 'sync';
 
@@ -113,13 +121,13 @@ export const RankingPage: React.FC = () => {
   const statusQuery = useQuery({
     queryKey: QUERY_KEYS.rankingStatus,
     queryFn: () => api.getRankingStatus(),
-    staleTime: 15_000,
+    staleTime: STATUS_STALE_TIME,
   });
 
   const leaderboardQuery = useQuery({
     queryKey: QUERY_KEYS.rankingLeaderboard(board, period),
     queryFn: () => api.getRankingLeaderboard(board, period, false),
-    staleTime: 30_000,
+    staleTime: LEADERBOARD_STALE_TIME,
     // Only the same board may stand in while another period loads: a usage board's
     // token counts must never be drawn as overall points.
     placeholderData: (prev) => (prev?.board === board ? prev : undefined),
@@ -149,8 +157,6 @@ export const RankingPage: React.FC = () => {
     queryClient.setQueryData(QUERY_KEYS.rankingStatus, next);
   }, [queryClient]);
 
-  const clearSearch = React.useCallback(() => setSearchText(''), []);
-
   const status = statusQuery.data;
   const leaderboard = leaderboardQuery.data;
   const isReadOnly = isDemo || Boolean(status?.is_demo);
@@ -160,6 +166,39 @@ export const RankingPage: React.FC = () => {
   const filteredEntries = React.useMemo(() => filterRankingEntries(allEntries, searchText), [allEntries, searchText]);
   const isSelfListed = Boolean(myClientId && allEntries.some((entry) => entry.client_id === myClientId));
   const isSearching = searchText.trim() !== '';
+
+  // Periods cut on UTC boundaries, which rarely fall at a reader's own midnight; the board says when
+  // the next cut lands, and takes the new period's standings once it has (the server never serves a
+  // copy fetched before the cut).
+  const nowMS = useVisibleNow();
+  const zone = useTimeZone();
+  const utcDay = formatRankingUTCDay(nowMS);
+  const rollover = describeRankingRollover(period, nowMS);
+  const rolloverAtMS = rollover?.atMS;
+  const passedRolloverRef = React.useRef({ period, atMS: rolloverAtMS });
+  React.useEffect(() => {
+    const previous = passedRolloverRef.current;
+    passedRolloverRef.current = { period, atMS: rolloverAtMS };
+    if (previous.period === period && previous.atMS !== undefined && rolloverAtMS !== undefined && rolloverAtMS > previous.atMS) {
+      void queryClient.invalidateQueries({ queryKey: QUERY_KEYS.rankingLeaderboardPrefix });
+    }
+  }, [period, queryClient, rolloverAtMS]);
+
+  // Local Today/Yesterday totals and day-relative previews roll on every 00:00 UTC cut, even while
+  // the reader is viewing a longer leaderboard period such as week, month, year or all-time.
+  const passedUTCDayRef = React.useRef(utcDay);
+  React.useEffect(() => {
+    const previousDay = passedUTCDayRef.current;
+    passedUTCDayRef.current = utcDay;
+    if (previousDay && utcDay && utcDay > previousDay) {
+      // Cancel in-flight reads before invalidating so a pending initial pre-midnight fetch
+      // (`data === undefined`) is discarded rather than deduplicated onto the new UTC day.
+      void queryClient.cancelQueries({ queryKey: QUERY_KEYS.rankingStatus, exact: true });
+      void queryClient.cancelQueries({ queryKey: QUERY_KEYS.rankingPreviewPrefix });
+      void queryClient.invalidateQueries({ queryKey: QUERY_KEYS.rankingStatus, exact: true });
+      void queryClient.invalidateQueries({ queryKey: QUERY_KEYS.rankingPreviewPrefix });
+    }
+  }, [queryClient, utcDay]);
 
   const statusNotice = React.useMemo(() => {
     if (!status) return null;
@@ -274,6 +313,17 @@ export const RankingPage: React.FC = () => {
   const boardWindow = leaderboard
     ? describeRankingWindow(leaderboard.period, leaderboard.start, leaderboard.end, leaderboard.generated_at.slice(0, 4))
     : null;
+  const rolloverTip = rollover ? (() => {
+    const offset = formatTimeZoneOffset(zone, rollover.atMS);
+    return tipCard({
+      heading: t('ranking.rollover.tip_heading'),
+      rows: [
+        { label: 'UTC', value: dayjs(rollover.atMS).tz('UTC').format('MM-DD HH:mm') },
+        offset && offset !== 'UTC+0' ? { label: offset, value: dayjs(rollover.atMS).format('MM-DD HH:mm') } : null,
+      ].filter((row): row is { label: string; value: string } => row !== null),
+      notes: [t('ranking.rollover.tip_note')],
+    });
+  })() : {};
   const boardMeta = leaderboard ? (
     <MetaLine tone="quiet" className={styles['board-meta']}>
       <span>
@@ -283,6 +333,12 @@ export const RankingPage: React.FC = () => {
       </span>
       {/* A phone keeps the count beside the period; the window and the update time stay on wider screens. */}
       {!isPhone && boardWindow && <span>{t(boardWindow.key, boardWindow.params)}</span>}
+      {rollover && (
+        // Focusable, so the cut's exact instants reach the keyboard as they reach the pointer.
+        <span className={styles['board-rollover']} tabIndex={0} data-testid="ranking-rollover" {...rolloverTip}>
+          {t(rollover.phraseKey, { countdown: t(rollover.countdown.key, rollover.countdown.params) })}
+        </span>
+      )}
       {leaderboard.generated_at && !isPhone && (
         <span>{t('ranking.table.updated_at', { time: dayjs(leaderboard.generated_at).format('HH:mm') })}</span>
       )}
@@ -298,7 +354,7 @@ export const RankingPage: React.FC = () => {
   // On a phone the tabs keep the head's rule to themselves and the period joins the board's own line.
   const periodControl = (
     <ResponsiveSegmented
-      size="small"
+      size="sm"
       value={period}
       maxInline={6}
       onChange={(val) => setParam('period', String(val), 'today')}
@@ -309,15 +365,15 @@ export const RankingPage: React.FC = () => {
 
   const boardTabs = (
     <div className={styles['board-title']}>
-      <TabsRoot className={styles['board-tabs-root']} value={board} onValueChange={(next) => setParam('board', String(next), 'overall')}>
-        <TabsList className={clsx(styles['board-tabs'], 'scroll-fade-x')} aria-label={t('ranking.title')} data-testid="ranking-board-tabs">
+      <Tabs className={styles['board-tabs-root']} value={board} onValueChange={(next) => setParam('board', String(next), 'overall')}>
+        <TabsList className={cn(styles['board-tabs'], 'scroll-fade-x')} aria-label={t('ranking.title')} data-testid="ranking-board-tabs">
           {PRIMARY_BOARDS.map((item) => (
             <TabsTrigger key={item} value={item} className={styles['board-tab']}>
               {t(BOARD_LABEL_KEYS[item])}
             </TabsTrigger>
           ))}
         </TabsList>
-      </TabsRoot>
+      </Tabs>
       <Tooltip card={{ heading: t(BOARD_LABEL_KEYS[board]), notes: [t(BOARD_FORMULA_KEYS[board])] }}>
         <button type="button" className={styles['formula']} aria-label={t('ranking.table.formula_label')}>
           <InfoCircleOutlined />
@@ -354,7 +410,7 @@ export const RankingPage: React.FC = () => {
   )) : null;
 
   return (
-    <div className={clsx('terminal-page', styles['ranking-page'])} data-testid="ranking-page">
+    <div className={cn('terminal-page', styles['ranking-page'])} data-testid="ranking-page">
       <PageHeader
         title={t('ranking.title')}
         subtitle={seatLine}
@@ -448,13 +504,11 @@ export const RankingPage: React.FC = () => {
               leaderMetric={allEntries[0]?.metric}
               myClientId={myClientId}
               myEntry={myEntry}
-              isSearching={isSearching}
-              onClearSearch={clearSearch}
               emptyText={isSearching ? t('ranking.table.filter_empty_title') : t('ranking.table.empty_title')}
             />
+            <RankingAttribution />
           </div>
         )}
-        <RankingAttribution />
       </Panel>
 
       <RankingSpecialtyModal

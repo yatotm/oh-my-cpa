@@ -75,6 +75,7 @@ import {
   MessageSquarePlus,
   Minimize,
   Minimize2,
+  Minus,
   Monitor,
   Moon,
   MoreHorizontal,
@@ -120,6 +121,7 @@ import {
   Trophy,
   Type,
   Undo2,
+  Unlink,
   Upload,
   Video,
   WrapText,
@@ -209,6 +211,7 @@ export const DashboardOutlined = /*#__PURE__*/ createIcon(LayoutDashboard, 'omc-
 export const DatabaseOutlined = /*#__PURE__*/ createIcon(Database, 'omc-icon-database');
 export const DeleteOutlined = /*#__PURE__*/ createIcon(Trash2, 'omc-icon-delete');
 export const DesktopOutlined = /*#__PURE__*/ createIcon(Monitor, 'omc-icon-desktop');
+export const DisconnectOutlined = /*#__PURE__*/ createIcon(Unlink, 'omc-icon-disconnect');
 export const DollarOutlined = /*#__PURE__*/ createIcon(DollarSign, 'omc-icon-dollar');
 export const DownOutlined = /*#__PURE__*/ createIcon(ChevronDown, 'omc-icon-down');
 export const DownloadOutlined = /*#__PURE__*/ createIcon(Download, 'omc-icon-download');
@@ -251,6 +254,7 @@ export const MenuFoldOutlined = /*#__PURE__*/ createIcon(PanelLeftClose, 'omc-ic
 export const MenuUnfoldOutlined = /*#__PURE__*/ createIcon(PanelLeftOpen, 'omc-icon-menu-unfold');
 export const MessageOutlined = /*#__PURE__*/ createIcon(MessageSquarePlus, 'omc-icon-message');
 export const StepsOutlined = /*#__PURE__*/ createIcon(ListTree, 'omc-icon-steps');
+export const MinusOutlined = /*#__PURE__*/ createIcon(Minus, 'omc-icon-minus');
 export const MoonOutlined = /*#__PURE__*/ createIcon(Moon, 'omc-icon-moon');
 // A request answered in one payload. A struck broadcast mark, because the stream is what is absent;
 // the boxes glyph belongs to Model Square.
@@ -283,8 +287,7 @@ export const SearchOutlined = /*#__PURE__*/ createIcon(Search, 'omc-icon-search'
 export const SettingOutlined = /*#__PURE__*/ createIcon(Settings, 'omc-icon-setting');
 export const ShopOutlined = /*#__PURE__*/ createIcon(Store, 'omc-icon-shop');
 export const SlidersOutlined = /*#__PURE__*/ createIcon(SlidersHorizontal, 'omc-icon-sliders');
-// The no-entry sign antd's own StopOutlined draws: an off or disabled state is a refusal, not the
-// bare square a media player's stop key uses.
+// A no-entry sign rather than a media-player stop square: an off or disabled state is a refusal.
 export const StopOutlined = /*#__PURE__*/ createIcon(Ban, 'omc-icon-stop');
 export const SunOutlined = /*#__PURE__*/ createIcon(Sun, 'omc-icon-sun');
 export const TimerResetOutlined = /*#__PURE__*/ createIcon(TimerReset, 'omc-icon-timer-reset');

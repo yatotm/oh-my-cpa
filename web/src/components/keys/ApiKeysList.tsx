@@ -1,7 +1,7 @@
 import { useTimeZone } from '../../utils/TimeZoneProvider';
 import React from 'react';
 import { Button } from '@/components/ui/button';
-import type { ColumnsType } from '@/components/ui/table';
+import type { ColumnsType } from '@/components/common/DataTable';
 import { DeleteOutlined, EditOutlined, EyeInvisibleOutlined, EyeOutlined, HistoryOutlined, KeyOutlined } from '../icons';
 import { useT } from '../../i18n';
 import { maskKeyText } from '../../utils/maskKey';
@@ -19,7 +19,7 @@ import { Count } from '../common/Count';
 import { useIsPhoneViewport } from '../../hooks/useIsPhoneViewport';
 import { Tooltip } from '../common/Tooltip';
 import { successRateTone } from '../../types/usageEventMetrics';
-import clsx from 'clsx';
+import { cn } from '@/lib/utils';
 import type { ApiKeyRecord } from './keyOverview';
 import styles from './ApiKeysList.module.css';
 
@@ -253,7 +253,7 @@ export const ApiKeysList: React.FC<ApiKeysListProps> = ({
                 <span className={styles['reading-foot']}>
                   {tokens > 0 ? t('keys.usage_tokens', { n: formatTokens(tokens, tokenStyle) }) : ''}
                 </span>
-                <span className={clsx(styles['reading-foot'], styles['reading-foot-end'])}>
+                <span className={cn(styles['reading-foot'], styles['reading-foot-end'])}>
                   {lastUsed > 0 && <>{t('keys.col_last_used')} {lastUsedCell(record)}</>}
                 </span>
               </>
@@ -309,7 +309,7 @@ export const ApiKeysList: React.FC<ApiKeysListProps> = ({
   ];
 
   return (
-    <div className={clsx(styles['key-list'], isPhone && records.length > 0 && styles['is-grouped'])}>
+    <div className={cn(styles['key-list'], isPhone && records.length > 0 && styles['is-grouped'])}>
       {/* On a phone the keys are one group under a header strip, as an OAuth provider's credentials are. */}
       {isPhone && records.length > 0 && (
         <div className={styles['phone-group-head']}>

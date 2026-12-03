@@ -11,15 +11,15 @@ export const CpaUpgradeRequired: React.FC = () => {
   return (
     <div className="cpa-blocked" data-cpa-upgrade-required>
       <div className="flex flex-col items-center gap-3 py-8 text-center">
-        <span className="inline-flex size-12 items-center justify-center rounded-full bg-[color-mix(in_srgb,var(--warn)_14%,transparent)] text-[var(--warn)]">
-          <WarningOutlined style={{ fontSize: 24 }} />
+        <span className="inline-flex text-warn" aria-hidden="true">
+          <WarningOutlined style={{ fontSize: 28 }} />
         </span>
-        <h2 className="m-0 text-lg font-semibold text-foreground">{t('shell.cpa_v8_required_title')}</h2>
-        <p className="m-0 max-w-xl text-sm text-muted-foreground">{t('shell.cpa_v8_required_desc')}</p>
+        <h2 className="m-0 text-heading font-semibold text-foreground">{t('shell.cpa_v8_required_title')}</h2>
+        <p className="m-0 max-w-xl text-caption text-muted-foreground">{t('shell.cpa_v8_required_desc')}</p>
         <div className="cpa-blocked-steps mt-3 w-full">
-          <p className="m-0 text-sm text-foreground">{t('shell.cpa_v8_required_compose')}</p>
+          <p className="m-0 text-caption text-foreground">{t('shell.cpa_v8_required_compose')}</p>
           <CodeFrame code={command} label="shell" lang="bash" />
-          <p className="m-0 text-xs text-muted-foreground">{t('shell.cpa_v8_required_config')}</p>
+          <p className="m-0 text-caption text-muted-foreground">{t('shell.cpa_v8_required_config')}</p>
         </div>
       </div>
     </div>

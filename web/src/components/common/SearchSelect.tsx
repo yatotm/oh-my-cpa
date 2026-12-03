@@ -1,8 +1,9 @@
 import React from 'react';
 import { Combobox, type ComboboxOption, type ComboboxProps, type ComboboxValue } from '@/components/ui/combobox';
 import { Sheet, SheetBody, SheetContent, SheetFooter, SheetHeader } from '@/components/ui/sheet';
+import { OVERLAY_Z } from '@/components/ui/overlay-z';
 import { Button } from '@/components/ui/button';
-import clsx from 'clsx';
+import { cn } from '@/lib/utils';
 import { useT } from '../../i18n';
 import { useIsNarrowViewport } from '../../hooks/useIsNarrowViewport';
 import { useVisibleViewport } from '../../hooks/useVisibleViewport';
@@ -66,6 +67,17 @@ export function SearchSelect<
     notifyOpenChangeRef.current?.(false);
   }, [isSheet]);
 
+  const isControlledValue = 'value' in props;
+  const [uncontrolledValue, setUncontrolledValue] = React.useState<ValueType | undefined>(props.defaultValue);
+  const resolvedValue = isControlledValue ? props.value : uncontrolledValue;
+  const handleResolvedChange = React.useCallback<NonNullable<ComboboxProps<ValueType, OptionType>['onChange']>>(
+    (next, option) => {
+      if (!isControlledValue) setUncontrolledValue(next);
+      props.onChange?.(next, option);
+    },
+    [isControlledValue, props.onChange],
+  );
+
   const commonI18nProps = {
     searchPlaceholder: t('common.search'),
     emptyText: t('common.no_matches'),
@@ -99,6 +111,8 @@ export function SearchSelect<
       <Combobox<ValueType, OptionType>
         {...commonI18nProps}
         {...props}
+        value={resolvedValue}
+        onChange={handleResolvedChange}
         aria-label={ariaLabel ?? label}
         open={false}
         showSearch={false}
@@ -116,7 +130,7 @@ export function SearchSelect<
       >
         <SheetContent
           side="bottom"
-          zIndex={1150}
+          zIndex={OVERLAY_Z.select}
           destroyOnHidden
           className={styles['sheet']}
           style={{
@@ -128,7 +142,14 @@ export function SearchSelect<
         >
           <SheetHeader title={label} closeLabel={t('common.close')} />
           <SheetBody>
-            <SheetPanel {...props} label={label} onOpened={setOpenedHeight} onPicked={close} />
+            <SheetPanel
+              {...props}
+              value={resolvedValue}
+              onChange={handleResolvedChange}
+              label={label}
+              onOpened={setOpenedHeight}
+              onPicked={close}
+            />
           </SheetBody>
           {props.mode && (
             <SheetFooter>
@@ -342,7 +363,7 @@ function SheetPanel<ValueType, OptionType extends ComboboxOption>({
                   role="option"
                   aria-selected={isSelected}
                   disabled={!isInteractive || option.disabled || (isFull && !isSelected)}
-                  className={clsx(styles['option'], isSelected && styles['option-selected'])}
+                  className={cn(styles['option'], isSelected && styles['option-selected'])}
                   onClick={() => pick(option)}
                 >
                   <span className={styles['option-label']}>

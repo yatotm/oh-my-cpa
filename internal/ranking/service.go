@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/oh-my-cpa/oh-my-cpa/internal/cpa/management"
@@ -98,6 +99,10 @@ type Service struct {
 
 	cacheMu          sync.RWMutex
 	leaderboardCache map[string]cachedLeaderboard
+	// leaderboardSeq numbers leaderboard revalidations in the order they start; a revalidation
+	// numbered at or below leaderboardFloor began before the cache was last cleared.
+	leaderboardSeq   atomic.Uint64
+	leaderboardFloor uint64
 	catalogCache     map[string]cachedCatalog
 	avatarImageCache map[string]AvatarImage
 	daySummaryCache  map[string]cachedDaySummary
@@ -110,6 +115,9 @@ type Service struct {
 type cachedLeaderboard struct {
 	data      LeaderboardResponse
 	fetchedAt time.Time
+	// seq is the revalidation that published this snapshot. Overlapping revalidations can answer
+	// out of order; a later-started publication wins, while a 304 renews only its own snapshot.
+	seq uint64
 }
 
 type cachedCatalog struct {
@@ -206,7 +214,7 @@ type PreviewSnapshot struct {
 
 // CompleteRegistrationOutcome reports the result of polling register/complete.
 type CompleteRegistrationOutcome struct {
-	Outcome           string `json:"outcome"` // pending | completed | denied | expired | disabled | withdrawn | closed | error
+	Outcome           string `json:"outcome"` // pending | completed | denied | expired | disabled | withdrawn | closed | seat_limit | error
 	Created           bool   `json:"created,omitempty"`
 	RetryAfterSeconds int    `json:"retry_after_seconds,omitempty"`
 	ErrorCode         string `json:"error_code,omitempty"`
@@ -417,11 +425,15 @@ func (s *Service) GetLeaderboard(ctx context.Context, board, period string, forc
 
 	s.cacheMu.RLock()
 	cached, hasCached := s.leaderboardCache[cacheKey]
-	s.cacheMu.RUnlock()
-
-	if hasCached && !forceRefresh && now.Sub(cached.fetchedAt) < defaultLeaderboardTTL {
+	// Every period cuts at a UTC midnight, so a copy fetched before the latest one may hold the
+	// previous period's standings however young it is.
+	isFresh := now.Sub(cached.fetchedAt) < defaultLeaderboardTTL && !cached.fetchedAt.Before(utcDayStart(now))
+	if hasCached && !forceRefresh && isFresh {
+		s.cacheMu.RUnlock()
 		return cloneLeaderboard(cached.data), cfg.ClientID, nil
 	}
+	seq := s.leaderboardSeq.Add(1)
+	s.cacheMu.RUnlock()
 
 	ifNoneMatch := ""
 	if hasCached {
@@ -437,14 +449,28 @@ func (s *Service) GetLeaderboard(ctx context.Context, board, period string, forc
 			return LeaderboardResponse{}, cfg.ClientID, fmt.Errorf("%w: not modified without a cached leaderboard", ErrUpstreamProtocol)
 		}
 		s.cacheMu.Lock()
-		cached.fetchedAt = now
-		s.leaderboardCache[cacheKey] = cached
-		s.cacheMu.Unlock()
-		return cloneLeaderboard(cached.data), cfg.ClientID, nil
+		defer s.cacheMu.Unlock()
+		current, ok := s.leaderboardCache[cacheKey]
+		if !ok {
+			return cloneLeaderboard(cached.data), cfg.ClientID, nil
+		}
+		// The 304 vouches only for the copy it was asked about; keep its publication seq so a
+		// concurrent 200 carrying a newer snapshot can still supersede it.
+		if current.seq == cached.seq && now.After(current.fetchedAt) {
+			current.fetchedAt = now
+			s.leaderboardCache[cacheKey] = current
+		}
+		return cloneLeaderboard(current.data), cfg.ClientID, nil
 	}
 	s.cacheMu.Lock()
-	s.leaderboardCache[cacheKey] = cachedLeaderboard{data: cloneLeaderboard(resp), fetchedAt: now}
-	s.cacheMu.Unlock()
+	defer s.cacheMu.Unlock()
+	if current, ok := s.leaderboardCache[cacheKey]; ok && current.seq > seq {
+		return cloneLeaderboard(current.data), cfg.ClientID, nil
+	}
+	if seq <= s.leaderboardFloor {
+		return resp, cfg.ClientID, nil
+	}
+	s.leaderboardCache[cacheKey] = cachedLeaderboard{data: cloneLeaderboard(resp), fetchedAt: now, seq: seq}
 	return resp, cfg.ClientID, nil
 }
 
@@ -600,7 +626,7 @@ func (s *Service) UpdateSettings(ctx context.Context, input UpdateSettingsInput)
 
 // StartRegistration prepares or reuses an encrypted 32-byte writer credential,
 // validates live CPA server_id, and calls POST /v1/clients/register/start.
-func (s *Service) StartRegistration(ctx context.Context, returnTo string) (Status, error) {
+func (s *Service) StartRegistration(ctx context.Context) (Status, error) {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
 
@@ -645,7 +671,7 @@ func (s *Service) StartRegistration(ctx context.Context, returnTo string) (Statu
 		cfg.ConfigRevision = newRev
 	}
 
-	startResult, err := s.client.StartRegistration(ctx, cfg.ServiceURL, secret, cpaServerID, returnTo)
+	startResult, err := s.client.StartRegistration(ctx, cfg.ServiceURL, secret, cpaServerID)
 	if err != nil {
 		s.recordConfigErrorLocked(ctx, &cfg, err)
 		return Status{}, err
@@ -752,6 +778,12 @@ func (s *Service) CompleteRegistrationWithGates(
 				cfg.ReportingEnabled = false
 			case upErr.StatusCode == http.StatusServiceUnavailable && upErr.Code == "registration_closed":
 				outcome.Outcome = "closed"
+				clearPendingRegistration(&cfg)
+				if cfg.ClientID == "" {
+					cfg.ParticipationState = repository.RankingStateNotJoined
+				}
+			case upErr.StatusCode == http.StatusConflict && upErr.Code == "github_account_seat_limit":
+				outcome.Outcome = "seat_limit"
 				clearPendingRegistration(&cfg)
 				if cfg.ClientID == "" {
 					cfg.ParticipationState = repository.RankingStateNotJoined
@@ -1599,6 +1631,7 @@ func (s *Service) invalidateDaySummaryCache() {
 func (s *Service) invalidateLeaderboardCache() {
 	s.cacheMu.Lock()
 	s.leaderboardCache = make(map[string]cachedLeaderboard)
+	s.leaderboardFloor = s.leaderboardSeq.Load()
 	s.daySummaryCache = make(map[string]cachedDaySummary)
 	s.cacheMu.Unlock()
 }
@@ -1606,6 +1639,7 @@ func (s *Service) invalidateLeaderboardCache() {
 func (s *Service) invalidateCaches() {
 	s.cacheMu.Lock()
 	s.leaderboardCache = make(map[string]cachedLeaderboard)
+	s.leaderboardFloor = s.leaderboardSeq.Load()
 	s.catalogCache = make(map[string]cachedCatalog)
 	s.avatarImageCache = make(map[string]AvatarImage)
 	s.daySummaryCache = make(map[string]cachedDaySummary)
@@ -1673,4 +1707,9 @@ func cloneLeaderboard(in LeaderboardResponse) LeaderboardResponse {
 		out.Entries[i] = copied
 	}
 	return out
+}
+
+// utcDayStart is the UTC midnight that opened t's day.
+func utcDayStart(t time.Time) time.Time {
+	return t.UTC().Truncate(24 * time.Hour)
 }

@@ -1,5 +1,5 @@
 import React from 'react';
-import clsx from 'clsx';
+import { cn } from '@/lib/utils';
 import { Input, type InputProps } from '@/components/ui/input';
 import { SearchOutlined } from '../icons';
 
@@ -8,7 +8,7 @@ export interface SearchInputProps
   value: string;
   onChange: (value: string) => void;
   label: string;
-  size?: InputProps['size'] | 'small' | 'middle' | 'large';
+  size?: InputProps['size'];
 }
 
 function isComposing(event: React.ChangeEvent<HTMLInputElement>): boolean {
@@ -30,14 +30,11 @@ export function SearchInput({ value, onChange, label, placeholder, size, classNa
     setDraft(null);
   }, [value]);
 
-  const resolvedSize: InputProps['size'] =
-    size === 'small' ? 'sm' : size === 'large' ? 'lg' : size === 'middle' ? 'default' : size;
-
   return (
     <Input
       {...rest}
-      size={resolvedSize}
-      className={clsx('search-input', className)}
+      size={size}
+      className={cn('search-input', className)}
       allowClear
       prefix={<SearchOutlined aria-hidden="true" />}
       aria-label={label}

@@ -7,6 +7,7 @@ import { ButtonGroup } from '@/components/ui/button-group';
 import {
   DropdownMenu,
   DropdownMenuContent,
+  DropdownMenuGroup,
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
@@ -627,6 +628,7 @@ export const OAuthManagementPage: React.FC = () => {
     onRename: (record, displayName) => renameCredential(record.file, displayName),
     onRefreshQuota: (record) => void actions.refreshQuotaForRecord(record),
     onClearCooldown: (record) => void actions.clearCooldown(record),
+    onReleaseSessionAffinity: (record) => void actions.releaseSessionAffinity(record),
     onRedeemCredit: (record, creditId) => actions.redeemCredit(record, creditId),
     onReauthenticate: openConnectForRecord,
     onOpenSIWC: (record) => {
@@ -712,20 +714,22 @@ export const OAuthManagementPage: React.FC = () => {
           }
         />
         <DropdownMenuContent placement="bottomRight">
-          <DropdownMenuItem
-            icon={<UploadOutlined />}
-            disabled={actions.isOperating}
-            onClick={() => { if (!hasActiveOverlay) setIsUploadOpen(true); }}
-          >
-            {t('af.upload')}
-          </DropdownMenuItem>
-          <DropdownMenuItem
-            icon={<CloudUploadOutlined />}
-            disabled={actions.isOperating}
-            onClick={() => { if (!hasActiveOverlay) setIsVertexImportOpen(true); }}
-          >
-            {t('af.vertex_open')}
-          </DropdownMenuItem>
+          <DropdownMenuGroup>
+            <DropdownMenuItem
+              icon={<UploadOutlined />}
+              disabled={actions.isOperating}
+              onClick={() => { if (!hasActiveOverlay) setIsUploadOpen(true); }}
+            >
+              {t('af.upload')}
+            </DropdownMenuItem>
+            <DropdownMenuItem
+              icon={<CloudUploadOutlined />}
+              disabled={actions.isOperating}
+              onClick={() => { if (!hasActiveOverlay) setIsVertexImportOpen(true); }}
+            >
+              {t('af.vertex_open')}
+            </DropdownMenuItem>
+          </DropdownMenuGroup>
         </DropdownMenuContent>
       </DropdownMenu>
     </ButtonGroup>

@@ -1,9 +1,9 @@
 import React from 'react';
 import { Segmented } from '@/components/ui/segmented';
-import { clsx } from 'clsx';
+import { cn } from '@/lib/utils';
 import { CircleHelp, Layers } from 'lucide-react';
 import { useQueryClient } from '@tanstack/react-query';
-import { TabsList, TabsRoot, TabsTrigger } from '@/components/ui/tabs';
+import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { EmptyState } from '../common/EmptyState';
 import { LoadingRegion } from '../common/Placeholder';
 import {
@@ -108,8 +108,7 @@ function groupingFor(lens: ModelPanelLens, modelView: ModelChartView): Dashboard
   return lens === 'clients' ? 'client' : modelView;
 }
 
-// A shared loading boundary keeps the ranking readable while the chart module arrives; its
-// chart initialization then yields through the common mount queue.
+// A shared loading boundary keeps the ranking readable while the chart module arrives.
 const chartFallback = <ModelTrendBarsPlaceholder />;
 
 /**
@@ -167,7 +166,7 @@ const ModelLensTabs: React.FC<ModelUsagePanelsProps> = (props) => {
     if (props.enabled && next !== lens) void dashboardModelsSwr.prefetch(queryClient, withGroupBy(props.query, groupingFor(next, modelView)));
   };
   return (
-    <TabsRoot value={lens} onValueChange={(next) => setLens(next as ModelPanelLens)} className="model-lens">
+    <Tabs value={lens} onValueChange={(next) => setLens(next as ModelPanelLens)} className="model-lens">
       <TabsList className="model-lens-list" aria-label={t('dash.models.lens_label')}>
         {(['models', 'clients'] as const).map((value) => (
           <TabsTrigger key={value} value={value} className="model-lens-tab" onPointerEnter={prefetch(value)} onFocus={prefetch(value)}>
@@ -175,7 +174,7 @@ const ModelLensTabs: React.FC<ModelUsagePanelsProps> = (props) => {
           </TabsTrigger>
         ))}
       </TabsList>
-    </TabsRoot>
+    </Tabs>
   );
 };
 
@@ -387,7 +386,7 @@ export const ModelTrendPanel: React.FC<ModelTrendPanelProps> = React.memo(functi
 
   return (
     <Panel
-      className={clsx('dashboard-tile model-trend-card', hasLensTabs && 'has-lens')}
+      className={cn('dashboard-tile model-trend-card', hasLensTabs && 'has-lens')}
       data-pending={isPending || undefined}
       // The trend takes the lens tabs as its title only while the usage card is off the board.
       title={hasLensTabs ? <ModelLensTabs {...props} /> : <span className="tile-label">{title}</span>}

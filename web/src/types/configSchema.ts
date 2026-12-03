@@ -23,10 +23,51 @@ export type ConfigFieldType =
   | 'ice_servers'
   | 'json_editor';
 
+export const ANTIGRAVITY_AICODE_ENDPOINT_MODES = ['v1internal', 'auto', 'v1alpha'] as const;
+export type AntigravityAICodeEndpointMode = (typeof ANTIGRAVITY_AICODE_ENDPOINT_MODES)[number];
+
+const ANTIGRAVITY_AICODE_ENDPOINT_MODE_LABELS: Record<AntigravityAICodeEndpointMode, MessageKey> = {
+  v1internal: 'cfg.ag_aicode_mode_v1internal',
+  auto: 'cfg.ag_aicode_mode_auto',
+  v1alpha: 'cfg.ag_aicode_mode_v1alpha',
+};
+
+export const ANTIGRAVITY_REFRESH_MODES = ['proactive', 'lazy'] as const;
+
+const ANTIGRAVITY_REFRESH_MODE_LABELS: Record<(typeof ANTIGRAVITY_REFRESH_MODES)[number], MessageKey> = {
+  proactive: 'cfg.ag_refresh_mode_proactive',
+  lazy: 'cfg.ag_refresh_mode_lazy',
+};
+
+// CLIProxyAPI v8.1.12 AntigravityConfig.Validate() allowlist, with common pairs first.
+const ANTIGRAVITY_USER_AGENT_PLATFORMS = [
+  'darwin/arm64', 'darwin/amd64', 'linux/amd64', 'linux/arm64',
+  'windows/amd64', 'windows/arm64', 'aix/ppc64', 'android/386',
+  'android/amd64', 'android/arm', 'android/arm64', 'dragonfly/amd64',
+  'freebsd/386', 'freebsd/amd64', 'freebsd/arm', 'freebsd/arm64',
+  'illumos/amd64', 'ios/amd64', 'ios/arm64', 'js/wasm',
+  'linux/386', 'linux/arm', 'linux/loong64', 'linux/mips',
+  'linux/mips64', 'linux/mips64le', 'linux/mipsle', 'linux/ppc64',
+  'linux/ppc64le', 'linux/riscv64', 'linux/s390x', 'netbsd/386',
+  'netbsd/amd64', 'netbsd/arm', 'netbsd/arm64', 'openbsd/386',
+  'openbsd/amd64', 'openbsd/arm', 'openbsd/arm64', 'openbsd/ppc64',
+  'openbsd/riscv64', 'plan9/386', 'plan9/amd64', 'plan9/arm',
+  'solaris/amd64', 'wasip1/wasm', 'windows/386',
+] as const;
+
+export const CLAUDE_CLOAK_ENTRYPOINTS = ['cli', 'sdk-cli'] as const;
+export type ClaudeCloakEntrypoint = (typeof CLAUDE_CLOAK_ENTRYPOINTS)[number];
+
+const CLAUDE_CLOAK_ENTRYPOINT_LABELS: Record<ClaudeCloakEntrypoint, MessageKey> = {
+  cli: 'cfg.claude_cloak_entrypoint_cli',
+  'sdk-cli': 'cfg.claude_cloak_entrypoint_sdk_cli',
+};
+
 export interface ConfigFieldOption {
   /** The picker's key. */
   value: string;
-  labelKey: MessageKey;
+  /** Omit for literal wire values such as Go OS/architecture pairs. */
+  labelKey?: MessageKey;
   /**
    * The value written to CPA when it is not the key itself. CPA reads some settings as either a
    * boolean or a word (`disable-image-generation: false | true | "chat" | "passthrough"`), and the
@@ -34,6 +75,8 @@ export interface ConfigFieldOption {
    */
   yamlValue?: unknown;
 }
+
+export type ConfigStringValidation = 'whole_second_duration' | 'positive_duration';
 
 export interface ConfigFieldDefinition {
   id: string;
@@ -45,6 +88,8 @@ export interface ConfigFieldDefinition {
   /** Earlier v8 layout; also the compatible write path when neither spelling is present. */
   legacyYamlPath?: string[];
   type: ConfigFieldType;
+  /** Optional pre-save string validator matching CPA's config validation rules. */
+  stringValidation?: ConfigStringValidation;
   /** The value is shown for context but owned outside this editor. */
   isReadOnly?: boolean;
   /**
@@ -62,6 +107,8 @@ export interface ConfigFieldDefinition {
   unitKey?: MessageKey;
   min?: number;
   max?: number;
+  precision?: number;
+  isSearchable?: boolean;
   options?: ConfigFieldOption[];
   keywords?: string[];
 }
@@ -93,7 +140,7 @@ export const CONFIG_GROUPS: ConfigGroupDefinition[] = [
     labelKey: 'cfg.grp_service',
     descKey: 'cfg.grp_service_desc',
     variant: 'form-grid',
-    fieldIds: ['host', 'port', 'serverId', 'authDir', 'kvStoreDisabled', 'kvStorePath', 'trustedProxies', 'maxRequestBodyBytes', 'shutdownTimeout', 'githubToken'],
+    fieldIds: ['host', 'port', 'serverId', 'authDir', 'kvStoreDisabled', 'kvStorePath', 'thoughtSignatureTTL', 'trustedProxies', 'maxRequestBodyBytes', 'shutdownTimeout', 'githubToken'],
   },
   {
     id: 'grp_apikeys',
@@ -135,7 +182,14 @@ export const CONFIG_GROUPS: ConfigGroupDefinition[] = [
     labelKey: 'cfg.grp_routing_affinity',
     descKey: 'cfg.grp_routing_affinity_desc',
     variant: 'form-grid',
-    fieldIds: ['routingStrategy', 'routingSessionAffinityTTL', 'routingSessionAffinity', 'routingSessionAffinitySubagents', 'routingSessionAffinityRebindOn'],
+    fieldIds: [
+      'routingStrategy',
+      'routingSessionAffinityTTL',
+      'routingSessionAffinity',
+      'routingSessionAffinitySubagents',
+      'routingSessionAffinityRebindOn',
+      'routingSessionAffinityRebindOnModels',
+    ],
   },
   {
     id: 'grp_response_compression',
@@ -244,6 +298,9 @@ export const CONFIG_GROUPS: ConfigGroupDefinition[] = [
       'claudeServerSideFallback',
       'claudeSessionDatePinDays',
       'claudeDisableCloakMode',
+      'claudeCloakEntrypoint',
+      'claudeCloakSystemPromptPrefix',
+      'claudeCloakSystemPromptPrefixFile',
       'claudeDisableCloakingModelList',
       'claudeShowCodexCommentary',
     ],
@@ -286,10 +343,20 @@ export const CONFIG_GROUPS: ConfigGroupDefinition[] = [
     variant: 'settings-list',
     fieldIds: [
       'antigravityCredits',
+      'antigravityAICodeEndpointMode',
+      'antigravityRefreshMode',
+      'antigravityRefreshLead',
+      'antigravityGzipRequestMinBytes',
+      'antigravityPreserveStreamUsageMetadata',
+      'antigravityUserAgentPlatform',
+      'antigravityStrictHubEnvelope',
       'antigravityTosPauseWindow',
+      'antigravitySkipRefreshOnTOSViolation',
       'antigravityPoolEnabled',
       'antigravityPoolIdleConnTimeout',
       'antigravityPoolMaxIdleConnsPerHost',
+      'antigravityPoolReuseWithinTurn',
+      'antigravityPoolShareWithProbes',
       'antigravitySensitiveWords',
       'antigravitySensitiveWordsReplace',
       'antigravitySensitivePatternsReplace',
@@ -301,7 +368,13 @@ export const CONFIG_GROUPS: ConfigGroupDefinition[] = [
     labelKey: 'cfg.grp_other_providers',
     descKey: 'cfg.grp_other_providers_desc',
     variant: 'settings-list',
-    fieldIds: ['xaiInjectXSearch', 'devinSensitiveWords', 'devinSensitiveWordsReplace', 'devinSensitivePatternsReplace'],
+    fieldIds: [
+      'xaiInjectXSearch',
+      'devinModelLevelCooling',
+      'devinSensitiveWords',
+      'devinSensitiveWordsReplace',
+      'devinSensitivePatternsReplace',
+    ],
   },
 
   // ── 6. Advanced & experimental ────────────────────────────────────────────
@@ -411,6 +484,18 @@ export const ALL_CONFIG_FIELDS: ConfigFieldDefinition[] = [
     defaultValue: '',
     placeholder: '<auth-dir>/kv.db',
     keywords: ['kv', 'bbolt', 'persistence', 'storage', 'path', 'kv.db'],
+  },
+  {
+    id: 'thoughtSignatureTTL',
+    sectionId: 'connectivity',
+    labelKey: 'cfg.f_thought_signature_ttl',
+    descKey: 'cfg.f_thought_signature_ttl_desc',
+    yamlPath: ['server', 'kv-store', 'thought-signature-ttl'],
+    type: 'string',
+    defaultValue: '',
+    placeholder: '168h',
+    stringValidation: 'whole_second_duration',
+    keywords: ['kv', 'kv-store', 'thought', 'signature', 'ttl', 'cache', 'antigravity', 'lease', 'retention'],
   },
   {
     id: 'apiKeys',
@@ -769,6 +854,16 @@ export const ALL_CONFIG_FIELDS: ConfigFieldDefinition[] = [
       { value: 'never', labelKey: 'cfg.affinity_rebind_never' },
     ],
     keywords: ['affinity', 'session', 'rebind', 'failover'],
+  },
+  {
+    id: 'routingSessionAffinityRebindOnModels',
+    sectionId: 'network',
+    labelKey: 'cfg.f_affinity_rebind_on_models',
+    descKey: 'cfg.f_affinity_rebind_on_models_desc',
+    yamlPath: ['routing', 'session-affinity-rebind-on-models'],
+    type: 'string_list',
+    placeholderKey: 'cfg.string_list_placeholder',
+    keywords: ['affinity', 'session', 'rebind', 'never', 'models', 'pin'],
   },
   {
     id: 'videoResultAuthCacheTTL',
@@ -1382,6 +1477,39 @@ export const ALL_CONFIG_FIELDS: ConfigFieldDefinition[] = [
     keywords: ['claude', 'cloak', 'system prompt'],
   },
   {
+    id: 'claudeCloakEntrypoint',
+    sectionId: 'providers',
+    labelKey: 'cfg.f_claude_cloak_entrypoint',
+    descKey: 'cfg.f_claude_cloak_entrypoint_desc',
+    yamlPath: ['upstream', 'claude', 'cloak', 'entrypoint'],
+    type: 'select',
+    defaultValue: 'cli',
+    options: CLAUDE_CLOAK_ENTRYPOINTS.map((value) => ({
+      value,
+      labelKey: CLAUDE_CLOAK_ENTRYPOINT_LABELS[value],
+    })),
+    keywords: ['claude', 'cloak', 'entrypoint', 'cli', 'sdk-cli', 'cc_entrypoint', 'agent sdk'],
+  },
+  {
+    id: 'claudeCloakSystemPromptPrefix',
+    sectionId: 'providers',
+    labelKey: 'cfg.f_claude_cloak_system_prompt_prefix',
+    descKey: 'cfg.f_claude_cloak_system_prompt_prefix_desc',
+    yamlPath: ['upstream', 'claude', 'cloak', 'system-prompt-prefix'],
+    type: 'textarea',
+    keywords: ['claude', 'cloak', 'system-prompt-prefix', 'system prompt', 'prefix', 'prompt', 'json'],
+  },
+  {
+    id: 'claudeCloakSystemPromptPrefixFile',
+    sectionId: 'providers',
+    labelKey: 'cfg.f_claude_cloak_system_prompt_prefix_file',
+    descKey: 'cfg.f_claude_cloak_system_prompt_prefix_file_desc',
+    yamlPath: ['upstream', 'claude', 'cloak', 'system-prompt-prefix-file'],
+    type: 'string',
+    placeholder: '/path/to/system-prompt-prefix.txt',
+    keywords: ['claude', 'cloak', 'system-prompt-prefix-file', 'system prompt', 'prefix', 'file', 'path'],
+  },
+  {
     id: 'claudeDisableCloakingModelList',
     sectionId: 'providers',
     labelKey: 'cfg.f_claude_cloaking_model_list',
@@ -1466,6 +1594,90 @@ export const ALL_CONFIG_FIELDS: ConfigFieldDefinition[] = [
     keywords: ['claude', 'x-client-request-id', 'request id', 'header'],
   },
   {
+    id: 'antigravityAICodeEndpointMode',
+    sectionId: 'providers',
+    labelKey: 'cfg.f_ag_aicode_endpoint_mode',
+    descKey: 'cfg.f_ag_aicode_endpoint_mode_desc',
+    yamlPath: ['oauth', 'providers', 'antigravity', 'aicode-endpoint-mode'],
+    type: 'select',
+    defaultValue: 'v1internal',
+    options: ANTIGRAVITY_AICODE_ENDPOINT_MODES.map((value) => ({
+      value,
+      labelKey: ANTIGRAVITY_AICODE_ENDPOINT_MODE_LABELS[value],
+    })),
+    keywords: ['antigravity', 'aicode', 'endpoint', 'mode', 'v1internal', 'v1alpha', 'auto', 'USE_AICODE'],
+  },
+  {
+    id: 'antigravityRefreshMode',
+    sectionId: 'providers',
+    labelKey: 'cfg.f_ag_refresh_mode',
+    descKey: 'cfg.f_ag_refresh_mode_desc',
+    yamlPath: ['oauth', 'providers', 'antigravity', 'refresh-mode'],
+    type: 'select',
+    defaultValue: 'proactive',
+    options: ANTIGRAVITY_REFRESH_MODES.map((value) => ({ value, labelKey: ANTIGRAVITY_REFRESH_MODE_LABELS[value] })),
+    keywords: ['antigravity', 'oauth', 'token', 'refresh', 'proactive', 'lazy', 'discovery'],
+  },
+  {
+    id: 'antigravityRefreshLead',
+    sectionId: 'providers',
+    labelKey: 'cfg.f_ag_refresh_lead',
+    descKey: 'cfg.f_ag_refresh_lead_desc',
+    yamlPath: ['oauth', 'providers', 'antigravity', 'refresh-lead'],
+    type: 'string',
+    placeholder: '5m',
+    stringValidation: 'positive_duration',
+    keywords: ['antigravity', 'oauth', 'token', 'refresh', 'duration', 'expiry'],
+  },
+  {
+    id: 'antigravityGzipRequestMinBytes',
+    sectionId: 'providers',
+    labelKey: 'cfg.f_ag_gzip_request_min_bytes',
+    descKey: 'cfg.f_ag_gzip_request_min_bytes_desc',
+    yamlPath: ['oauth', 'providers', 'antigravity', 'gzip-request-min-bytes'],
+    type: 'number',
+    min: -1,
+    precision: 0,
+    defaultValue: -1,
+    unitKey: 'cfg.unit_bytes',
+    keywords: ['antigravity', 'gzip', 'compression', 'threshold', 'bytes'],
+  },
+  {
+    id: 'antigravityPreserveStreamUsageMetadata',
+    sectionId: 'providers',
+    labelKey: 'cfg.f_ag_preserve_stream_usage_metadata',
+    descKey: 'cfg.f_ag_preserve_stream_usage_metadata_desc',
+    yamlPath: ['oauth', 'providers', 'antigravity', 'preserve-stream-usage-metadata'],
+    type: 'switch',
+    defaultValue: false,
+    keywords: ['antigravity', 'stream', 'sse', 'usage', 'metadata'],
+  },
+  {
+    id: 'antigravityUserAgentPlatform',
+    sectionId: 'providers',
+    labelKey: 'cfg.f_ag_user_agent_platform',
+    descKey: 'cfg.f_ag_user_agent_platform_desc',
+    yamlPath: ['oauth', 'providers', 'antigravity', 'user-agent-platform'],
+    type: 'select',
+    isSearchable: true,
+    options: [
+      { value: '', labelKey: 'cfg.ag_user_agent_platform_default' },
+      { value: 'host', labelKey: 'cfg.ag_user_agent_platform_host' },
+      ...ANTIGRAVITY_USER_AGENT_PLATFORMS.map((value) => ({ value })),
+    ],
+    keywords: ['antigravity', 'user agent', 'platform', 'host', 'goos', 'goarch'],
+  },
+  {
+    id: 'antigravityStrictHubEnvelope',
+    sectionId: 'providers',
+    labelKey: 'cfg.f_ag_strict_hub_envelope',
+    descKey: 'cfg.f_ag_strict_hub_envelope_desc',
+    yamlPath: ['oauth', 'providers', 'antigravity', 'strict-hub-envelope'],
+    type: 'switch',
+    defaultValue: false,
+    keywords: ['antigravity', 'hub', 'session', 'request id'],
+  },
+  {
     id: 'antigravityTosPauseWindow',
     sectionId: 'providers',
     labelKey: 'cfg.f_ag_tos_pause_window',
@@ -1474,6 +1686,16 @@ export const ALL_CONFIG_FIELDS: ConfigFieldDefinition[] = [
     type: 'string',
     placeholder: '0',
     keywords: ['antigravity', 'tos', 'pause', 'window', 'violation', 'suspension', 'pool'],
+  },
+  {
+    id: 'antigravitySkipRefreshOnTOSViolation',
+    sectionId: 'providers',
+    labelKey: 'cfg.f_ag_skip_refresh_on_tos',
+    descKey: 'cfg.f_ag_skip_refresh_on_tos_desc',
+    yamlPath: ['oauth', 'providers', 'antigravity', 'skip-refresh-on-tos-violation'],
+    type: 'switch',
+    defaultValue: false,
+    keywords: ['antigravity', 'tos', 'violation', 'refresh', 'skip', 'oauth', 'token'],
   },
   {
     id: 'antigravityPoolEnabled',
@@ -1502,6 +1724,26 @@ export const ALL_CONFIG_FIELDS: ConfigFieldDefinition[] = [
     min: 0,
     defaultValue: 2,
     keywords: ['antigravity', 'idle', 'connections'],
+  },
+  {
+    id: 'antigravityPoolReuseWithinTurn',
+    sectionId: 'providers',
+    labelKey: 'cfg.f_ag_pool_reuse_within_turn',
+    descKey: 'cfg.f_ag_pool_reuse_within_turn_desc',
+    yamlPath: ['oauth', 'providers', 'antigravity', 'connection-pool', 'reuse-within-turn'],
+    type: 'switch',
+    defaultValue: false,
+    keywords: ['antigravity', 'connection', 'pool', 'reuse', 'turn'],
+  },
+  {
+    id: 'antigravityPoolShareWithProbes',
+    sectionId: 'providers',
+    labelKey: 'cfg.f_ag_pool_share_with_probes',
+    descKey: 'cfg.f_ag_pool_share_with_probes_desc',
+    yamlPath: ['oauth', 'providers', 'antigravity', 'connection-pool', 'share-with-probes'],
+    type: 'switch',
+    defaultValue: false,
+    keywords: ['antigravity', 'connection', 'pool', 'probe', 'discovery', 'aicode'],
   },
   {
     id: 'antigravitySensitiveWords',
@@ -1543,6 +1785,16 @@ export const ALL_CONFIG_FIELDS: ConfigFieldDefinition[] = [
     type: 'switch',
     defaultValue: false,
     keywords: ['xai', 'grok', 'x_search', 'search'],
+  },
+  {
+    id: 'devinModelLevelCooling',
+    sectionId: 'providers',
+    labelKey: 'cfg.f_devin_model_cooling',
+    descKey: 'cfg.f_devin_model_cooling_desc',
+    yamlPath: ['oauth', 'providers', 'devin', 'model-level-cooling'],
+    type: 'switch',
+    defaultValue: false,
+    keywords: ['devin', 'cooling', 'quota', 'model'],
   },
   {
     id: 'devinSensitiveWords',

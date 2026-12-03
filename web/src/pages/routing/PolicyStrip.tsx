@@ -1,4 +1,5 @@
 import React from 'react';
+import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Segmented } from '@/components/ui/segmented';
 import { NumberInput } from '../../components/common/NumberInput';
@@ -9,7 +10,7 @@ import { SectionHeading } from '../../components/common/SectionHeading';
 import { SettingRow } from '../../components/common/SettingRow';
 import { Switch } from '../../components/common/Switch';
 import { Fold } from '../../components/common/Fold';
-import { DownOutlined, RightOutlined } from '../../components/icons';
+import { DisconnectOutlined, DownOutlined, RightOutlined } from '../../components/icons';
 import type { RoutingSettings, RoutingStrategy } from '../../types/routing';
 import styles from './RoutingPage.module.css';
 
@@ -39,6 +40,7 @@ export interface PolicyStripProps {
   settings: RoutingSettings;
   onChange: (settings: RoutingSettings) => void;
   disabled?: boolean;
+  onOpenReleaseSession?: () => void;
 }
 
 /**
@@ -46,7 +48,7 @@ export interface PolicyStripProps {
  * requests, whether a session stays on one credential, and how far a failing request travels. The
  * strategy is the one choice every tier reads, so it leads; failover is folded until it is wanted.
  */
-export const PolicyStrip: React.FC<PolicyStripProps> = ({ settings, onChange, disabled }) => {
+export const PolicyStrip: React.FC<PolicyStripProps> = ({ settings, onChange, disabled, onOpenReleaseSession }) => {
   const t = useT();
   const [isFailoverOpen, setIsFailoverOpen] = React.useState(false);
   const set = <K extends keyof RoutingSettings>(key: K, value: RoutingSettings[K]) => onChange({ ...settings, [key]: value });
@@ -102,6 +104,19 @@ export const PolicyStrip: React.FC<PolicyStripProps> = ({ settings, onChange, di
           </span>
         )}
       />
+      {settings.session_affinity && onOpenReleaseSession && (
+        <div className={styles['policy-affinity-action']}>
+          <Button
+            size="sm"
+            variant="secondary"
+            icon={<DisconnectOutlined />}
+            disabled={disabled}
+            onClick={onOpenReleaseSession}
+          >
+            {t('orch.release_session_btn')}
+          </Button>
+        </div>
+      )}
       <button
         type="button"
         className={styles['failover-toggle']}
@@ -119,19 +134,19 @@ export const PolicyStrip: React.FC<PolicyStripProps> = ({ settings, onChange, di
         <div className={styles['failover']}>
           <SettingRow
             label={t('cfg.request_retry')}
-            control={<NumberInput size="small" min={0} precision={0} aria-label={t('cfg.request_retry')} value={settings.request_retry} disabled={disabled} onChange={(value) => set('request_retry', whole(value, 0))} />}
+            control={<NumberInput size="sm" min={0} precision={0} aria-label={t('cfg.request_retry')} value={settings.request_retry} disabled={disabled} onChange={(value) => set('request_retry', whole(value, 0))} />}
           />
           <SettingRow
             label={t('cfg.max_retry_credentials')}
-            control={<NumberInput size="small" min={0} precision={0} aria-label={t('cfg.max_retry_credentials')} value={settings.max_retry_credentials} disabled={disabled} onChange={(value) => set('max_retry_credentials', whole(value, 0))} />}
+            control={<NumberInput size="sm" min={0} precision={0} aria-label={t('cfg.max_retry_credentials')} value={settings.max_retry_credentials} disabled={disabled} onChange={(value) => set('max_retry_credentials', whole(value, 0))} />}
           />
           <SettingRow
             label={t('cfg.max_retry_interval')}
-            control={<NumberInput size="small" min={0} precision={0} aria-label={t('cfg.max_retry_interval')} value={settings.max_retry_interval} disabled={disabled} onChange={(value) => set('max_retry_interval', whole(value, 0))} />}
+            control={<NumberInput size="sm" min={0} precision={0} aria-label={t('cfg.max_retry_interval')} value={settings.max_retry_interval} disabled={disabled} onChange={(value) => set('max_retry_interval', whole(value, 0))} />}
           />
           <SettingRow
             label={t('cfg.f_transient_cooldown')}
-            control={<NumberInput size="small" min={-1} precision={0} aria-label={t('cfg.f_transient_cooldown')} value={settings.transient_error_cooldown_seconds} disabled={disabled} onChange={(value) => set('transient_error_cooldown_seconds', whole(value ?? 0, -1))} />}
+            control={<NumberInput size="sm" min={-1} precision={0} aria-label={t('cfg.f_transient_cooldown')} value={settings.transient_error_cooldown_seconds} disabled={disabled} onChange={(value) => set('transient_error_cooldown_seconds', whole(value ?? 0, -1))} />}
           />
           <SettingRow
             label={t('cfg.f_disable_cooling')}

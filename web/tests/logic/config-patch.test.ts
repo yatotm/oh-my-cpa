@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { test } from 'vitest';
 import { parseDocument } from 'yaml';
 
-import { getFieldSemanticValue, updateFieldWithBaseline } from '../../src/components/config/configDirty.ts';
+import { getFieldSemanticValue, isConfigSemanticallyEqual, updateFieldWithBaseline } from '../../src/components/config/configDirty.ts';
 import { computeConfigChanges, rebaseDraft } from '../../src/components/config/configPatch.ts';
 import {
   findRe2PatternProblem,
@@ -16,6 +16,12 @@ import {
   validatePatternRuleRows,
 } from '../../src/components/config/PatternRulesEditor.tsx';
 import { validateGoRe2Pattern } from '../../src/components/config/goRegex.ts';
+import {
+  parseGoDurationNs,
+  trimGoSpace,
+  validateConfigStringFields,
+  validateWholeSecondDuration,
+} from '../../src/components/config/goDuration.ts';
 import { rebaseStringMapDraft, stringMapRowsToWire } from '../../src/components/config/StringMapEditor.tsx';
 import {
   generateServerId,
@@ -24,7 +30,7 @@ import {
   validateServerIdInput,
 } from '../../src/components/config/ServerIdField.tsx';
 import { writePayloadCategory } from '../../src/components/config/payloadRules.ts';
-import { ALL_CONFIG_FIELDS, CONFIG_GROUPS, type ConfigFieldDefinition } from '../../src/types/configSchema.ts';
+import { ALL_CONFIG_FIELDS, ANTIGRAVITY_REFRESH_MODES, CONFIG_GROUPS, type ConfigFieldDefinition } from '../../src/types/configSchema.ts';
 
 // The top-level sections CPA v8 accepts. A name outside them is refused by CPA as
 // an unknown section or a legacy field, so an editor field placed there could
@@ -184,6 +190,21 @@ for (const setting of [
     initial: ['custom-ide'],
     // CPA owns case folding and deduplication; the editor must transport free-form labels.
     edited: ['custom-ide', 'T3-Code', 't3-code'],
+  },
+  {
+    id: 'routingSessionAffinityRebindOnModels',
+    groupId: 'grp_routing_affinity',
+    path: ['routing', 'session-affinity-rebind-on-models'],
+    yaml: `${SERVER_YAML}routing:
+    strategy: round-robin
+    session-affinity: true
+    session-affinity-ttl: 1h
+    session-affinity-rebind-on: quota
+    session-affinity-rebind-on-models: [claude-fable-5-2] # keep pinned
+`,
+    initial: ['claude-fable-5-2'],
+    // CPA owns case folding and thinking-suffix normalization; transport raw model IDs.
+    edited: ['claude-fable-5-2', 'Claude-Opus-4-6(high)'],
   },
 ]) {
   test(`${setting.id} reads, replaces and clears a list without changing sibling settings`, () => {
@@ -767,6 +788,42 @@ test('Claude server-side fallback sits beside tool-search, defaults to false, an
 
   updateFieldWithBaseline(draft, server, fallbackField, false);
   assert.equal(draft.toString(), server.toString());
+});
+
+test('Devin model-level cooling round-trips on the v8 path and restores omitted and explicit baselines', () => {
+  const cooling = field('devinModelLevelCooling');
+  const group = CONFIG_GROUPS.find((item) => item.id === 'grp_other_providers');
+  const providerPath = ['oauth', 'providers', 'devin'];
+  const coolingPath = [...providerPath, 'model-level-cooling'];
+  assert.equal(cooling.sectionId, 'providers');
+  assert.equal(cooling.type, 'switch');
+  assert.deepEqual(cooling.yamlPath, coolingPath);
+  assert.ok(group?.fieldIds.includes(cooling.id));
+
+  for (const savedValue of [undefined, false, true]) {
+    const baseline = parseDocument(`${SERVER_YAML}oauth:
+    providers:
+        devin:
+            sensitive-words: [example] # keep this sibling
+`);
+    if (savedValue !== undefined) baseline.setIn(coolingPath, savedValue);
+    const initial = savedValue ?? false;
+    const draft = baseline.clone();
+    assert.equal(getFieldSemanticValue(draft, cooling), initial);
+
+    updateFieldWithBaseline(draft, baseline, cooling, !initial);
+    assert.equal(isConfigSemanticallyEqual(draft, baseline, ALL_CONFIG_FIELDS), false);
+    assert.deepEqual(computeConfigChanges(baseline, draft), [{ path: coolingPath, value: !initial }]);
+    const readback = parseDocument(draft.toString());
+    assert.equal(getFieldSemanticValue(readback, cooling), !initial);
+    assert.deepEqual(getFieldSemanticValue(readback, field('devinSensitiveWords')), ['example']);
+    assert.match(readback.toString(), /sensitive-words: \[[^\n]+\] # keep this sibling/);
+
+    updateFieldWithBaseline(draft, baseline, cooling, initial);
+    assert.equal(isConfigSemanticallyEqual(draft, baseline, ALL_CONFIG_FIELDS), true);
+    assert.deepEqual(computeConfigChanges(baseline, draft), []);
+    assert.equal(draft.toString(), baseline.toString());
+  }
 });
 
 for (const setting of [
@@ -1761,4 +1818,352 @@ test('server.server-id validates nonzero hyphenated UUIDs, generates valid v4 ID
     reconcileServerIdDraft({ isEditing: true, inputValue: 'bad', previousValue: idC }, idA, idB),
     { isEditing: true, inputValue: 'bad', previousValue: idC },
   );
+});
+
+test('upstream.claude.cloak fields patch, clear, rebase, and preserve sibling settings', () => {
+  const entrypointField = field('claudeCloakEntrypoint');
+  const prefixField = field('claudeCloakSystemPromptPrefix');
+  const fileField = field('claudeCloakSystemPromptPrefixFile');
+
+  // Creating cloak defaults under an existing upstream.claude section sends only the new cloak map.
+  const baseClaudeYaml = `${SERVER_YAML}upstream:
+    claude:
+        disable-claude-cloak-mode: false
+        session-date-pin-days: 7
+`;
+  const baseClaude = parseDocument(baseClaudeYaml);
+  const createdDraft = baseClaude.clone();
+  updateFieldWithBaseline(createdDraft, baseClaude, entrypointField, 'sdk-cli');
+  updateFieldWithBaseline(createdDraft, baseClaude, prefixField, 'Follow workspace policy.\nStay concise.');
+  assert.deepEqual(computeConfigChanges(baseClaude, createdDraft), [
+    {
+      path: ['upstream', 'claude', 'cloak'],
+      value: {
+        entrypoint: 'sdk-cli',
+        'system-prompt-prefix': 'Follow workspace policy.\nStay concise.',
+      },
+    },
+  ]);
+
+  // Concurrent sibling addition under upstream.claude.cloak merges cleanly on rebase.
+  const concurrentYaml = `${SERVER_YAML}upstream:
+    claude:
+        disable-claude-cloak-mode: false
+        session-date-pin-days: 7
+        cloak:
+            system-prompt-prefix-file: /etc/cliproxyapi/prefix.txt
+`;
+  const rebased = parseDocument(rebaseDraft(baseClaude, createdDraft, concurrentYaml) ?? '');
+  assert.equal(getFieldSemanticValue(rebased, entrypointField), 'sdk-cli');
+  assert.equal(getFieldSemanticValue(rebased, prefixField), 'Follow workspace policy.\nStay concise.');
+  assert.equal(getFieldSemanticValue(rebased, fileField), '/etc/cliproxyapi/prefix.txt');
+
+  // Editing and clearing individual cloak settings emits targeted paths and preserves siblings/comments.
+  const fullCloakYaml = `${SERVER_YAML}upstream:
+    claude:
+        disable-claude-cloak-mode: false
+        cloak:
+            entrypoint: " SDK-CLI "
+            system-prompt-prefix: "Existing prefix"
+            system-prompt-prefix-file: /etc/cliproxyapi/prefix.txt
+            operator-extra: retained # unmodeled sibling
+`;
+  const fullServer = parseDocument(fullCloakYaml);
+  const editedDraft = fullServer.clone();
+  assert.deepEqual(computeConfigChanges(fullServer, editedDraft), []);
+
+  updateFieldWithBaseline(editedDraft, fullServer, prefixField, '');
+  updateFieldWithBaseline(editedDraft, fullServer, fileField, '/opt/cpa/custom-prefix.txt');
+  assert.deepEqual(computeConfigChanges(fullServer, editedDraft), [
+    { path: ['upstream', 'claude', 'cloak', 'system-prompt-prefix'], remove: true },
+    { path: ['upstream', 'claude', 'cloak', 'system-prompt-prefix-file'], value: '/opt/cpa/custom-prefix.txt' },
+  ]);
+
+  const readback = parseDocument(editedDraft.toString());
+  assert.equal(getFieldSemanticValue(readback, entrypointField), 'sdk-cli');
+  assert.equal(getFieldSemanticValue(readback, prefixField), undefined);
+  assert.equal(getFieldSemanticValue(readback, fileField), '/opt/cpa/custom-prefix.txt');
+  assert.equal(readback.getIn(['upstream', 'claude', 'cloak', 'operator-extra']), 'retained');
+  assert.equal(readback.getIn(['upstream', 'claude', 'disable-claude-cloak-mode']), false);
+});
+
+test('server.kv-store.thought-signature-ttl sits beside kvStorePath, preserves defaults and siblings, and rebases cleanly', () => {
+  const serviceGroup = CONFIG_GROUPS.find((group) => group.id === 'grp_service');
+  assert.ok(serviceGroup);
+  assert.equal(
+    serviceGroup.fieldIds.indexOf('thoughtSignatureTTL'),
+    serviceGroup.fieldIds.indexOf('kvStorePath') + 1,
+  );
+
+  const ttlField = field('thoughtSignatureTTL');
+  assert.equal(ttlField.sectionId, 'connectivity');
+  assert.equal(ttlField.type, 'string');
+  assert.equal(ttlField.defaultValue, '');
+  assert.equal(ttlField.placeholder, '168h');
+  assert.equal(ttlField.stringValidation, 'whole_second_duration');
+  assert.deepEqual(ttlField.yamlPath, ['server', 'kv-store', 'thought-signature-ttl']);
+  assert.equal(ttlField.legacyYamlPath, undefined);
+
+  // Absent setting reads as empty string, stays omitted on unrelated edits, and prunes empty parent maps on revert.
+  const bareServer = parseDocument(SERVER_YAML);
+  const bareDraft = bareServer.clone();
+  assert.equal(getFieldSemanticValue(bareServer, ttlField), '');
+  updateFieldWithBaseline(bareDraft, bareServer, ttlField, '');
+  assert.equal(bareDraft.hasIn(['server', 'kv-store']), false);
+  assert.equal(bareDraft.toString(), bareServer.toString());
+
+  updateFieldWithBaseline(bareDraft, bareServer, ttlField, '24h');
+  assert.deepEqual(computeConfigChanges(bareServer, bareDraft), [
+    { path: ['server', 'kv-store'], value: { 'thought-signature-ttl': '24h' } },
+  ]);
+  updateFieldWithBaseline(bareDraft, bareServer, ttlField, '');
+  assert.equal(bareDraft.hasIn(['server', 'kv-store']), false);
+  assert.equal(bareDraft.toString(), bareServer.toString());
+
+  // Existing kv-store updates leaf path only, removes cleanly on clear, preserves siblings/comments, and rebases.
+  const configuredYaml = `${SERVER_YAML.replace(
+    'port: 8317',
+    'port: 8317\n    kv-store:\n        disabled: false\n        path: /data/cpa/kv.db\n        thought-signature-ttl: 48h # retention\n        operator-extra: retained',
+  )}`;
+  const server = parseDocument(configuredYaml);
+  assert.equal(getFieldSemanticValue(server, ttlField), '48h');
+
+  const updated = server.clone();
+  updateFieldWithBaseline(updated, server, ttlField, '720h');
+  assert.deepEqual(computeConfigChanges(server, updated), [
+    { path: ['server', 'kv-store', 'thought-signature-ttl'], value: '720h' },
+  ]);
+  updateFieldWithBaseline(updated, server, ttlField, '48h');
+  assert.equal(updated.toString(), server.toString(), 'reverting restores original node and comment');
+
+  const cleared = server.clone();
+  updateFieldWithBaseline(cleared, server, ttlField, '');
+  assert.deepEqual(computeConfigChanges(server, cleared), [
+    { path: ['server', 'kv-store', 'thought-signature-ttl'], remove: true },
+  ]);
+  assert.equal(cleared.getIn(['server', 'kv-store', 'path']), '/data/cpa/kv.db');
+  assert.equal(cleared.getIn(['server', 'kv-store', 'operator-extra']), 'retained');
+
+  const concurrent = configuredYaml.replace('/data/cpa/kv.db', '/srv/cpa/kv.db');
+  const rebaseEdit = server.clone();
+  updateFieldWithBaseline(rebaseEdit, server, ttlField, '12h');
+  const rebased = parseDocument(rebaseDraft(server, rebaseEdit, concurrent) ?? '');
+  assert.equal(rebased.getIn(['server', 'kv-store', 'path']), '/srv/cpa/kv.db');
+  assert.equal(rebased.getIn(['server', 'kv-store', 'thought-signature-ttl']), '12h');
+  assert.deepEqual(computeConfigChanges(parseDocument(concurrent), rebased), [
+    { path: ['server', 'kv-store', 'thought-signature-ttl'], value: '12h' },
+  ]);
+});
+
+test('whole-second Go duration validation matches CPA parseThoughtSignatureTTL rules', () => {
+  // Absent, blank, and valid whole-second durations >= 1s are accepted.
+  for (const valid of [
+    undefined,
+    null,
+    '',
+    '   ',
+    '1s',
+    '+1s',
+    '24h',
+    '168h',
+    '720h',
+    ' 48h ',
+    '\u008524h\u0085',
+    '1h30m',
+    '1h30m45s',
+    '1.5m',
+    '0.5h',
+    '.5m',
+    '1.s',
+    '1.000s',
+    '1000ms',
+    '500ms500ms',
+    '1000000us',
+    '1000000\u00b5s',
+    '1000000\u03bcs',
+    '1000000000ns',
+    '2562047h47m16s',
+  ]) {
+    assert.equal(validateWholeSecondDuration(valid), null, `expected valid: ${JSON.stringify(valid)}`);
+  }
+
+  // Zero, negative, and sub-1s durations fail minimum 1s.
+  for (const tooShort of [
+    '0',
+    '+0',
+    '-0',
+    '0s',
+    '0h0m0s',
+    '-1s',
+    '-5m',
+    '500ms',
+    '999ms',
+    '500us',
+    '500\u00b5s',
+    '500ns',
+    '0.5s',
+    '-2562047h47m16s',
+    0,
+  ]) {
+    assert.deepEqual(
+      validateWholeSecondDuration(tooShort),
+      { kind: 'too_short' },
+      `expected too_short: ${JSON.stringify(tooShort)}`,
+    );
+  }
+
+  // Durations >= 1s with sub-second remainder fail whole-second precision.
+  for (const subSecond of ['1500ms', '1.5s', '1m500ms', '1s1ns', '0.001h']) {
+    assert.deepEqual(
+      validateWholeSecondDuration(subSecond),
+      { kind: 'sub_second' },
+      `expected sub_second: ${JSON.stringify(subSecond)}`,
+    );
+  }
+
+  // Malformed syntax, unknown/missing units, scientific notation, overflow, and non-scalar values are invalid.
+  for (const invalid of [
+    'invalid',
+    '7d',
+    '168',
+    '1h 30m',
+    '.',
+    '.s',
+    '+',
+    '-',
+    '1S',
+    '1H',
+    '1e3s',
+    '1constructor',
+    '1toString',
+    '1__proto__',
+    '\ufeff24h',
+    '2562048h',
+    '2562047h47m17s',
+    '-2562048h',
+    168,
+    true,
+    ['24h'],
+  ]) {
+    assert.deepEqual(
+      validateWholeSecondDuration(invalid),
+      { kind: 'invalid' },
+      `expected invalid: ${JSON.stringify(invalid)}`,
+    );
+  }
+
+  // Go-compatible whitespace trimming strips U+0085 NEL and preserves U+FEFF BOM.
+  assert.equal(trimGoSpace('\u008524h\u0085'), '24h');
+  assert.equal(trimGoSpace('\ufeff24h'), '\ufeff24h');
+
+  // Exact Go int64 boundary check.
+  assert.equal(parseGoDurationNs('2562047h47m16.854775807s'), (1n << 63n) - 1n);
+  assert.equal(parseGoDurationNs('2562047h47m16.854775808s'), null);
+  assert.equal(parseGoDurationNs('-2562047h47m16.854775808s'), -(1n << 63n));
+  assert.equal(parseGoDurationNs('-9223372036854775808ns'), -(1n << 63n));
+  assert.equal(parseGoDurationNs('9223372036854775808ns'), null);
+
+  // Document-level validator surfaces field issues directly from YAML.
+  assert.deepEqual(
+    validateConfigStringFields(parseDocument('server:\n  kv-store:\n    thought-signature-ttl: 500ms\n')),
+    { thoughtSignatureTTL: { kind: 'too_short' } },
+  );
+  assert.deepEqual(
+    validateConfigStringFields(parseDocument('server:\n  kv-store:\n    thought-signature-ttl: 1500ms\n')),
+    { thoughtSignatureTTL: { kind: 'sub_second' } },
+  );
+  assert.deepEqual(
+    validateConfigStringFields(parseDocument('server:\n  kv-store:\n    thought-signature-ttl: 168h\n')),
+    {},
+  );
+});
+
+const ANTIGRAVITY_PATH = ['oauth', 'providers', 'antigravity'];
+const ANTIGRAVITY_YAML = `# gateway
+server:
+  port: 8317
+oauth:
+  providers:
+    antigravity:
+      aicode-endpoint-mode: v1internal
+      refresh-mode: 'proactive' # keep the operator's spelling
+      connection-pool:
+        enabled: true
+        max-idle-conns-per-host: 4
+`;
+
+test('Antigravity behavior fields use their v8 YAML paths without changing neighboring settings', () => {
+  const scenarios = [
+    { id: 'antigravityRefreshMode', path: ['refresh-mode'], fallback: 'proactive', value: 'lazy' },
+    { id: 'antigravityRefreshLead', path: ['refresh-lead'], fallback: undefined, value: '500ms' },
+    { id: 'antigravityGzipRequestMinBytes', path: ['gzip-request-min-bytes'], fallback: -1, value: 0 },
+    { id: 'antigravityPreserveStreamUsageMetadata', path: ['preserve-stream-usage-metadata'], fallback: false, value: true },
+    { id: 'antigravityUserAgentPlatform', path: ['user-agent-platform'], fallback: undefined, value: 'host' },
+    { id: 'antigravityStrictHubEnvelope', path: ['strict-hub-envelope'], fallback: false, value: true },
+    { id: 'antigravityPoolReuseWithinTurn', path: ['connection-pool', 'reuse-within-turn'], fallback: false, value: true },
+    { id: 'antigravityPoolShareWithProbes', path: ['connection-pool', 'share-with-probes'], fallback: false, value: true },
+  ];
+  const group = CONFIG_GROUPS.find(({ id }) => id === 'grp_antigravity_behavior');
+  const baseline = parseDocument(ANTIGRAVITY_YAML);
+  const omitted = parseDocument('server: {port: 8317}\n');
+  for (const { id, path, fallback, value } of scenarios) {
+    const setting = field(id);
+    assert.ok(group?.fieldIds.includes(id));
+    assert.equal(getFieldSemanticValue(omitted, setting), fallback, id);
+    const draft = baseline.clone();
+    updateFieldWithBaseline(draft, baseline, setting, value);
+    assert.deepEqual(computeConfigChanges(baseline, draft), [{ path: [...ANTIGRAVITY_PATH, ...path], value }], id);
+    updateFieldWithBaseline(draft, baseline, setting, fallback);
+    assert.deepEqual(computeConfigChanges(baseline, draft), [], id);
+    assert.equal(draft.toString(), baseline.toString(), id);
+
+    // Editing and reverting against a wholly omitted provider leaves no new parent maps.
+    const emptyDraft = omitted.clone();
+    updateFieldWithBaseline(emptyDraft, omitted, setting, value);
+    updateFieldWithBaseline(emptyDraft, omitted, setting, fallback);
+    assert.equal(emptyDraft.toString(), omitted.toString(), id);
+  }
+});
+
+test('Antigravity enum choices distinguish the gateway host from CPA defaults and gzip zero from unset', () => {
+  assert.deepEqual(field('antigravityRefreshMode').options?.map(({ value }) => value), ANTIGRAVITY_REFRESH_MODES);
+  const platform = field('antigravityUserAgentPlatform');
+  const values = platform.options?.map(({ value }) => value);
+  assert.deepEqual(values?.slice(0, 2), ['', 'host']);
+  assert.equal(new Set(values).size, 49);
+  for (const pair of ['darwin/arm64', 'linux/amd64', 'openbsd/riscv64', 'wasip1/wasm']) {
+    assert.ok(values?.includes(pair), pair);
+  }
+  assert.ok(!values?.includes('windows/arm'));
+  const gzip = field('antigravityGzipRequestMinBytes');
+  assert.equal(gzip.min, -1);
+  assert.equal(gzip.precision, 0);
+
+  const baseline = parseDocument(ANTIGRAVITY_YAML);
+  baseline.setIn(platform.yamlPath, 'darwin/arm64');
+  baseline.setIn(gzip.yamlPath, 0);
+  const draft = baseline.clone();
+  updateFieldWithBaseline(draft, baseline, platform, '');
+  updateFieldWithBaseline(draft, baseline, gzip, null);
+  assert.deepEqual(computeConfigChanges(baseline, draft), [
+    { path: platform.yamlPath, remove: true },
+    { path: gzip.yamlPath, value: -1 },
+  ]);
+});
+
+test('Antigravity refresh lead accepts positive Go durations without changing whole-second TTL validation', () => {
+  const refresh = field('antigravityRefreshLead');
+  const baseline = parseDocument(ANTIGRAVITY_YAML);
+  const draft = baseline.clone();
+  for (const valid of ['', '5m', '500ms', '+1h30m', '1ns']) {
+    updateFieldWithBaseline(draft, baseline, refresh, valid);
+    assert.deepEqual(validateConfigStringFields(draft), {}, valid);
+  }
+  for (const invalid of ['0', '-1s', '0.1ns', '5', '5d', ' 5m ', ' ', '2562048h']) {
+    updateFieldWithBaseline(draft, baseline, refresh, invalid);
+    assert.deepEqual(validateConfigStringFields(draft), { [refresh.id]: { kind: 'positive_duration' } }, invalid);
+  }
+  updateFieldWithBaseline(draft, baseline, refresh, '500ms');
+  updateFieldWithBaseline(draft, baseline, field('thoughtSignatureTTL'), '500ms');
+  assert.deepEqual(validateConfigStringFields(draft), { thoughtSignatureTTL: { kind: 'too_short' } });
 });

@@ -4,6 +4,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
 import { NumberInput } from '../common/NumberInput';
+import { SearchSelect } from '../common/SearchSelect';
 import { Switch } from '../common/Switch';
 import {
   ApiOutlined,
@@ -21,6 +22,8 @@ import { IceServersEditor } from './IceServersEditor';
 import { PatternRulesEditor } from './PatternRulesEditor';
 import { ServerIdField } from './ServerIdField';
 import { StringMapEditor } from './StringMapEditor';
+import { getFieldSemanticValue } from './configDirty';
+import { formatConfigStringIssue, trimGoSpace } from './goDuration';
 
 import type { useT } from '../../i18n';
 import {
@@ -103,16 +106,30 @@ export function renderFieldControl(view: ConfigSectionContext, field: ConfigFiel
   }
 
   if (field.type === 'string') {
+    const stringIssue = view.stringFieldIssues[field.id];
+    const errorId = stringIssue ? `err-${field.id}` : undefined;
+    const describedBy = [ariaDescribedBy, errorId].filter(Boolean).join(' ') || undefined;
     return (
       <Input
         id={`cfg-${field.id}`}
-        aria-describedby={ariaDescribedBy}
+        aria-describedby={describedBy}
+        aria-invalid={stringIssue !== undefined || undefined}
+        status={stringIssue ? 'error' : undefined}
         className="config-mono-input"
         allowClear
         disabled={disabled}
+        spellCheck={field.stringValidation ? false : undefined}
+        autoComplete={field.stringValidation ? 'off' : undefined}
         placeholder={field.placeholderKey ? t(field.placeholderKey) : field.placeholder ?? ''}
         value={String(val ?? '')}
         onChange={(e) => updateFieldInDoc(field, e.target.value)}
+        onBlur={field.stringValidation === 'whole_second_duration' ? (e) => {
+          const trimmed = trimGoSpace(e.target.value);
+          const baseline = getFieldSemanticValue(view.serverDocRef.current, field);
+          if (trimmed !== e.target.value && e.target.value !== baseline) {
+            updateFieldInDoc(field, trimmed);
+          }
+        } : undefined}
       />
     );
   }
@@ -143,6 +160,7 @@ export function renderFieldControl(view: ConfigSectionContext, field: ConfigFiel
           className="config-mono-input"
           min={field.min ?? 0}
           max={field.max}
+          precision={field.precision}
           disabled={disabled}
           value={typeof val === 'number' ? val : Number(val) || 0}
           // A cleared box arrives as null. The draft layer reads that as the field's
@@ -151,7 +169,7 @@ export function renderFieldControl(view: ConfigSectionContext, field: ConfigFiel
           onChange={(num) => updateFieldInDoc(field, num)}
         />
         {field.unitKey && (
-          <span className="text-xs whitespace-nowrap text-muted-foreground">
+          <span className="text-caption whitespace-nowrap text-muted-foreground">
             {t(field.unitKey)}
           </span>
         )}
@@ -168,6 +186,7 @@ export function renderFieldControl(view: ConfigSectionContext, field: ConfigFiel
     return (
       <Combobox<string[]>
         id={`cfg-${field.id}`}
+        aria-describedby={ariaDescribedBy}
         mode="tags"
         tokenSeparators={[',']}
         open={false}
@@ -186,22 +205,23 @@ export function renderFieldControl(view: ConfigSectionContext, field: ConfigFiel
     // current value is matched by its string form and written back as the option's own value.
     const current = String(val ?? field.defaultValue ?? '');
     const selected = options.find((opt) => String(opt.yamlValue ?? opt.value) === current);
-    return (
-      <Select
-        id={`cfg-${field.id}`}
-        aria-describedby={ariaDescribedBy}
-        disabled={disabled}
-        value={selected?.value ?? current}
-        options={options.map((opt) => ({
-          value: opt.value,
-          label: t(opt.labelKey),
-        }))}
-        onChange={(key) => {
-          const option = options.find((opt) => opt.value === key);
-          updateFieldInDoc(field, option ? (option.yamlValue ?? option.value) : key);
-        }}
-      />
-    );
+    const props = {
+      id: `cfg-${field.id}`,
+      'aria-describedby': ariaDescribedBy,
+      disabled,
+      value: selected?.value ?? current,
+      options: options.map((opt) => ({
+        value: opt.value,
+        label: opt.labelKey ? t(opt.labelKey) : opt.value,
+      })),
+      onChange: (key: string) => {
+        const option = options.find((opt) => opt.value === key);
+        updateFieldInDoc(field, option ? (option.yamlValue ?? option.value) : key);
+      },
+    };
+    return field.isSearchable
+      ? <SearchSelect<string> {...props} label={t(field.labelKey)} showSearch />
+      : <Select {...props} />;
   }
 
   if (field.type === 'string_map') {
@@ -333,6 +353,9 @@ export function renderGridField(view: ConfigSectionContext, field: ConfigFieldDe
     );
   }
 
+  const stringIssue = view.stringFieldIssues[field.id];
+  const stringErrorText = stringIssue ? formatConfigStringIssue(stringIssue, t) : '';
+
   return (
     <div key={field.id} className={`settings-field${isFull ? ' is-full' : ''}`}>
       <label htmlFor={`cfg-${field.id}`} className="settings-field-label">
@@ -341,6 +364,11 @@ export function renderGridField(view: ConfigSectionContext, field: ConfigFieldDe
       <div className={`settings-field-control is-${field.type}`}>
         {renderFieldControl(view, field, disabled)}
       </div>
+      {stringErrorText ? (
+        <div id={`err-${field.id}`} className="settings-field-error" role="alert">
+          {stringErrorText}
+        </div>
+      ) : null}
       {descText ? (
         <div id={`desc-${field.id}`} className="settings-field-desc">
           {descText}
@@ -358,9 +386,12 @@ export function renderToggleRow(view: ConfigSectionContext, field: ConfigFieldDe
   } = view;
 
   const descText = field.descKey ? t(field.descKey) : '';
+  const isStacked = field.type === 'textarea' || field.type === 'json_editor';
+  const stringIssue = view.stringFieldIssues[field.id];
+  const stringErrorText = stringIssue ? formatConfigStringIssue(stringIssue, t) : '';
 
   return (
-    <div key={field.id} className="settings-toggle-row">
+    <div key={field.id} className={`settings-toggle-row${isStacked ? ' is-stacked' : ''}`}>
       <div className="settings-toggle-info">
         <label htmlFor={`cfg-${field.id}`} className="settings-toggle-title">
           {t(field.labelKey)}
@@ -368,6 +399,11 @@ export function renderToggleRow(view: ConfigSectionContext, field: ConfigFieldDe
         {descText ? (
           <div id={`desc-${field.id}`} className="settings-toggle-desc">
             {descText}
+          </div>
+        ) : null}
+        {stringErrorText ? (
+          <div id={`err-${field.id}`} className="settings-field-error" role="alert">
+            {stringErrorText}
           </div>
         ) : null}
       </div>

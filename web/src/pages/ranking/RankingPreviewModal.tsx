@@ -15,6 +15,7 @@ import {
   formatRankingCount,
   formatRankingDuration,
   formatRankingExactCount,
+  rankingUTCDayStaleTime,
   type PreviewModelShare,
 } from '../../types/ranking';
 import { resolveRankingClient } from './rankingClients';
@@ -51,6 +52,7 @@ export function RankingPreviewRows({ shares }: { shares: readonly PreviewModelSh
 }
 
 const PREVIEW_PLACEHOLDER_WIDTHS = ['52%', '38%', '46%'] as const;
+const PREVIEW_STALE_TIME = rankingUTCDayStaleTime(15_000);
 
 /** The preview rows' own shape, standing in while a day's report loads. */
 function RankingPreviewPlaceholder() {
@@ -64,7 +66,7 @@ function RankingPreviewPlaceholder() {
           <span className={styles['preview-pending']}>
             <Placeholder width={96} row={index} className="placeholder-line" />
           </span>
-          <Placeholder width={`${88 - index * 24}%`} height={4} row={index} className={`is-pill ${styles['preview-bar']}`} />
+          <Placeholder width={`${88 - index * 24}%`} height={4} row={index} className={`is-mark ${styles['preview-bar']}`} />
           <span className={`${styles['preview-pending']} ${styles['preview-meta']}`}>
             <Placeholder width="44%" row={index} className="placeholder-line is-meta" />
           </span>
@@ -88,7 +90,7 @@ export function RankingPreviewModal({ open, onClose }: RankingPreviewModalProps)
     queryKey: QUERY_KEYS.rankingPreview(previewDay),
     queryFn: () => api.getRankingPreview(previewDay),
     enabled: open,
-    staleTime: 15_000,
+    staleTime: PREVIEW_STALE_TIME,
     placeholderData: (prev) => prev,
   });
 
@@ -112,7 +114,7 @@ export function RankingPreviewModal({ open, onClose }: RankingPreviewModalProps)
       <div className={styles['preview']}>
         <div className={styles['preview-bar-row']}>
           <ResponsiveSegmented<'today' | 'yesterday'>
-            size="small"
+            size="sm"
             value={previewDay}
             onChange={setPreviewDay}
             options={[

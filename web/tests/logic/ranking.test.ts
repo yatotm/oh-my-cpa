@@ -4,6 +4,7 @@ import {
   BOARD_METRIC_KIND,
   computePreviewModelShares,
   computeRankingMetricRatio,
+  describeRankingRollover,
   describeRankingWindow,
   filterRankingEntries,
   formatCompactServerId,
@@ -13,12 +14,16 @@ import {
   formatRankingExactMetric,
   formatRankingMetric,
   formatRankingPercent,
+  formatRankingUTCDay,
   isRankingBoard,
   isRankingPeriod,
+  nextRankingUTCDayStartMS,
   rankingDayTone,
   rankingParticipationTone,
+  rankingUTCDayStaleTime,
   type RankingLeaderboardEntry,
 } from '../../src/types/ranking.ts';
+import { resolveRankingClient } from '../../src/pages/ranking/rankingClients.tsx';
 import { CATALOGS } from '../../src/i18n/resources.ts';
 
 test('formatRankingCount scales decimal int64 strings with BigInt precision above MAX_SAFE_INTEGER', () => {
@@ -52,6 +57,44 @@ test('describeRankingWindow names the covered UTC days from the service\'s half-
   assert.equal(describeRankingWindow('all', '0001-01-01', null, '2026'), null);
   // A bound shaped like a date that no calendar has names no window instead of throwing.
   assert.equal(describeRankingWindow('week', '2026-11-23', '2026-13-40', '2026'), null);
+});
+
+test('describeRankingRollover counts down to the next UTC cut of each rolling period', () => {
+  // Tuesday 2026-12-01 14:06:30 UTC.
+  const now = Date.UTC(2026, 11, 1, 14, 6, 30);
+  assert.deepEqual(describeRankingRollover('today', now), {
+    atMS: Date.UTC(2026, 11, 2),
+    phraseKey: 'ranking.rollover.closes',
+    countdown: { key: 'ranking.rollover.hours', params: { h: 9, m: 54 } },
+  });
+  assert.equal(describeRankingRollover('yesterday', now)?.phraseKey, 'ranking.rollover.next');
+  // Weeks turn on Monday, months on the first, both at 00:00 UTC.
+  assert.deepEqual(describeRankingRollover('week', now)?.countdown, { key: 'ranking.rollover.days', params: { d: 5, h: 9 } });
+  assert.equal(describeRankingRollover('week', Date.UTC(2026, 10, 30))?.atMS, Date.UTC(2026, 11, 7));
+  assert.equal(describeRankingRollover('month', now)?.atMS, Date.UTC(2027, 0, 1));
+  // The last seconds still read as a minute.
+  assert.deepEqual(describeRankingRollover('today', Date.UTC(2026, 11, 1, 23, 59, 50))?.countdown,
+    { key: 'ranking.rollover.minutes', params: { m: 1 } });
+  assert.equal(describeRankingRollover('year', now), null);
+  assert.equal(describeRankingRollover('all', now), null);
+});
+
+test('formatRankingUTCDay and rankingUTCDayStaleTime bound freshness at 00:00 UTC', () => {
+  assert.equal(formatRankingUTCDay(Date.UTC(2026, 11, 1, 23, 59, 55)), '2026-12-01');
+  assert.equal(formatRankingUTCDay(Date.UTC(2026, 11, 2, 0, 0, 0)), '2026-12-02');
+  assert.equal(formatRankingUTCDay(0), '');
+  assert.equal(formatRankingUTCDay(Number.NaN), '');
+
+  assert.equal(nextRankingUTCDayStartMS(Date.UTC(2026, 11, 1, 23, 59, 55)), Date.UTC(2026, 11, 2, 0, 0, 0));
+  assert.equal(nextRankingUTCDayStartMS(Date.UTC(2026, 11, 2, 0, 0, 0)), Date.UTC(2026, 11, 3, 0, 0, 0));
+
+  const staleTime = rankingUTCDayStaleTime(15_000);
+  // Before first fetch or midday, keep the full freshness window.
+  assert.equal(staleTime({ state: { dataUpdatedAt: 0 } }), 15_000);
+  assert.equal(staleTime({ state: { dataUpdatedAt: Date.UTC(2026, 11, 1, 14, 0, 0) } }), 15_000);
+  // Five seconds before UTC midnight, freshness ends right at 00:00:00.000 UTC.
+  assert.equal(staleTime({ state: { dataUpdatedAt: Date.UTC(2026, 11, 1, 23, 59, 55) } }), 5_000);
+  assert.equal(staleTime({ state: { dataUpdatedAt: Date.UTC(2026, 11, 2, 0, 0, 0) } }), 15_000);
 });
 
 test('formatRankingDuration mirrors upstream adaptive millisecond formatting', () => {
@@ -155,4 +198,14 @@ test('ranking i18n keys exist across every registered locale without middle-dot 
       assert.equal(cat[key]!.includes('·'), false, `middle-dot forbidden in ${locale}:${key}`);
     }
   }
+});
+
+test('resolveRankingClient resolves known client slugs including ECPA aliases and ignores unknown or inherited keys', () => {
+  assert.equal(resolveRankingClient('oh-my-cpa')?.name, 'Oh-My-CPA');
+  assert.equal(resolveRankingClient('keeper')?.name, 'Keeper');
+  const ecpa = resolveRankingClient('easy-cliproxyapi');
+  assert.equal(ecpa?.name, 'EasyCLIProxyAPI');
+  assert.equal(resolveRankingClient('ecpa'), ecpa);
+  assert.equal(resolveRankingClient('homelab-panel'), undefined);
+  assert.equal(resolveRankingClient('toString'), undefined);
 });

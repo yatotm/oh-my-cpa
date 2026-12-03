@@ -1,5 +1,5 @@
 import React from 'react';
-import clsx from 'clsx';
+import { cn } from '@/lib/utils';
 import {
   Dialog,
   DialogBackdrop,
@@ -11,6 +11,7 @@ import {
   DialogViewport,
   hasHigherOpenOverlay,
 } from '@/components/ui/dialog';
+import { OVERLAY_Z } from '@/components/ui/overlay-z';
 import { Button, type ButtonProps } from '@/components/ui/button';
 import { CloseOutlined, LeftOutlined } from '../icons';
 import { useVisibleViewport } from '../../hooks/useVisibleViewport';
@@ -75,12 +76,10 @@ export function AppModal({
   keyboard = true,
   mask = true,
   /**
-   * Default z-index sits above Sheet/AppDrawer (1000/1001) regardless of portal mount order,
-   * while remaining below Popover (1050), TimeRangePicker mobile sheet (1050), SearchSelect mobile
-   * sheet (1055), DropdownMenu (1060), ConfirmDialogHost (1080), lightbox (1100), Toast (1120),
-   * Select/Combobox (1150), and Tooltip (1160).
+   * Default z-index from `OVERLAY_Z` (`web/src/components/ui/overlay-z.ts`), layered above
+   * Sheet/AppDrawer regardless of portal mount order and below higher floating overlays.
    */
-  zIndex = 1020,
+  zIndex = OVERLAY_Z.modal,
   afterOpenChange,
   className,
   children,
@@ -188,21 +187,21 @@ export function AppModal({
               ...(sheetSpan && { paddingInlineStart: sheetSpan.start, paddingInlineEnd: sheetSpan.end }),
             } as React.CSSProperties
           }
-          className={clsx('fixed inset-0 overflow-y-auto', styles['wrapper'])}
+          className={cn('fixed inset-0 overflow-y-auto', styles['wrapper'])}
         >
           <DialogPopup
             ref={popupRef}
             data-slot="dialog-content"
             data-testid={testId}
             style={{ width: `min(${MODAL_WIDTHS[size]}px, calc(100vw - 32px))` }}
-            className={clsx(
+            className={cn(
               'omc-dialog-surface app-modal bg-elevated text-foreground shadow-overlay outline-none',
               styles['modal'],
               styles['container'],
               className,
             )}
           >
-            <header className={clsx(styles['header'], isScrolled && styles['is-scrolled'])}>
+            <header className={cn(styles['header'], isScrolled && styles['is-scrolled'])}>
               {onBack && (
                 <Tooltip title={t('common.back')}>
                   <Button
@@ -215,12 +214,12 @@ export function AppModal({
                   />
                 </Tooltip>
               )}
-              <div className={clsx(styles['titles'], onBack && styles['has-back'])}>
-                <DialogTitle className={clsx('m-0', styles['title'], styles['title-text'])}>
+              <div className={cn(styles['titles'], onBack && styles['has-back'])}>
+                <DialogTitle className={cn('m-0', styles['title'], styles['title-text'])}>
                   {title}
                 </DialogTitle>
                 {description !== undefined && description !== null && description !== false && (
-                  <DialogDescription render={<div />} className={clsx('m-0', styles['description'])}>
+                  <DialogDescription render={<div />} className={cn('m-0', styles['description'])}>
                     {description}
                   </DialogDescription>
                 )}
@@ -228,11 +227,10 @@ export function AppModal({
               {isDismissible && (
                 <DialogClose
                   aria-label={t('common.close')}
-                  className={clsx(
-                    'position-absolute inline-flex items-center justify-center border-0 bg-transparent p-0 cursor-pointer',
+                  className={cn(
+                    'absolute inline-flex items-center justify-center border-0 bg-transparent p-0 cursor-pointer',
                     styles['close'],
                   )}
-                  style={{ position: 'absolute' }}
                 >
                   <CloseOutlined />
                 </DialogClose>
@@ -241,7 +239,7 @@ export function AppModal({
 
             <div className={styles['body']}>
               <div
-                className={clsx(styles['scroll'], hasOwnScroll && styles['is-fixed'])}
+                className={cn(styles['scroll'], hasOwnScroll && styles['is-fixed'])}
                 onScroll={(event) => {
                   const next = event.currentTarget.scrollTop > 0;
                   if (next !== isScrolled) setIsScrolled(next);

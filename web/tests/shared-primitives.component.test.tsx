@@ -3,6 +3,7 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { QueryClientProvider } from '@tanstack/react-query';
 import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { createMemoryRouter, RouterProvider, useRouteError } from 'react-router-dom';
+import { AssistantRuntimeProvider, ThreadPrimitive, useExternalStoreRuntime, type ThreadMessageLike } from '@assistant-ui/react';
 import { DeferredMount } from '../src/components/common/DeferredMount';
 import { AuthGate } from '../src/components/common/AuthGate';
 import { RouteErrorPage } from '../src/components/common/RouteErrorPage';
@@ -16,10 +17,13 @@ import {
   writeAuthShellHint,
 } from '../src/utils/reloadRecovery';
 import { Tooltip } from '../src/components/common/Tooltip';
+import { TooltipContent, TooltipRoot, TooltipTrigger } from '../src/components/ui/tooltip';
+import { resetHintWarmup } from '../src/components/common/tooltipIntent';
 import { progressTasks } from '../src/utils/progressTasks';
 import { AppDrawer } from '../src/components/common/AppDrawer';
 import { AppModal } from '../src/components/common/AppModal';
 import { ConfirmAction } from '../src/components/common/ConfirmAction';
+import { CopyButton } from '../src/components/common/CopyButton';
 import { confirmModal } from '../src/components/feedback';
 import { EmptyState } from '../src/components/common/EmptyState';
 import { Meter } from '../src/components/common/Meter';
@@ -27,22 +31,74 @@ import { NumberInput } from '../src/components/common/NumberInput';
 import { Pager } from '../src/components/common/Pager';
 import { ResponsiveSegmented } from '../src/components/common/ResponsiveSegmented';
 import { SearchInput } from '../src/components/common/SearchInput';
+import { SecretInput } from '../src/components/common/SecretInput';
 import { SectionHeading } from '../src/components/common/SectionHeading';
 import { SelectionBar } from '../src/components/common/SelectionBar';
+import { Switch } from '../src/components/common/Switch';
 import { EffortTag, Tag, ToggleTag } from '../src/components/common/Tag';
+import { ToolButton } from '../src/components/common/ToolButton';
 import { PageHeader } from '../src/components/common/PageHeader';
 import { SummaryStrip } from '../src/components/common/SummaryStrip';
 import { MaskedText } from '../src/components/common/MaskedText';
 import { MarkArtwork } from '../src/components/common/MarkArtwork';
 import { RemoteImage } from '../src/components/common/RemoteImage';
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuGroup,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuLinkItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from '../src/components/ui/dropdown-menu';
+import { Button } from '../src/components/ui/button';
+import { Collapse } from '../src/components/common/Collapse';
 import { Select } from '../src/components/ui/select';
-import { Tabs } from '../src/components/ui/tabs';
+import { Segmented } from '../src/components/ui/segmented';
+import { Spinner } from '../src/components/ui/spinner';
+import { DeclarativeTabs } from '../src/components/common/DeclarativeTabs';
 import { Combobox } from '../src/components/ui/combobox';
 import { AutoComplete } from '../src/components/ui/autocomplete';
-import { DataTable } from '../src/components/ui/table';
+import { Sheet, SheetBody, SheetContent, SheetTitle } from '../src/components/ui/sheet';
+import { DataTable } from '../src/components/common/DataTable';
+import {
+  Field,
+  FieldControl,
+  FieldDescription,
+  FieldError,
+  FieldGroup,
+  FieldLabel,
+  FieldLegend,
+  FieldRoot,
+  FieldSet,
+} from '../src/components/ui/field';
+import { Input } from '../src/components/ui/input';
+import {
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+  OVERLAY_Z,
+} from '../src/components/ui/dialog';
+import {
+  InputGroup,
+  InputGroupAddon,
+  InputGroupButton,
+  InputGroupInput,
+  InputGroupText,
+  InputGroupTextarea,
+} from '../src/components/ui/input-group';
+import { AgentUserMessage } from '../src/pages/agent/AgentMessage';
 import { I18nProvider, useI18n, useT, type MessageKey } from '../src/i18n';
 import { ThemeProvider } from '../src/theme/ThemeContext';
+import { StackedColumns, type StackedSeries } from '../src/charts/StackedColumns';
+import { InsightsTrendChart } from '../src/pages/insights/charts/InsightsTrendChart';
+import { FOLDED_ID, type TrendGroup } from '../src/types/insightsCube';
 import { DashboardTrendChart } from '../src/charts/DashboardTrendChart';
+import { RollingNumber, RollingNumberGroup } from '../src/components/dashboard/RollingNumber';
 import { formatCacheRate } from '../src/theme/cacheScale';
 import { RoutingPanel } from '../src/components/dashboard/routing/RoutingPanel';
 import { createPacketPlayer, type PacketRoute } from '../src/components/dashboard/routing/routingPackets';
@@ -306,6 +362,34 @@ describe('NumberInput', () => {
     expect(wheelOver(input, -100)).toBe(true);
     expect(onChange).not.toHaveBeenCalled();
   });
+
+  it('forwards object and callback refs directly to the underlying spinbutton input', () => {
+    const objectRef = React.createRef<HTMLInputElement>();
+    const { unmount } = render(<NumberInput ref={objectRef} value={7} />);
+    const spinbutton = screen.getByRole('spinbutton');
+    expect(objectRef.current).toBe(spinbutton);
+
+    act(() => objectRef.current?.focus());
+    expect(document.activeElement).toBe(spinbutton);
+    unmount();
+
+    const seen: Array<HTMLInputElement | null> = [];
+    const cleanedUp = vi.fn();
+    const stringView = render(
+      <NumberInput<string>
+        stringMode
+        value="1.25"
+        onChange={() => undefined}
+        ref={(node) => {
+          seen.push(node);
+          return cleanedUp;
+        }}
+      />,
+    );
+    expect(seen).toEqual([screen.getByRole('spinbutton')]);
+    stringView.unmount();
+    expect(cleanedUp).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe('Meter', () => {
@@ -350,6 +434,50 @@ describe('Pager', () => {
     const { container } = render(<Pager variant="stepped" page={2} pageSize={10} total={48} onChange={() => undefined} />);
     expect(container.querySelector('[data-variant="stepped"]')).toBeTruthy();
     expect(container.querySelector('input')).toBeNull();
+  });
+
+  it('updates disabled/current states and preserves focus rings and non-overlapping touch hit areas across modes', () => {
+    const onChange = vi.fn();
+    const { container, rerender } = render(<Pager page={1} pageSize={10} total={48} onChange={onChange} />);
+    const nav = container.querySelector<HTMLElement>('[data-slot="pager"]')!;
+    expect(nav.className).toContain('gap-1');
+    expect(nav.className).toContain('[@media(pointer:coarse)]:gap-2');
+
+    const prevButton = container.querySelector<HTMLButtonElement>('button[aria-label="Previous page"]')!;
+    const nextButton = container.querySelector<HTMLButtonElement>('button[aria-label="Next page"]')!;
+    expect(prevButton.disabled).toBe(true);
+    expect(nextButton.disabled).toBe(false);
+    expect(container.querySelector('[data-page="1"]')?.getAttribute('aria-current')).toBe('page');
+
+    fireEvent.click(nextButton);
+    expect(onChange).toHaveBeenCalledWith(2, 10);
+
+    rerender(<Pager page={2} pageSize={10} total={48} onChange={onChange} />);
+    expect(container.querySelector<HTMLButtonElement>('button[aria-label="Previous page"]')!.disabled).toBe(false);
+    expect(container.querySelector('[data-page="2"]')?.getAttribute('aria-current')).toBe('page');
+
+    const numberedButtons = Array.from(container.querySelectorAll<HTMLButtonElement>('button'));
+    expect(numberedButtons.length).toBeGreaterThanOrEqual(5);
+    for (const button of numberedButtons) {
+      expect(button.className).toContain('shadow-control');
+      expect(button.className).toContain('focus-visible:outline-hidden');
+      expect(button.className).toContain('focus-visible:shadow-focus');
+      expect(button.className).toContain('[@media(pointer:coarse)]:before:-inset-1');
+      expect(button.className).not.toContain('[@media(pointer:coarse)]:before:-inset-1.5');
+      expect(button.className).not.toContain('[@media(pointer:coarse)]:size-9');
+      expect(button.className).not.toContain('[@media(pointer:coarse)]:min-h-9');
+      expect(button.className).not.toContain('[@media(pointer:coarse)]:min-w-9');
+    }
+
+    rerender(<Pager variant="stepped" page={2} pageSize={10} total={48} onChange={onChange} />);
+    const steppedButtons = Array.from(container.querySelectorAll<HTMLButtonElement>('button'));
+    expect(steppedButtons).toHaveLength(2);
+    for (const button of steppedButtons) {
+      expect(button.className).toContain('focus-visible:shadow-focus');
+      expect(button.className).toContain('[@media(pointer:coarse)]:before:-inset-1');
+    }
+    fireEvent.click(steppedButtons[0]);
+    expect(onChange).toHaveBeenCalledWith(1, 10);
   });
 });
 
@@ -434,6 +562,212 @@ describe('Tooltip', () => {
 
     fireEvent.scroll(document);
     expect(chart.querySelector('[data-slot="chart-tooltip"]')).toBeNull();
+  });
+
+  it('shares the root TooltipProvider warmup group across adjacent controls and honors overrides and intent guards', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      let setFixtureState!: React.Dispatch<
+        React.SetStateAction<{ echoTitle: string; mountDisabledRoot: boolean }>
+      >;
+      function TooltipGroupFixture() {
+        const [state, update] = React.useState({ echoTitle: 'Save draft', mountDisabledRoot: false });
+        setFixtureState = update;
+        return (
+          <div>
+            <Tooltip title="Edit provider">
+              <button type="button" aria-label="Edit provider">E</button>
+            </Tooltip>
+            <Tooltip title="Delete provider">
+              <button type="button" aria-label="Delete provider">D</button>
+            </Tooltip>
+            <Tooltip title="Copy key">
+              <button type="button" aria-label="Copy key">C</button>
+            </Tooltip>
+            <Tooltip title="Custom delayed" mouseEnterDelay={120}>
+              <button type="button" aria-label="Custom delayed">M</button>
+            </Tooltip>
+            <Tooltip title={state.echoTitle}>
+              <button type="button">Save</button>
+            </Tooltip>
+            <Tooltip title="Expanded menu">
+              <button type="button" aria-expanded="true">Menu</button>
+            </Tooltip>
+            {state.mountDisabledRoot ? (
+              <TooltipRoot open disabled>
+                <TooltipTrigger render={<button type="button" aria-label="Disabled root">X</button>} />
+                <TooltipContent>Hidden disabled tooltip</TooltipContent>
+              </TooltipRoot>
+            ) : null}
+          </div>
+        );
+      }
+      const view = renderWithOmc(<TooltipGroupFixture />);
+      try {
+        const editBtn = screen.getByRole('button', { name: 'Edit provider' });
+        const deleteBtn = screen.getByRole('button', { name: 'Delete provider' });
+        const copyBtn = screen.getByRole('button', { name: 'Copy key' });
+        const customBtn = screen.getByRole('button', { name: 'Custom delayed' });
+        const echoBtn = screen.getByRole('button', { name: 'Save' });
+        const expandedBtn = screen.getByRole('button', { name: 'Menu' });
+
+        // Cold hover waits the root provider's 350ms delay.
+        fireEvent.pointerMove(editBtn, { pointerType: 'mouse' });
+        await act(async () => { await vi.advanceTimersByTimeAsync(349); });
+        expect(screen.queryByRole('tooltip')).toBeNull();
+        await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+        expect(screen.getByRole('tooltip').textContent).toBe('Edit provider');
+
+        // A disabled controlled TooltipRoot must not register or close an already-open sibling tooltip.
+        await act(async () => {
+          setFixtureState((prev) => ({ ...prev, mountDisabledRoot: true }));
+        });
+        expect(screen.getByRole('tooltip').textContent).toBe('Edit provider');
+
+        // Stationary pointerenter while warm must NOT open; moving onto an adjacent control opens in 0ms.
+        fireEvent.pointerLeave(editBtn, { pointerType: 'mouse' });
+        fireEvent.pointerEnter(deleteBtn, { pointerType: 'mouse' });
+        expect(screen.queryByRole('tooltip')).toBeNull();
+        fireEvent.pointerMove(deleteBtn, { pointerType: 'mouse' });
+        expect(screen.getByRole('tooltip').textContent).toBe('Delete provider');
+
+        // Leaving and waiting past the 400ms warmup timeout cools the group back to 350ms.
+        fireEvent.pointerLeave(deleteBtn, { pointerType: 'mouse' });
+        expect(screen.queryByRole('tooltip')).toBeNull();
+        await act(async () => { await vi.advanceTimersByTimeAsync(400); });
+
+        // Changing title to match the trigger's visible text mid-wait blocks opening on expiry.
+        fireEvent.pointerMove(echoBtn, { pointerType: 'mouse' });
+        await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+        await act(async () => {
+          setFixtureState((prev) => ({ ...prev, echoTitle: 'Save' }));
+        });
+        await act(async () => { await vi.advanceTimersByTimeAsync(300); });
+        expect(screen.queryByRole('tooltip')).toBeNull();
+        fireEvent.pointerLeave(echoBtn, { pointerType: 'mouse' });
+
+        fireEvent.pointerMove(copyBtn, { pointerType: 'mouse' });
+        await act(async () => { await vi.advanceTimersByTimeAsync(349); });
+        expect(screen.queryByRole('tooltip')).toBeNull();
+        await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+        expect(screen.getByRole('tooltip').textContent).toBe('Copy key');
+        fireEvent.pointerLeave(copyBtn, { pointerType: 'mouse' });
+
+        // Explicit mouseEnterDelay override still applies even while the group is warm.
+        fireEvent.pointerMove(customBtn, { pointerType: 'mouse' });
+        await act(async () => { await vi.advanceTimersByTimeAsync(119); });
+        expect(screen.queryByRole('tooltip')).toBeNull();
+        await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+        expect(screen.getByRole('tooltip').textContent).toBe('Custom delayed');
+        fireEvent.pointerLeave(customBtn, { pointerType: 'mouse' });
+
+        // Echo and open-popup guards keep redundant hints quiet even while warm.
+        fireEvent.pointerMove(echoBtn, { pointerType: 'mouse' });
+        fireEvent.pointerMove(expandedBtn, { pointerType: 'mouse' });
+        await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+        expect(screen.queryByRole('tooltip')).toBeNull();
+      } finally {
+        view.unmount();
+      }
+    } finally {
+      resetHintWarmup();
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe('Field', () => {
+  it('propagates invalid and disabled states across Base UI composable primitives and preserves declarative bindings', () => {
+    const onAliasClick = vi.fn();
+    const { rerender } = render(
+      <FieldSet disabled={false}>
+        <FieldLegend>Endpoint settings</FieldLegend>
+        <FieldDescription>Shared settings for upstream calls</FieldDescription>
+        <FieldGroup>
+          <FieldRoot data-testid="auto-field" invalid>
+            <FieldLabel required>Endpoint URL</FieldLabel>
+            <FieldControl defaultValue="bad-url" />
+            <FieldDescription>Enter an HTTPS origin</FieldDescription>
+            <FieldError errors={[{ message: 'Invalid URL' }, { message: 'Invalid URL' }]} />
+          </FieldRoot>
+          <Field
+            data-testid="decl-field"
+            label="API alias"
+            htmlFor="decl-alias-input"
+            hint="Optional display name"
+          >
+            <Input id="decl-alias-input" defaultValue="prod" onClick={onAliasClick} />
+          </Field>
+          <Field
+            data-testid="disabled-decl-field"
+            label="Read-only key"
+            htmlFor="decl-disabled-input"
+            disabled
+          >
+            <Input id="decl-disabled-input" defaultValue="locked" disabled />
+          </Field>
+        </FieldGroup>
+      </FieldSet>,
+    );
+
+    const group = screen.getByRole('group', { name: 'Endpoint settings' });
+    expect(group.getAttribute('data-slot')).toBe('field-set');
+    expect(screen.getByText('Shared settings for upstream calls').getAttribute('data-slot')).toBe('field-description');
+
+    const autoControl = screen.getByLabelText(/Endpoint URL/) as HTMLInputElement;
+    const autoField = screen.getByTestId('auto-field');
+    expect(autoControl.value).toBe('bad-url');
+    expect(autoField.getAttribute('data-invalid')).toBe('');
+    expect(autoControl.getAttribute('data-invalid')).toBe('');
+    const alertEl = screen.getByRole('alert');
+    expect(alertEl.textContent).toBe('Invalid URL');
+    const fieldDesc = autoField.querySelector('[data-slot="field-description"]');
+    const describedBy = (autoControl.getAttribute('aria-describedby') ?? '').split(/\s+/);
+    expect(alertEl.id).toBeTruthy();
+    expect(describedBy).toContain(alertEl.id);
+    expect(fieldDesc?.id).toBeTruthy();
+    expect(describedBy).toContain(fieldDesc!.id);
+
+    const declInput = screen.getByLabelText('API alias') as HTMLInputElement;
+    const declField = screen.getByTestId('decl-field');
+    const declLabel = declField.querySelector('label') as HTMLLabelElement;
+    expect(declInput.id).toBe('decl-alias-input');
+    expect(declLabel.control).toBe(declInput);
+    fireEvent.click(declLabel);
+    expect(onAliasClick).toHaveBeenCalledTimes(1);
+    expect(screen.getByText('Optional display name')).toBeTruthy();
+
+    const disabledDeclField = screen.getByTestId('disabled-decl-field');
+    expect(disabledDeclField.getAttribute('data-disabled')).toBe('');
+    expect(disabledDeclField.hasAttribute('disabled')).toBe(false);
+
+    // Disabling the enclosing FieldSet propagates data-disabled to nested FieldRoot and FieldControl.
+    rerender(
+      <FieldSet disabled>
+        <FieldLegend variant="label">Endpoint settings</FieldLegend>
+        <FieldGroup>
+          <FieldRoot data-testid="auto-field">
+            <FieldLabel>Endpoint URL</FieldLabel>
+            <FieldControl defaultValue="https://api.example.com" />
+          </FieldRoot>
+          <Field
+            data-testid="decl-field"
+            label="API alias"
+            htmlFor="decl-alias-input"
+            hint="Optional display name"
+            error="Alias already exists"
+          >
+            <Input id="decl-alias-input" defaultValue="prod" />
+          </Field>
+        </FieldGroup>
+      </FieldSet>,
+    );
+
+    expect(screen.getByTestId('auto-field').getAttribute('data-disabled')).toBe('');
+    expect((screen.getByLabelText('Endpoint URL') as HTMLInputElement).disabled).toBe(true);
+    expect(screen.getByTestId('decl-field').getAttribute('data-invalid')).toBe('');
+    expect(screen.getByRole('alert').textContent).toBe('Alias already exists');
+    expect(screen.queryByText('Optional display name')).toBeNull();
   });
 });
 
@@ -856,6 +1190,43 @@ describe('AuthGate mobile session continuity', () => {
       clearReloadRecoveryState();
     }
   });
+
+  it('keeps the sign-in rejection notice when a background request returns 401 while already unauthenticated', async () => {
+    clearReloadRecoveryState();
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+    const jsonResponse = (body: unknown, status = 200) =>
+      new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+
+    try {
+      fetchSpy.mockResolvedValueOnce(jsonResponse({ authenticated: false }, 200));
+      const view = renderWithOmc(
+        <ThemeProvider>
+          <AuthGate>
+            <div data-testid="protected-console">Console ready</div>
+          </AuthGate>
+        </ThemeProvider>,
+      );
+
+      const keyInput = await screen.findByLabelText('Management key');
+      fetchSpy.mockResolvedValueOnce(jsonResponse({ error: 'Invalid management key' }, 401));
+      fireEvent.change(keyInput, { target: { value: 'wrong-key' } });
+      fireEvent.submit(keyInput.closest('form')!);
+
+      await waitFor(() => {
+        expect(view.container.querySelector('.auth-alert')).not.toBeNull();
+      });
+
+      // Simulate a late unauthenticated 401 (e.g. from a retried preference read) arriving after sign-in failed.
+      fetchSpy.mockResolvedValueOnce(jsonResponse({ error: 'authentication required' }, 401));
+      await expect(api.getPreferences()).rejects.toThrow();
+
+      expect(view.container.querySelector('.auth-alert')?.textContent).toContain('Invalid management key');
+      view.unmount();
+    } finally {
+      fetchSpy.mockRestore();
+      clearReloadRecoveryState();
+    }
+  });
 });
 
 describe('SummaryStrip', () => {
@@ -1096,6 +1467,178 @@ describe('Base UI Select, Tabs, Combobox & AutoComplete contracts', () => {
     expect(trigger.textContent).toContain('All protocols');
   });
 
+  it('wraps ungrouped and mixed Select options inside SelectGroup in input order without breaking selection', async () => {
+    const onUngroupedChange = vi.fn();
+    const ungroupedView = renderWithOmc(
+      <Select
+        aria-label="Simple scope"
+        placeholder="Pick one"
+        onChange={onUngroupedChange}
+        options={[
+          { value: 'alpha', label: 'Alpha' },
+          { value: 'beta', label: 'Beta' },
+        ]}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('combobox', { name: 'Simple scope' }));
+    const simpleList = await waitFor(() => {
+      const list = document.querySelector<HTMLElement>('[data-slot="select-list"]');
+      expect(list).not.toBeNull();
+      return list!;
+    });
+    expect(simpleList.querySelectorAll(':scope > [data-slot="select-item"]')).toHaveLength(0);
+    const simpleGroups = simpleList.querySelectorAll<HTMLElement>(':scope > [data-slot="select-group"]');
+    expect(simpleGroups).toHaveLength(1);
+    expect(simpleGroups[0].querySelector('[data-slot="select-group-label"]')).toBeNull();
+    expect(
+      Array.from(simpleGroups[0].querySelectorAll('[role="option"]')).map((node) => node.textContent?.trim()),
+    ).toEqual(['Alpha', 'Beta']);
+
+    fireEvent.click(screen.getByRole('option', { name: 'Beta' }));
+    expect(onUngroupedChange).toHaveBeenCalledWith('beta', { value: 'beta', label: 'Beta' });
+    ungroupedView.unmount();
+
+    const onMixedChange = vi.fn();
+    renderWithOmc(
+      <Select
+        aria-label="Mixed scope"
+        placeholder="Pick mixed"
+        onChange={onMixedChange}
+        options={[
+          { value: 'auto', label: 'Auto' },
+          { value: 'fast', label: 'Fast' },
+          {
+            label: 'Providers',
+            options: [
+              { value: 'openai', label: 'OpenAI' },
+              { value: 'claude', label: 'Claude' },
+            ],
+          },
+          { value: 'custom', label: 'Custom' },
+          {
+            label: 'Fallback',
+            options: [{ value: 'local', label: 'Local' }],
+          },
+        ]}
+      />,
+    );
+
+    const mixedTrigger = screen.getByRole('combobox', { name: 'Mixed scope' });
+    fireEvent.click(mixedTrigger);
+    const mixedList = await waitFor(() => {
+      const list = document.querySelector<HTMLElement>('[data-slot="select-list"]');
+      expect(list).not.toBeNull();
+      return list!;
+    });
+    expect(mixedList.querySelectorAll(':scope > [data-slot="select-item"]')).toHaveLength(0);
+    const mixedGroups = Array.from(mixedList.querySelectorAll<HTMLElement>(':scope > [data-slot="select-group"]'));
+    expect(mixedGroups).toHaveLength(4);
+
+    const groupSummary = mixedGroups.map((group) => {
+      const label = group.querySelector<HTMLElement>('[data-slot="select-group-label"]');
+      return {
+        label: label?.textContent?.trim() ?? null,
+        labelledByMatches: label ? group.getAttribute('aria-labelledby') === label.id : group.getAttribute('aria-labelledby') === null,
+        options: Array.from(group.querySelectorAll('[role="option"]')).map((node) => node.textContent?.trim()),
+      };
+    });
+    expect(groupSummary).toEqual([
+      { label: null, labelledByMatches: true, options: ['Auto', 'Fast'] },
+      { label: 'Providers', labelledByMatches: true, options: ['OpenAI', 'Claude'] },
+      { label: null, labelledByMatches: true, options: ['Custom'] },
+      { label: 'Fallback', labelledByMatches: true, options: ['Local'] },
+    ]);
+
+    fireEvent.click(screen.getByRole('option', { name: 'Custom' }));
+    expect(onMixedChange).toHaveBeenCalledWith('custom', { value: 'custom', label: 'Custom' });
+    expect(mixedTrigger.textContent).toContain('Custom');
+  });
+
+  it('renders DropdownMenuGroup, DropdownMenuLabel, and DropdownMenuLinkItem with expected slots and semantics', async () => {
+    const onLinkClick = vi.fn((event: React.MouseEvent<HTMLAnchorElement>) => {
+      event.preventDefault();
+    });
+    const onStayOpenClick = vi.fn((event: React.MouseEvent<HTMLAnchorElement>) => {
+      event.preventDefault();
+    });
+    const onOpenChange = vi.fn();
+
+    renderWithOmc(
+      <DropdownMenu onOpenChange={onOpenChange}>
+        <DropdownMenuTrigger render={<button type="button">Row actions</button>} />
+        <DropdownMenuContent>
+          <DropdownMenuGroup>
+            <DropdownMenuLabel>Resources</DropdownMenuLabel>
+            <DropdownMenuItem>Edit</DropdownMenuItem>
+            <DropdownMenuLinkItem
+              href="https://example.com/docs"
+              target="_blank"
+              rel="noopener noreferrer"
+              icon={<span data-testid="docs-icon">icon</span>}
+              onClick={onLinkClick}
+            >
+              Documentation
+            </DropdownMenuLinkItem>
+            <DropdownMenuLinkItem
+              href="https://example.com/status"
+              target="_blank"
+              rel="noopener noreferrer"
+              closeOnClick={false}
+              onClick={onStayOpenClick}
+            >
+              Status page
+            </DropdownMenuLinkItem>
+          </DropdownMenuGroup>
+          <DropdownMenuSeparator />
+          <DropdownMenuGroup>
+            <DropdownMenuLabel>Danger</DropdownMenuLabel>
+            <DropdownMenuItem danger>Delete</DropdownMenuItem>
+          </DropdownMenuGroup>
+        </DropdownMenuContent>
+      </DropdownMenu>,
+    );
+
+    const trigger = screen.getByRole('button', { name: 'Row actions' });
+    fireEvent.click(trigger);
+
+    const content = await waitFor(() => {
+      const node = document.querySelector<HTMLElement>('[data-slot="dropdown-menu-content"]');
+      expect(node).not.toBeNull();
+      return node!;
+    });
+
+    const groups = Array.from(content.querySelectorAll<HTMLElement>('[data-slot="dropdown-menu-group"]'));
+    expect(groups).toHaveLength(2);
+    for (const [index, expectedLabel] of ['Resources', 'Danger'].entries()) {
+      const group = groups[index]!;
+      const label = group.querySelector<HTMLElement>('[data-slot="dropdown-menu-label"]');
+      expect(group.getAttribute('role')).toBe('group');
+      expect(label).not.toBeNull();
+      expect(label?.textContent?.trim()).toBe(expectedLabel);
+      expect(label?.id).toBeTruthy();
+      expect(group.getAttribute('aria-labelledby')).toBe(label?.id);
+    }
+
+    const docsLink = screen.getByRole('menuitem', { name: 'Documentation' });
+    expect(docsLink.tagName.toLowerCase()).toBe('a');
+    expect(docsLink.getAttribute('data-slot')).toBe('dropdown-menu-link-item');
+    expect(docsLink.getAttribute('href')).toBe('https://example.com/docs');
+    expect(docsLink.getAttribute('target')).toBe('_blank');
+    expect(docsLink.getAttribute('rel')).toBe('noopener noreferrer');
+    expect(docsLink.querySelector('[data-testid="docs-icon"]')).not.toBeNull();
+
+    // closeOnClick={false} keeps the menu open when clicked.
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Status page' }));
+    expect(onStayOpenClick).toHaveBeenCalledTimes(1);
+    expect(document.querySelector('[data-slot="dropdown-menu-content"]')).not.toBeNull();
+
+    // Default closeOnClick={true} closes the menu after clicking a link item.
+    fireEvent.click(docsLink);
+    expect(onLinkClick).toHaveBeenCalledTimes(1);
+    expect(onOpenChange).toHaveBeenLastCalledWith(false);
+  });
+
   it('retains visited Tabs panel state when destroyOnHidden is false and discards it when true', () => {
     function CounterPanel({ label }: { label: string }) {
       const [count, setCount] = React.useState(0);
@@ -1106,7 +1649,7 @@ describe('Base UI Select, Tabs, Combobox & AutoComplete contracts', () => {
       );
     }
     const { rerender } = renderWithOmc(
-      <Tabs
+      <DeclarativeTabs
         defaultActiveKey="tail"
         items={[
           { key: 'tail', label: 'Tail', children: <CounterPanel label="Tail count" /> },
@@ -1127,7 +1670,7 @@ describe('Base UI Select, Tabs, Combobox & AutoComplete contracts', () => {
     expect(screen.getByRole('button', { name: 'Tail count: 1' })).toBeTruthy();
 
     rerender(
-      <Tabs
+      <DeclarativeTabs
         destroyOnHidden
         defaultActiveKey="tail"
         items={[
@@ -1195,6 +1738,407 @@ describe('Base UI Select, Tabs, Combobox & AutoComplete contracts', () => {
 
     fireEvent.keyDown(autoInput, { key: 'Enter', isComposing: true });
     expect(onAutoSelect).not.toHaveBeenCalled();
+  });
+
+  it('supports Combobox tags creation, grouped options, and inline tags without wiping on Escape', async () => {
+    function TagsHarness() {
+      const [popupTags, setPopupTags] = React.useState<string[]>(['text']);
+      const [inlineTags, setInlineTags] = React.useState<string[]>(['alpha']);
+      return (
+        <div>
+          <Combobox<string[]>
+            aria-label="Modalities"
+            mode="tags"
+            value={popupTags}
+            tokenSeparators={[',']}
+            options={[
+              {
+                label: 'Core',
+                options: [
+                  { value: 'text', label: 'Text' },
+                  { value: 'image', label: 'Image' },
+                ],
+              },
+            ]}
+            onChange={(next) => setPopupTags(next)}
+          />
+          <Combobox<string[]>
+            aria-label="Inline words"
+            mode="tags"
+            open={false}
+            tokenSeparators={[',']}
+            value={inlineTags}
+            onChange={(next) => setInlineTags(next)}
+          />
+        </div>
+      );
+    }
+    renderWithOmc(<TagsHarness />);
+
+    const trigger = screen.getByRole('combobox', { name: 'Modalities' });
+    fireEvent.click(trigger);
+
+    const searchInput = await screen.findByRole('combobox', { name: 'Modalities search' });
+    expect(screen.getByText('Core')).toBeTruthy();
+
+    // Enter commits a custom tag via the highlighted add row.
+    fireEvent.change(searchInput, { target: { value: 'audio' } });
+    fireEvent.keyDown(searchInput, { key: 'Enter' });
+    await waitFor(() => expect(trigger.textContent).toContain('audio'));
+
+    // Token separators split and commit multiple custom tags immediately.
+    fireEvent.change(searchInput, { target: { value: 'video,pdf' } });
+    await waitFor(() => {
+      expect(trigger.textContent).toContain('video');
+      expect(trigger.textContent).toContain('pdf');
+    });
+
+    // Inline tags (open={false}) commits on separator/Enter and preserves existing tags on Escape.
+    const inlineInput = screen.getByRole('combobox', { name: 'Inline words' });
+    fireEvent.change(inlineInput, { target: { value: 'beta,' } });
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Remove beta' })).toBeTruthy());
+
+    fireEvent.keyDown(inlineInput, { key: 'Escape' });
+    expect(screen.getByRole('button', { name: 'Remove alpha' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Remove beta' })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Remove beta' }));
+    expect(screen.queryByRole('button', { name: 'Remove beta' })).toBeNull();
+  });
+
+  it('supports uncontrolled AutoComplete defaultValue, allowClear, onSelect, and Escape isolation inside AppModal', async () => {
+    installOmcApi();
+    const onAutoSelect = vi.fn();
+    function ModalHarness() {
+      const [modalOpen, setModalOpen] = React.useState(true);
+      const [comboVal, setComboVal] = React.useState<string | undefined>(undefined);
+      return (
+        <AppModal open={modalOpen} title="Overlay Escape check" onCancel={() => setModalOpen(false)}>
+          <Combobox<string>
+            aria-label="Modal combobox"
+            value={comboVal}
+            options={[
+              { value: 'a', label: 'Alpha' },
+              { value: 'b', label: 'Beta' },
+            ]}
+            onChange={(next) => setComboVal(next)}
+          />
+          <AutoComplete
+            aria-label="Modal autocomplete"
+            defaultValue="gpt"
+            allowClear
+            options={[
+              { value: 'gpt-5', label: 'GPT-5' },
+              { value: 'gpt-4o', label: 'GPT-4o' },
+            ]}
+            onSelect={onAutoSelect}
+          />
+        </AppModal>
+      );
+    }
+    renderWithOmc(<ModalHarness />);
+
+    // Opening Combobox inside AppModal: first Escape from the focused search input closes only the Combobox popup, keeping AppModal open.
+    const comboTrigger = screen.getByRole('combobox', { name: 'Modal combobox' });
+    fireEvent.click(comboTrigger);
+    await waitFor(() => expect(document.querySelector('[data-slot="combobox-content"][data-open]')).not.toBeNull());
+    const comboSearch = await screen.findByRole('combobox', { name: /Modal combobox search/i });
+    comboSearch.focus();
+    expect(document.activeElement).toBe(comboSearch);
+
+    fireEvent.keyDown(comboSearch, { key: 'Escape' });
+    await waitFor(() => expect(document.querySelector('[data-slot="combobox-content"][data-open]')).toBeNull());
+    expect(document.querySelector('[data-slot="dialog-content"][data-open]')).not.toBeNull();
+
+    // Opening AutoComplete inside AppModal: Escape from the focused input closes only the popup and preserves the typed value.
+    const autoInput = screen.getByRole('combobox', { name: 'Modal autocomplete' }) as HTMLInputElement;
+    expect(autoInput.value).toBe('gpt');
+    act(() => {
+      autoInput.focus();
+    });
+    expect(document.activeElement).toBe(autoInput);
+    await waitFor(() => expect(autoInput.getAttribute('aria-expanded')).toBe('true'));
+
+    fireEvent.keyDown(autoInput, { key: 'Escape' });
+    await waitFor(() => expect(autoInput.getAttribute('aria-expanded')).toBe('false'));
+    expect(autoInput.value).toBe('gpt');
+    expect(document.querySelector('[data-slot="dialog-content"][data-open]')).not.toBeNull();
+
+    // Selecting an option updates uncontrolled value and invokes onSelect; allowClear resets it.
+    fireEvent.pointerDown(autoInput);
+    fireEvent.click(autoInput);
+    fireEvent.click(await screen.findByRole('option', { name: 'GPT-5' }));
+    expect(autoInput.value).toBe('gpt-5');
+    expect(onAutoSelect).toHaveBeenCalledWith('gpt-5', expect.objectContaining({ value: 'gpt-5' }));
+
+    fireEvent.click(screen.getByRole('button', { name: 'Clear' }));
+    expect(autoInput.value).toBe('');
+
+    // Once popups are closed, Escape dismisses the enclosing AppModal without wiping input text.
+    fireEvent.change(autoInput, { target: { value: 'custom-value' } });
+    fireEvent.keyDown(autoInput, { key: 'Escape' });
+    await waitFor(() => expect(document.querySelector('[data-slot="dialog-content"][data-open]')).toBeNull());
+    expect(autoInput.value).toBe('custom-value');
+  });
+
+  it('preserves hook order when toggling tags open prop, allows single-select replacement at maxCount=1, and exposes a keyboard-focusable Clear button', async () => {
+    const onSingleChange = vi.fn();
+    function Harness() {
+      const [tagsOpen, setTagsOpen] = React.useState<boolean | undefined>(false);
+      const [singleVal, setSingleVal] = React.useState<string | undefined>('a');
+      return (
+        <div>
+          <button type="button" onClick={() => setTagsOpen((prev) => (prev === false ? true : false))}>
+            Toggle tags mode
+          </button>
+          <Combobox<string[]>
+            mode="tags"
+            open={tagsOpen}
+            aria-label="Dynamic tags"
+            value={['one']}
+            options={[{ value: 'one', label: 'One' }, { value: 'two', label: 'Two' }]}
+            onChange={() => undefined}
+          />
+          <Combobox<string | undefined>
+            aria-label="Single bounded"
+            allowClear
+            showSearch={false}
+            maxCount={1}
+            value={singleVal}
+            options={[{ value: 'a', label: 'Alpha' }, { value: 'b', label: 'Beta' }]}
+            onChange={(next) => {
+              setSingleVal(next);
+              onSingleChange(next);
+            }}
+          />
+        </div>
+      );
+    }
+
+    renderWithOmc(<Harness />);
+
+    // Toggling `open` from false -> true -> false on a tags Combobox must not violate React hook order.
+    const toggleBtn = screen.getByRole('button', { name: 'Toggle tags mode' });
+    fireEvent.click(toggleBtn);
+    await waitFor(() => expect(document.querySelector('[data-slot="combobox-content"][data-open]')).not.toBeNull());
+    fireEvent.click(toggleBtn);
+    await waitFor(() => expect(document.querySelector('[data-slot="combobox-inline-tags"]')).not.toBeNull());
+
+    // Single-select with maxCount={1} allows replacing the current selection.
+    const singleTrigger = screen.getByRole('combobox', { name: 'Single bounded' });
+    fireEvent.click(singleTrigger);
+    const betaOption = await screen.findByRole('option', { name: 'Beta' });
+    expect(betaOption.getAttribute('aria-disabled')).not.toBe('true');
+    fireEvent.click(betaOption);
+    expect(onSingleChange).toHaveBeenLastCalledWith('b');
+
+    // Clear control is a native focusable button outside the trigger, not nested inside it.
+    const clearBtn = screen.getByRole('button', { name: 'Clear' });
+    expect(clearBtn.tagName).toBe('BUTTON');
+    expect(clearBtn.getAttribute('data-slot')).toBe('combobox-clear');
+    expect(singleTrigger.contains(clearBtn)).toBe(false);
+    expect(clearBtn.getAttribute('tabindex')).not.toBe('-1');
+    clearBtn.focus();
+    expect(document.activeElement).toBe(clearBtn);
+    fireEvent.click(clearBtn);
+    expect(onSingleChange).toHaveBeenLastCalledWith(undefined);
+    expect(document.activeElement).toBe(singleTrigger);
+  });
+
+  it('applies caller className and style to the outer Combobox control wrapper without duplicating them on the trigger', () => {
+    const { container } = renderWithOmc(
+      <div className="request-filters">
+        <Combobox<string[]>
+          mode="multiple"
+          aria-label="Model"
+          className="req-facet-select"
+          style={{ maxWidth: 280 }}
+          allowClear
+          value={['gpt-5']}
+          options={[{ value: 'gpt-5', label: 'GPT-5' }]}
+        />
+        <Combobox<string>
+          aria-label="Fixed width"
+          className="w-48"
+          value="a"
+          options={[{ value: 'a', label: 'Alpha' }]}
+        />
+      </div>,
+    );
+
+    const toolbar = container.querySelector('.request-filters')!;
+    const facetControl = toolbar.children[0] as HTMLElement;
+    const facetTrigger = screen.getByRole('combobox', { name: 'Model' });
+    const clearBtn = screen.getByRole('button', { name: 'Clear' });
+
+    expect(facetControl.getAttribute('data-slot')).toBe('combobox-control');
+    expect(facetControl.classList.contains('req-facet-select')).toBe(true);
+    expect(facetControl.style.maxWidth).toBe('280px');
+    expect(facetControl.contains(facetTrigger)).toBe(true);
+    expect(facetControl.contains(clearBtn)).toBe(true);
+    expect(facetTrigger.classList.contains('req-facet-select')).toBe(false);
+
+    const fixedControl = screen.getByRole('combobox', { name: 'Fixed width' }).closest<HTMLElement>('[data-slot="combobox-control"]')!;
+    expect(fixedControl.classList.contains('w-48')).toBe(true);
+    expect(fixedControl.classList.contains('w-full')).toBe(false);
+  });
+
+  it('keeps virtualized Combobox scroll position on pointerLeave, stabilizes list across filtering, and scrolls to deep selection on reopen', async () => {
+    const origClientHeight = Object.getOwnPropertyDescriptor(Element.prototype, 'clientHeight');
+    const origClientWidth = Object.getOwnPropertyDescriptor(Element.prototype, 'clientWidth');
+    const origScrollHeight = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollHeight');
+    const origOffsetHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetHeight');
+    const origScrollTo = Element.prototype.scrollTo;
+
+    let mockListHeight = 300;
+    Object.defineProperty(Element.prototype, 'clientHeight', {
+      configurable: true,
+      get() {
+        if ((this as Element).getAttribute?.('data-slot') === 'combobox-list') return mockListHeight;
+        return origClientHeight?.get ? origClientHeight.get.call(this) : 0;
+      },
+    });
+    Object.defineProperty(Element.prototype, 'clientWidth', {
+      configurable: true,
+      get() {
+        if ((this as Element).getAttribute?.('data-slot') === 'combobox-list') return 240;
+        return origClientWidth?.get ? origClientWidth.get.call(this) : 0;
+      },
+    });
+    Object.defineProperty(Element.prototype, 'scrollHeight', {
+      configurable: true,
+      get() {
+        if ((this as Element).getAttribute?.('data-slot') === 'combobox-list') return 4200;
+        return origScrollHeight?.get ? origScrollHeight.get.call(this) : 0;
+      },
+    });
+    Object.defineProperty(HTMLElement.prototype, 'offsetHeight', {
+      configurable: true,
+      get() {
+        const slot = this.getAttribute?.('data-slot');
+        if (slot === 'combobox-item') return 32;
+        if (slot === 'combobox-group-label') return 30;
+        return origOffsetHeight?.get ? origOffsetHeight.get.call(this) : 0;
+      },
+    });
+    Element.prototype.scrollTo = function (options?: ScrollToOptions | number, y?: number) {
+      const next =
+        typeof options === 'object' && options !== null && typeof options.top === 'number'
+          ? options.top
+          : typeof options === 'number' && typeof y === 'number'
+            ? y
+            : undefined;
+      if (next !== undefined && next !== this.scrollTop) {
+        this.scrollTop = next;
+        queueMicrotask(() => this.dispatchEvent(new Event('scroll')));
+      }
+    };
+
+    try {
+      const options = [
+        {
+          label: 'Built-in',
+          options: [
+            { value: 'builtin-0', label: 'System Sans' },
+            { value: 'builtin-1', label: 'System Mono' },
+          ],
+        },
+        {
+          label: 'Local',
+          options: Array.from({ length: 120 }, (_, i) => ({
+            value: `local-${String(i).padStart(3, '0')}`,
+            label: `Local Font ${String(i).padStart(3, '0')}`,
+          })),
+        },
+      ];
+
+      function VirtualHarness() {
+        const [val, setVal] = React.useState<string>('builtin-0');
+        return (
+          <Combobox<string>
+            aria-label="Font family"
+            value={val}
+            options={options}
+            onChange={(next) => setVal(next)}
+          />
+        );
+      }
+
+      renderWithOmc(<VirtualHarness />);
+      const trigger = screen.getByRole('combobox', { name: 'Font family' });
+      fireEvent.click(trigger);
+
+      const list = await waitFor(() => {
+        const node = document.querySelector<HTMLElement>('[data-slot="combobox-list"]');
+        expect(node).not.toBeNull();
+        return node!;
+      });
+
+      // Scroll down, hover a visible item, then leave it (e.g. moving onto the scrollbar).
+      list.scrollTop = 1200;
+      fireEvent.scroll(list);
+      const midItem = await screen.findByRole('option', { name: 'Local Font 038' });
+      fireEvent.mouseMove(midItem);
+      fireEvent.pointerLeave(midItem, { pointerType: 'mouse', relatedTarget: list });
+
+      await waitFor(() => expect(screen.queryByRole('option', { name: 'Local Font 038' })).not.toBeNull());
+      expect(list.scrollTop).toBe(1200);
+
+      // Filtering below the 80-row threshold and clearing must keep the virtualized renderer mounted.
+      const virtualCanvas = list.firstElementChild;
+      const search = screen.getByRole('combobox', { name: 'Font family search' });
+      fireEvent.change(search, { target: { value: 'Local Font 110' } });
+      const filteredOption = await screen.findByRole('option', { name: 'Local Font 110' });
+      expect(filteredOption.getAttribute('data-index')).toBe('1');
+      expect(document.querySelector('[data-slot="combobox-list"]')).toBe(list);
+      expect(list.firstElementChild).toBe(virtualCanvas);
+      fireEvent.change(search, { target: { value: '' } });
+      expect(document.querySelector('[data-slot="combobox-list"]')).toBe(list);
+      expect(list.firstElementChild).toBe(virtualCanvas);
+
+      // Select a deep option, close, and reopen: the virtualized list must scroll to that selection instead of snapping to 0.
+      fireEvent.change(search, { target: { value: 'Local Font 110' } });
+      fireEvent.click(await screen.findByRole('option', { name: 'Local Font 110' }));
+      expect(trigger.textContent).toContain('Local Font 110');
+
+      fireEvent.click(trigger);
+      const reopenedList = await waitFor(() => {
+        const node = document.querySelector<HTMLElement>('[data-slot="combobox-list"]');
+        expect(node).not.toBeNull();
+        return node!;
+      });
+      await waitFor(() => expect(reopenedList.scrollTop).toBeGreaterThan(2000));
+      expect(await screen.findByRole('option', { name: 'Local Font 110' })).toBeTruthy();
+
+      // Close first combobox, then verify a short viewport keeps the first option visible rather than jumping to the leading header.
+      fireEvent.click(trigger);
+      mockListHeight = 32;
+      renderWithOmc(
+        <Combobox<string>
+          virtual
+          listHeight={32}
+          aria-label="Short list"
+          value="builtin-1"
+          options={options}
+        />,
+      );
+      fireEvent.click(screen.getByRole('combobox', { name: 'Short list' }));
+      const shortList = await waitFor(() => {
+        const node = document.querySelector<HTMLElement>('[data-slot="combobox-list"]');
+        expect(node).not.toBeNull();
+        return node!;
+      });
+      await waitFor(() => expect(shortList.scrollTop).toBe(62));
+      const shortSearch = screen.getByRole('combobox', { name: 'Short list search' });
+      fireEvent.keyDown(shortSearch, { key: 'ArrowUp' });
+      await waitFor(() => expect(shortList.scrollTop).toBe(30));
+    } finally {
+      if (origClientHeight) Object.defineProperty(Element.prototype, 'clientHeight', origClientHeight);
+      if (origClientWidth) Object.defineProperty(Element.prototype, 'clientWidth', origClientWidth);
+      if (origScrollHeight) Object.defineProperty(Element.prototype, 'scrollHeight', origScrollHeight);
+      if (origOffsetHeight) Object.defineProperty(HTMLElement.prototype, 'offsetHeight', origOffsetHeight);
+      Element.prototype.scrollTo = origScrollTo;
+    }
   });
 
   it('layers AppModal above AppDrawer even when the modal portal mounted first', () => {
@@ -1268,6 +2212,10 @@ describe('Base UI Select, Tabs, Combobox & AutoComplete contracts', () => {
       confirmModal({ title: 'Confirm action' });
     });
 
+    const confirmAlert = screen.getByRole('alertdialog', { name: 'Confirm action' });
+    expect(confirmAlert.getAttribute('data-slot')).toBe('alert-dialog-content');
+    expect(screen.queryByRole('dialog', { name: 'Confirm action' })).toBeNull();
+
     // Escape closes ConfirmDialogHost (1081) without closing either modal or the drawer.
     fireEvent.keyDown(document, { key: 'Escape' });
     expect(document.querySelector('[data-slot="alert-dialog-content"][data-open]')).toBeNull();
@@ -1286,6 +2234,233 @@ describe('Base UI Select, Tabs, Combobox & AutoComplete contracts', () => {
     expect(document.querySelector('[data-slot="dialog-content"][data-open]')).toBeNull();
     expect(document.querySelector('[data-slot="sheet-content"][data-open]')).not.toBeNull();
     act(() => setDrawerOpen(false));
+  });
+
+  it('positions AppModal close with the absolute class without inline style, and forwards SheetContent ref with SheetTitle naming', () => {
+    installOmcApi();
+    const objectRef = React.createRef<HTMLDivElement>();
+    const callbackNodes: Array<HTMLDivElement | null> = [];
+    const callbackCleanup = vi.fn();
+
+    const modalSurface = renderWithOmc(
+      <AppModal open title="Inspect modal" onCancel={vi.fn()}>
+        modal body
+      </AppModal>,
+    );
+    const closeButton = screen.getByRole('button', { name: 'Close' });
+    expect(closeButton.classList.contains('absolute')).toBe(true);
+    expect(closeButton.classList.contains('position-absolute')).toBe(false);
+    expect(closeButton.style.position).toBe('');
+    modalSurface.unmount();
+
+    const objectSheetSurface = renderWithOmc(
+      <Sheet open>
+        <SheetContent ref={objectRef} side="right" destroyOnHidden>
+          <SheetTitle className="sr-only">Sheet controls</SheetTitle>
+          <SheetBody>sheet body</SheetBody>
+        </SheetContent>
+      </Sheet>,
+    );
+    const dialogByTitle = screen.getByRole('dialog', { name: 'Sheet controls' });
+    expect(objectRef.current).toBe(dialogByTitle);
+    expect(objectRef.current?.getAttribute('data-slot')).toBe('sheet-content');
+    const sheetTitleId = dialogByTitle.getAttribute('aria-labelledby');
+    expect(sheetTitleId).toBeTruthy();
+    expect(document.getElementById(sheetTitleId!)?.classList.contains('sr-only')).toBe(true);
+    objectSheetSurface.unmount();
+    expect(objectRef.current).toBeNull();
+
+    const callbackSheetSurface = renderWithOmc(
+      <Sheet open>
+        <SheetContent
+          ref={(node) => {
+            callbackNodes.push(node);
+            return callbackCleanup;
+          }}
+          side="left"
+          destroyOnHidden
+        >
+          <SheetTitle className="sr-only">Callback sheet</SheetTitle>
+          <SheetBody>callback body</SheetBody>
+        </SheetContent>
+      </Sheet>,
+    );
+    expect(callbackNodes).toHaveLength(1);
+    expect(callbackNodes[0]).toBe(screen.getByRole('dialog', { name: 'Callback sheet' }));
+    callbackSheetSurface.unmount();
+    expect(callbackCleanup).toHaveBeenCalledTimes(1);
+  });
+
+  it('names the AgentUserMessage image lightbox via sr-only DialogTitle without redundant aria-label', () => {
+    installOmcApi();
+    const messages: readonly ThreadMessageLike[] = [
+      {
+        id: 'u-1',
+        role: 'user',
+        content: [],
+        metadata: {
+          custom: {
+            images: [
+              'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+              'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+            ],
+          },
+        },
+      },
+    ];
+    const MessageHost = () => {
+      const runtime = useExternalStoreRuntime({
+        messages,
+        convertMessage: (message) => message,
+        onNew: async () => undefined,
+      });
+      return (
+        <AssistantRuntimeProvider runtime={runtime}>
+          <ThreadPrimitive.Root>
+            <ThreadPrimitive.Messages components={{ UserMessage: AgentUserMessage, AssistantMessage: () => null }} />
+          </ThreadPrimitive.Root>
+        </AssistantRuntimeProvider>
+      );
+    };
+
+    renderWithOmc(<MessageHost />);
+    fireEvent.click(screen.getByRole('button', { name: 'Image 1' }));
+
+    const lightbox = screen.getByRole('dialog', { name: 'Image 1' });
+    expect(lightbox.getAttribute('aria-label')).toBeNull();
+    const titleId = lightbox.getAttribute('aria-labelledby');
+    expect(titleId).toBeTruthy();
+    const titleEl = document.getElementById(titleId!);
+    expect(titleEl?.classList.contains('sr-only')).toBe(true);
+    expect(titleEl?.textContent).toBe('Image 1');
+
+    fireEvent.keyDown(lightbox, { key: 'ArrowRight' });
+    expect(screen.getByRole('dialog', { name: 'Image 2' })).toBe(lightbox);
+    expect(titleEl?.textContent).toBe('Image 2');
+
+    const backdrop = document.querySelector<HTMLElement>('[data-slot="dialog-backdrop"]')!;
+    const viewport = document.querySelector<HTMLElement>('[data-slot="dialog-viewport"]')!;
+    expect(backdrop.style.zIndex).toBe(String(OVERLAY_Z.lightbox));
+    expect(viewport.style.zIndex).toBe(String(OVERLAY_Z.lightbox + 1));
+
+    // Clicking the lightbox image keeps it open; clicking the surrounding viewport closes it.
+    fireEvent.click(lightbox.querySelector('img')!);
+    expect(screen.getByRole('dialog', { name: 'Image 2' })).toBe(lightbox);
+    fireEvent.click(viewport);
+    expect(screen.queryByRole('dialog', { name: 'Image 2' })).toBeNull();
+  });
+
+  it('applies inline OVERLAY_Z stacking, ref forwarding, title naming, and close behavior on DialogContent', () => {
+    const contentRef = React.createRef<HTMLDivElement>();
+    const onViewportClick = vi.fn();
+    let setDialogOpen!: (open: boolean) => void;
+
+    const Host = () => {
+      const [open, setOpen] = React.useState(true);
+      setDialogOpen = setOpen;
+      return (
+        <Dialog open={open} onOpenChange={setOpen}>
+          <DialogContent
+            ref={contentRef}
+            zIndex={OVERLAY_Z.modal}
+            showCloseButton
+            closeLabel="Dismiss dialog"
+            onViewportClick={onViewportClick}
+          >
+            <DialogHeader>
+              <DialogTitle>Inspect token</DialogTitle>
+            </DialogHeader>
+            <DialogBody>Dialog details</DialogBody>
+            <DialogFooter>Footer actions</DialogFooter>
+          </DialogContent>
+        </Dialog>
+      );
+    };
+
+    render(<Host />);
+
+    const dialog = screen.getByRole('dialog', { name: 'Inspect token' });
+    expect(contentRef.current).toBe(dialog);
+    const titleId = dialog.getAttribute('aria-labelledby');
+    expect(titleId).toBeTruthy();
+    expect(document.getElementById(titleId!)?.textContent).toBe('Inspect token');
+
+    const backdrop = document.querySelector<HTMLElement>('[data-slot="dialog-backdrop"]')!;
+    const viewport = document.querySelector<HTMLElement>('[data-slot="dialog-viewport"]')!;
+    expect(backdrop.style.zIndex).toBe(String(OVERLAY_Z.modal));
+    expect(viewport.style.zIndex).toBe(String(OVERLAY_Z.modal + 1));
+
+    fireEvent.click(screen.getByRole('button', { name: 'Dismiss dialog' }));
+    expect(screen.queryByRole('dialog', { name: 'Inspect token' })).toBeNull();
+
+    act(() => setDialogOpen(true));
+    const reopenedViewport = document.querySelector<HTMLElement>('[data-slot="dialog-viewport"]')!;
+    fireEvent.click(reopenedViewport);
+    expect(onViewportClick).toHaveBeenCalledTimes(1);
+  });
+
+  it('forwards InputGroup addon clicks to the sibling control without hijacking buttons and wires invalid/warning hooks', () => {
+    const onAction = vi.fn();
+    const { rerender } = render(
+      <div>
+        <InputGroup>
+          <InputGroupAddon>
+            <InputGroupText>https://</InputGroupText>
+          </InputGroupAddon>
+          <InputGroupInput aria-label="Endpoint host" status="warning" />
+          <InputGroupAddon align="inline-end">
+            <select aria-label="Protocol">
+              <option value="https">https</option>
+              <option value="http">http</option>
+            </select>
+            <InputGroupButton onClick={onAction}>Verify</InputGroupButton>
+          </InputGroupAddon>
+        </InputGroup>
+        <InputGroup>
+          <InputGroupTextarea aria-label="Notes" status="error" />
+          <InputGroupAddon align="block-end">
+            <InputGroupText>Markdown</InputGroupText>
+          </InputGroupAddon>
+        </InputGroup>
+      </div>,
+    );
+
+    const hostInput = screen.getByRole('textbox', { name: 'Endpoint host' });
+    const notesTextarea = screen.getByRole('textbox', { name: 'Notes' });
+    const protocolSelect = screen.getByRole('combobox', { name: 'Protocol' });
+    const verifyButton = screen.getByRole('button', { name: 'Verify' });
+
+    expect(hostInput.getAttribute('data-slot')).toBe('input-group-control');
+    expect(hostInput.getAttribute('data-status')).toBe('warning');
+    expect(hostInput.getAttribute('aria-invalid')).toBeNull();
+
+    expect(notesTextarea.getAttribute('data-slot')).toBe('input-group-control');
+    expect(notesTextarea.getAttribute('aria-invalid')).toBe('true');
+
+    fireEvent.click(screen.getByText('https://'));
+    expect(document.activeElement).toBe(hostInput);
+
+    protocolSelect.focus();
+    fireEvent.click(protocolSelect);
+    expect(document.activeElement).toBe(protocolSelect);
+
+    verifyButton.focus();
+    fireEvent.click(verifyButton);
+    expect(onAction).toHaveBeenCalledTimes(1);
+    expect(document.activeElement).toBe(verifyButton);
+
+    fireEvent.click(screen.getByText('Markdown'));
+    expect(document.activeElement).toBe(notesTextarea);
+
+    // Explicit aria-invalid takes precedence over status="warning".
+    rerender(
+      <InputGroup>
+        <InputGroupInput aria-label="Endpoint host" status="warning" aria-invalid />
+      </InputGroup>,
+    );
+    const updatedInput = screen.getByRole('textbox', { name: 'Endpoint host' });
+    expect(updatedInput.getAttribute('aria-invalid')).toBe('true');
+    expect(updatedInput.getAttribute('data-status')).toBeNull();
   });
 
   it('keeps sheet centering insets on AppModal until its exit transition completes on outside press', async () => {
@@ -1475,10 +2650,9 @@ describe('RoutingPanel', () => {
       path: (key) => lanes.get(key) ?? null,
       wash: (key) => washes.get(key) ?? null,
       halo: () => null,
-      gateway: () => null,
       lane: (route) => `${route.clientId === 'client:a' ? 'a' : 'x'}>m`,
       edge: () => 'm>k',
-      classNames: { packet: 'p', packetHead: 'h', packetTail: 't', gatewayBusy: 'b', washRequest: 'wr', washSuccess: 'ws', washFailure: 'wf' },
+      classNames: { packet: 'p', packetHead: 'h', packetTail: 't', washRequest: 'wr', washSuccess: 'ws', washFailure: 'wf' },
     });
     onTestFinished(() => player.dispose());
     const event = { id: 1, latency_ms: 100, failed: false } as UsageEvent;
@@ -1675,6 +2849,76 @@ describe('DataTable row slots', () => {
   });
 });
 
+describe('Button Base UI primitive and data-icon slots', () => {
+  it('emits inline-start and inline-end data-icon attributes on text buttons and omits them on icon-only buttons', () => {
+    const onDisabledHrefClick = vi.fn();
+    render(
+      <div>
+        <Button icon={<svg data-testid="glyph-start" />}>Save</Button>
+        <Button icon={<svg data-testid="glyph-end" />} iconPlacement="end">Next</Button>
+        <Button icon={<svg data-testid="glyph-only" />} aria-label="Refresh" aria-busy={true} />
+        <Button href="/docs" disabled onClick={onDisabledHrefClick}>Docs</Button>
+        <Button render={<a href="/console" />}>Console</Button>
+      </div>,
+    );
+
+    const startSlot = screen.getByTestId('glyph-start').closest('[data-slot="button-icon"]');
+    const endSlot = screen.getByTestId('glyph-end').closest('[data-slot="button-icon"]');
+    const onlySlot = screen.getByTestId('glyph-only').closest('[data-slot="button-icon"]');
+    expect(startSlot?.getAttribute('data-icon')).toBe('inline-start');
+    expect(endSlot?.getAttribute('data-icon')).toBe('inline-end');
+    expect(onlySlot?.hasAttribute('data-icon')).toBe(false);
+    expect(screen.getByRole('button', { name: 'Refresh' }).getAttribute('aria-busy')).toBe('true');
+
+    const disabledLink = screen.getByRole('link', { name: 'Docs' });
+    expect(disabledLink.getAttribute('href')).toBeNull();
+    expect(disabledLink.getAttribute('aria-disabled')).toBe('true');
+    fireEvent.click(disabledLink);
+    expect(onDisabledHrefClick).not.toHaveBeenCalled();
+
+    const renderedAnchor = screen.getByRole('link', { name: 'Console' });
+    expect(renderedAnchor.getAttribute('href')).toBe('/console');
+    expect(renderedAnchor.hasAttribute('role')).toBe(false);
+  });
+
+  it('renders numeric AccordionTrigger extra values such as 0', () => {
+    renderWithOmc(
+      <Collapse
+        items={[{ key: 'zero', label: 'Zero item', extra: 0, children: 'Body' }]}
+      />,
+    );
+    expect(screen.getByText('0')).toBeTruthy();
+  });
+
+  it('keeps DataTable outer last-row border removal from matching nested table rows', () => {
+    const { container } = renderWithOmc(
+      <DataTable
+        rowKey="id"
+        pagination={false}
+        columns={[
+          {
+            key: 'detail',
+            title: 'Detail',
+            render: () => (
+              <table data-testid="nested-table">
+                <tbody>
+                  <tr data-testid="nested-row" className="border-b">
+                    <td>Nested cell</td>
+                  </tr>
+                </tbody>
+              </table>
+            ),
+          },
+        ]}
+        dataSource={[{ id: 'row-1' }]}
+      />,
+    );
+    const body = container.querySelector('[data-slot="table-body"]');
+    expect(body?.className).toContain('[&>tr:last-child]:border-b-0');
+    expect(body?.className).not.toContain('[&_tr:last-child]:border-b-0');
+  });
+});
+
 describe('Select and Combobox inline action controls', () => {
   it('elevates Select clear button above the trigger touch pseudo-element and clears without opening', () => {
     const onChange = vi.fn();
@@ -1718,7 +2962,7 @@ describe('Select and Combobox inline action controls', () => {
     const clearAll = screen.getByRole('button', { name: 'Clear' });
     expect(removeOne.className).toContain('relative');
     expect(removeOne.className).toContain('z-[1]');
-    expect(clearAll.className).toContain('relative');
+    expect(clearAll.className).toContain('absolute');
     expect(clearAll.className).toContain('z-[1]');
 
     fireEvent.click(removeOne);
@@ -1727,6 +2971,30 @@ describe('Select and Combobox inline action controls', () => {
 
     fireEvent.click(clearAll);
     expect(onChange.mock.calls[1][0]).toEqual([]);
+  });
+
+  it('renders a spinning LoaderCircle icon inside SelectTrigger when loading is true', () => {
+    const { container, rerender } = render(
+      <Select
+        aria-label="Choose option"
+        loading
+        options={[{ value: 'alpha', label: 'Alpha' }]}
+      />,
+    );
+    const getTrigger = () => container.querySelector<HTMLElement>('[data-slot="select-trigger"]');
+    expect(getTrigger()).not.toBeNull();
+    const spinner = getTrigger()!.querySelector<SVGSVGElement>('svg.lucide-loader-circle');
+    expect(spinner).not.toBeNull();
+    expect(spinner!.getAttribute('class')).toContain('animate-spin');
+
+    rerender(
+      <Select
+        aria-label="Choose option"
+        loading={false}
+        options={[{ value: 'alpha', label: 'Alpha' }]}
+      />,
+    );
+    expect(getTrigger()!.querySelector('svg.lucide-loader-circle')).toBeNull();
   });
 });
 
@@ -1861,6 +3129,237 @@ describe('DashboardTrendChart native SVG sparkline', () => {
     fireEvent.keyDown(screen.getByRole('img', { name: 'Empty cache rate' }), { key: 'Home' });
     expect(screen.getByText('empty-1700000000000')).toBeTruthy();
     expect(screen.getByText('—')).toBeTruthy();
+  });
+
+  it('updates SVG geometry directly without element-scoped view transitions and keeps the SVG host out of flow', () => {
+    const startViewTransition = vi.fn((update: () => void) => {
+      update();
+      return { ready: Promise.resolve(), finished: Promise.resolve() };
+    });
+    const proto = Element.prototype as Element & { startViewTransition?: typeof startViewTransition };
+    const hadOwn = Object.prototype.hasOwnProperty.call(proto, 'startViewTransition');
+    const original = proto.startViewTransition;
+    proto.startViewTransition = startViewTransition;
+    onTestFinished(() => {
+      if (hadOwn) proto.startViewTransition = original;
+      else delete proto.startViewTransition;
+    });
+
+    const pickRequests = (point: { v?: number }) => point.v ?? 0;
+    const initialPoints = [
+      { t: 1_700_000_000_000, v: 10, f: 0, tokens: 100 },
+      { t: 1_700_000_060_000, v: 30, f: 0, tokens: 300 },
+    ];
+    const surface = renderWithOmc(
+      <ThemeProvider>
+        <DashboardTrendChart
+          ariaLabel="Total requests"
+          height={64}
+          points={initialPoints}
+          pick={pickRequests}
+        />
+      </ThemeProvider>,
+    );
+
+    expect(surface.container.querySelector('.omc-chart-morph')).toBeNull();
+    const chart = screen.getByRole('img', { name: 'Total requests' });
+    expect(chart.className).toContain('absolute');
+    expect(chart.className).toContain('inset-0');
+    const svg = surface.container.querySelector('svg.omc-sparkline-surface');
+    expect(svg?.getAttribute('height')).toBe('100%');
+    const initialPath = surface.container.querySelector('svg path[fill="none"]')?.getAttribute('d');
+
+    surface.rerender(
+      <ThemeProvider>
+        <DashboardTrendChart
+          ariaLabel="Total requests"
+          height={64}
+          points={[
+            { t: 1_700_000_000_000, v: 10, f: 0, tokens: 100 },
+            { t: 1_700_000_060_000, v: 30, f: 0, tokens: 300 },
+            { t: 1_700_000_120_000, v: 90, f: 0, tokens: 900 },
+          ]}
+          pick={pickRequests}
+        />
+      </ThemeProvider>,
+    );
+
+    const updatedPath = surface.container.querySelector('svg path[fill="none"]')?.getAttribute('d');
+    expect(updatedPath).not.toBe(initialPath);
+    expect(startViewTransition).not.toHaveBeenCalled();
+  });
+});
+
+describe('StackedColumns reading', () => {
+  it('keeps a keyboard reading on its series when a redraw reorders the stack', () => {
+    const onPickSeries = vi.fn();
+    const readout = vi.fn((index: number) => ({ heading: `bucket-${index}`, rows: [] }));
+    const a: StackedSeries = { id: 'a', key: 'a', color: 'red' };
+    const b: StackedSeries = { id: 'b', key: 'b', color: 'blue' };
+    const chart = (series: StackedSeries[], values: number[][]) => (
+      <StackedColumns series={series} values={values} label="Trend" tickIndices={[0, 1]} tickLabel={(index) => `t${index}`} readout={readout} onPickSeries={onPickSeries} />
+    );
+    const view = render(chart([a, b], [[3, 1], [2, 2]]));
+    const plot = screen.getByRole('group', { name: 'Trend' });
+
+    fireEvent.keyDown(plot, { key: 'ArrowRight' });
+    fireEvent.keyDown(plot, { key: 'ArrowUp' });
+    expect(readout).toHaveBeenLastCalledWith(0, 'a');
+
+    // A poll moves b ahead of a: the reading stays on a, now at the other rank.
+    view.rerender(chart([b, a], [[1, 3], [2, 2]]));
+    expect(readout).toHaveBeenLastCalledWith(0, 'a');
+    fireEvent.keyDown(plot, { key: 'Enter' });
+    expect(onPickSeries).toHaveBeenCalledWith('a');
+
+    // A series no longer in the stack is not read; the column still is.
+    view.rerender(chart([b], [[1], [2]]));
+    expect(readout).toHaveBeenLastCalledWith(0, null);
+  });
+
+  it('keeps a chosen series lit while another series is read', () => {
+    const series: StackedSeries[] = [{ id: 'a', key: 'a', color: 'red' }, { id: 'b', key: 'b', color: 'blue' }];
+    const { container } = render(
+      <StackedColumns series={series} values={[[3, 1], [2, 2]]} label="Trend" tickIndices={[0, 1]} tickLabel={(index) => `t${index}`} readout={() => ({ rows: [] })} focusedId="a" />,
+    );
+    const plot = screen.getByRole('group', { name: 'Trend' });
+    expect(plot.hasAttribute('data-choosing')).toBe(true);
+    // The choice marks its own segments only; it never marks the others as stepped back, so a
+    // reading of another series is lit the way it would be with nothing chosen.
+    const chosen = container.querySelectorAll('[data-chosen]');
+    expect([...chosen].map((segment) => (segment as HTMLElement).dataset.rank)).toEqual(['0', '0']);
+    expect(container.querySelector('[data-recede]')).toBeNull();
+
+    fireEvent.keyDown(plot, { key: 'ArrowRight' });
+    fireEvent.keyDown(plot, { key: 'ArrowDown' });
+    const picked = container.querySelector('[data-picked]') as HTMLElement | null;
+    expect(picked?.dataset.rank).toBe('1');
+    expect(plot.hasAttribute('data-reading')).toBe(true);
+  });
+
+  it('pins a tap on a column and chooses a series from its readout rows, not from the tap', () => {
+    const box = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(
+      () => ({ left: 0, right: 200, top: 0, bottom: 100, width: 200, height: 100, x: 0, y: 0, toJSON() {} }) as DOMRect,
+    );
+    onTestFinished(() => box.mockRestore());
+    const onPickSeries = vi.fn();
+    const onClear = vi.fn();
+    const series: StackedSeries[] = [{ id: 'a', key: 'a', color: 'red' }, { id: 'b', key: 'b', color: 'blue' }];
+    const readout = (index: number) => ({
+      heading: `bucket-${index}`,
+      rows: [
+        { key: 'a', name: 'alpha', value: '3' },
+        { key: 'b', name: 'beta', value: '1' },
+        { key: 'total', name: 'Total', value: '4', isTotal: true },
+      ],
+    });
+    render(
+      <StackedColumns series={series} values={[[3, 1], [2, 2]]} label="Trend" tickIndices={[0, 1]} tickLabel={(index) => `t${index}`} readout={readout} focusedId="b" onPickSeries={onPickSeries} onClear={onClear} />,
+    );
+    const plot = screen.getByRole('group', { name: 'Trend' });
+
+    // A tap on the second column reads it and stays when the finger lifts; the tap chooses nothing.
+    fireEvent.pointerDown(plot, { pointerType: 'touch', clientX: 150, clientY: 90 });
+    fireEvent.pointerUp(plot, { pointerType: 'touch', clientX: 150, clientY: 90 });
+    fireEvent.click(plot);
+    expect(screen.getByText('bucket-1')).toBeTruthy();
+    expect(onPickSeries).not.toHaveBeenCalled();
+    expect(onClear).not.toHaveBeenCalled();
+
+    // Its rows choose a series; the total is not one, and the chosen series reads as pressed.
+    expect(screen.queryByRole('button', { name: /Total/ })).toBeNull();
+    expect(screen.getByRole('button', { name: /beta/ }).getAttribute('aria-pressed')).toBe('true');
+    const alpha = screen.getByRole('button', { name: /alpha/ });
+    fireEvent.pointerDown(alpha, { pointerType: 'touch', clientX: 150, clientY: 10 });
+    fireEvent.click(alpha);
+    expect(onPickSeries).toHaveBeenCalledWith('a');
+    expect(onClear).not.toHaveBeenCalled();
+    expect(screen.getByText('bucket-1')).toBeTruthy();
+
+    // A reading key pressed on a row stays with the row: the readout stays pinned and the row a button.
+    alpha.focus();
+    fireEvent.keyDown(alpha, { key: 'ArrowDown' });
+    fireEvent.keyDown(alpha, { key: 'ArrowLeft' });
+    expect(screen.getByText('bucket-1')).toBeTruthy();
+    expect(screen.getByRole('button', { name: /alpha/ })).toBe(alpha);
+    expect(document.activeElement).toBe(alpha);
+    // Escape from a row lets the reading go and hands focus back to the plot.
+    fireEvent.keyDown(alpha, { key: 'Escape' });
+    expect(screen.queryByText('bucket-1')).toBeNull();
+    expect(document.activeElement).toBe(plot);
+    fireEvent.pointerDown(plot, { pointerType: 'touch', clientX: 150, clientY: 90 });
+    expect(screen.getByText('bucket-1')).toBeTruthy();
+
+    // A tap outside the chart lets the reading go.
+    fireEvent.pointerDown(document.body, { pointerType: 'touch' });
+    expect(screen.queryByText('bucket-1')).toBeNull();
+
+    // A tap on the time axis under the plot reads nothing, so it clears the choice.
+    onPickSeries.mockClear();
+    const tick = screen.getByText('t1');
+    fireEvent.pointerDown(tick, { pointerType: 'touch', clientX: 150, clientY: 110 });
+    fireEvent.click(tick, { clientX: 150, clientY: 110 });
+    expect(onPickSeries).not.toHaveBeenCalled();
+    expect(onClear).toHaveBeenCalledTimes(1);
+  });
+
+  it('gives the drawn remainder a row of its own when it is the segment read', () => {
+    const group = (id: string, value: number, folded = false): TrendGroup => ({ id, folded, values: [value], samples: [1] });
+    renderWithOmc(
+      <ThemeProvider>
+        <InsightsTrendChart
+          bucketStarts={[1_700_000_000_000]}
+          bucket="day"
+          groupingDimension="model"
+          groups={[group('opus', 6), group(FOLDED_ID, 4, true)]}
+          tooltipGroups={[group('opus', 6), group('haiku', 3), group('mini', 1)]}
+          totals={[10]}
+          totalSamples={[3]}
+          colorOf={() => 'red'}
+          labelOf={(id) => (id === FOLDED_ID ? 'Others' : id)}
+          metric="requests"
+          showTotal={false}
+          onSelectGroup={() => undefined}
+          totalLabel="Total"
+          label="Requests trend"
+        />
+      </ThemeProvider>,
+    );
+    const plot = screen.getByRole('group', { name: 'Requests trend' });
+    fireEvent.keyDown(plot, { key: 'ArrowRight' });
+    // The whole column names every contributor, the folded ones included.
+    expect(screen.getByText('haiku')).toBeTruthy();
+    expect(screen.queryByText('Others')).toBeNull();
+
+    fireEvent.keyDown(plot, { key: 'ArrowDown' });
+    expect(screen.getByText('Others')).toBeTruthy();
+    expect(screen.queryByText('haiku')).toBeNull();
+  });
+});
+
+describe('RollingNumber static box parity', () => {
+  it('wraps initial pre-hydration and missing readouts in an element child so .tile-value > * container sizing applies on Frame 1', () => {
+    const surface = renderWithOmc(
+      <RollingNumberGroup>
+        <div className="tile-value" data-testid="rpm-value">
+          <RollingNumber readout={{ number: 12.5, suffix: '', format: { maximumFractionDigits: 1 } }} />
+        </div>
+        <div className="tile-value" data-testid="empty-value">
+          <RollingNumber readout={undefined} />
+        </div>
+      </RollingNumberGroup>,
+    );
+
+    const rpmChild = screen.getByTestId('rpm-value').firstElementChild;
+    expect(rpmChild?.tagName).toBe('SPAN');
+    expect(rpmChild?.className).toBe('rolling-number-static');
+    expect(rpmChild?.textContent).toBe('12.5');
+
+    const emptyChild = screen.getByTestId('empty-value').firstElementChild;
+    expect(emptyChild?.tagName).toBe('SPAN');
+    expect(emptyChild?.className).toBe('rolling-number-static');
+    expect(emptyChild?.textContent).toBe('—');
+    surface.unmount();
   });
 });
 
@@ -2170,5 +3669,295 @@ describe('ResponsiveSegmented', () => {
       />,
     );
     expect(screen.getByRole('radio', { name: 'Option 4' }).getAttribute('aria-checked')).toBe('true');
+  });
+});
+
+describe('Switch', () => {
+  it('renders a native switch button with data-slot attributes and reflects controlled and uncontrolled state', () => {
+    const onChange = vi.fn();
+    const { rerender } = render(
+      <Switch checked={false} onChange={onChange} aria-label="Auto sync" data-tip="Sync automatically" />,
+    );
+
+    const control = screen.getByRole('switch', { name: 'Auto sync' });
+    expect(control.tagName).toBe('BUTTON');
+    expect(control.getAttribute('type')).toBe('button');
+    expect(control.getAttribute('data-slot')).toBe('switch');
+    expect(control.getAttribute('aria-checked')).toBe('false');
+    expect(control.hasAttribute('data-unchecked')).toBe(true);
+    expect(control.hasAttribute('data-checked')).toBe(false);
+    expect(control.getAttribute('data-tip')).toBe('Sync automatically');
+    expect(control.querySelector('[data-slot="switch-thumb"]')).not.toBeNull();
+
+    rerender(<Switch checked onChange={onChange} aria-label="Auto sync" />);
+    expect(control.getAttribute('aria-checked')).toBe('true');
+    expect(control.hasAttribute('data-checked')).toBe(true);
+    expect(control.hasAttribute('data-unchecked')).toBe(false);
+
+    const uncontrolledChange = vi.fn();
+    render(<Switch defaultChecked onChange={uncontrolledChange} aria-label="Uncontrolled toggle" />);
+    const uncontrolled = screen.getByRole('switch', { name: 'Uncontrolled toggle' });
+    expect(uncontrolled.getAttribute('aria-checked')).toBe('true');
+    fireEvent.click(uncontrolled);
+    expect(uncontrolled.getAttribute('aria-checked')).toBe('false');
+    expect(uncontrolledChange).toHaveBeenCalledTimes(1);
+    expect(uncontrolledChange.mock.calls[0]?.[0]).toBe(false);
+  });
+
+  it('toggles controlled state on activation and passes the triggering event to onChange', () => {
+    const onChange = vi.fn();
+    const Controlled = () => {
+      const [checked, setChecked] = React.useState(false);
+      return (
+        <Switch
+          checked={checked}
+          aria-label="Enable routing"
+          onChange={(next, event) => {
+            onChange(next, event);
+            setChecked(next);
+          }}
+        />
+      );
+    };
+
+    render(<Controlled />);
+    const control = screen.getByRole('switch', { name: 'Enable routing' });
+
+    fireEvent.click(control);
+    expect(control.getAttribute('aria-checked')).toBe('true');
+
+    fireEvent.click(control);
+    expect(control.getAttribute('aria-checked')).toBe('false');
+
+    expect(onChange.mock.calls.map(([next]) => next)).toEqual([true, false]);
+    expect(onChange.mock.calls[0]?.[1]).toBeInstanceOf(Event);
+  });
+
+  it('respects disabled and loading states while preserving explicit aria-busy when not loading', () => {
+    const onChange = vi.fn();
+    const { rerender } = render(
+      <Switch checked={false} disabled onChange={onChange} aria-label="Locked setting" />,
+    );
+    const control = screen.getByRole('switch', { name: 'Locked setting' }) as HTMLButtonElement;
+    expect(control.disabled).toBe(true);
+    expect(control.hasAttribute('data-disabled')).toBe(true);
+    expect(control.getAttribute('aria-busy')).toBeNull();
+
+    fireEvent.click(control);
+    fireEvent.keyDown(control, { key: 'Enter' });
+    fireEvent.keyDown(control, { key: ' ' });
+    fireEvent.keyUp(control, { key: ' ' });
+    expect(onChange).not.toHaveBeenCalled();
+
+    rerender(<Switch checked loading onChange={onChange} aria-label="Locked setting" />);
+    expect(control.disabled).toBe(true);
+    expect(control.hasAttribute('data-disabled')).toBe(true);
+    expect(control.getAttribute('aria-busy')).toBe('true');
+
+    fireEvent.click(control);
+    fireEvent.keyDown(control, { key: 'Enter' });
+    fireEvent.keyDown(control, { key: ' ' });
+    fireEvent.keyUp(control, { key: ' ' });
+    expect(onChange).not.toHaveBeenCalled();
+
+    rerender(<Switch checked aria-busy onChange={onChange} aria-label="Locked setting" />);
+    expect(control.disabled).toBe(false);
+    expect(control.getAttribute('aria-busy')).toBe('true');
+    fireEvent.click(control);
+    expect(onChange).toHaveBeenCalledTimes(1);
+    expect(onChange.mock.calls[0]?.[0]).toBe(false);
+  });
+
+  it('supports label htmlFor, wrapping label, onClick stopPropagation/preventDefault, and HTMLButtonElement ref forwarding', () => {
+    const onChange = vi.fn();
+    const onParentClick = vi.fn();
+    const ref = React.createRef<HTMLButtonElement>();
+
+    render(
+      <div>
+        <label htmlFor="switch-by-id">Named by label</label>
+        <div onClick={onParentClick}>
+          <Switch
+            id="switch-by-id"
+            ref={ref}
+            checked={false}
+            onClick={(event) => event.stopPropagation()}
+            onChange={onChange}
+          />
+        </div>
+      </div>,
+    );
+
+    const byLabel = screen.getByLabelText('Named by label');
+    expect(byLabel).toBe(ref.current);
+    expect(ref.current).toBeInstanceOf(HTMLButtonElement);
+    expect(byLabel.getAttribute('role')).toBe('switch');
+
+    fireEvent.click(screen.getByText('Named by label'));
+    expect(onChange).toHaveBeenCalledTimes(1);
+    expect(onChange.mock.calls[0]?.[0]).toBe(true);
+    expect(onParentClick).not.toHaveBeenCalled();
+
+    ref.current?.click();
+    expect(onChange).toHaveBeenCalledTimes(2);
+    expect(onParentClick).not.toHaveBeenCalled();
+
+    const preventedChange = vi.fn();
+    render(
+      <Switch
+        checked={false}
+        aria-label="Prevented switch"
+        onClick={(event) => event.preventDefault()}
+        onChange={preventedChange}
+      />,
+    );
+    fireEvent.click(screen.getByRole('switch', { name: 'Prevented switch' }));
+    expect(preventedChange).not.toHaveBeenCalled();
+
+    const wrappedChange = vi.fn();
+    render(
+      <label>
+        <span>Wrapped label</span>
+        <Switch checked={false} onChange={wrappedChange} />
+      </label>,
+    );
+    fireEvent.click(screen.getByText('Wrapped label'));
+    expect(wrappedChange).toHaveBeenCalledTimes(1);
+    expect(wrappedChange.mock.calls[0]?.[0]).toBe(true);
+  });
+});
+
+describe('Canonical control sizes (sm, default, lg)', () => {
+  it('applies sm, default, and lg heights and right padding on NumberInput with and without step controls', () => {
+    const { container, rerender } = render(<NumberInput aria-label="Port" value={8080} size="sm" />);
+    const root = () => container.querySelector<HTMLElement>('[data-slot="number-input"]')!;
+
+    expect(root().className).toContain('h-7');
+    expect(root().className).toContain('pl-2');
+    expect(root().className).toContain('pr-1.5');
+
+    rerender(<NumberInput aria-label="Port" value={8080} size="sm" controls={false} />);
+    expect(root().className).toContain('h-7');
+    expect(root().className).toContain('pr-2');
+
+    rerender(<NumberInput aria-label="Port" value={8080} />);
+    expect(root().className).toContain('h-8');
+    expect(root().className).toContain('pl-2.5');
+    expect(root().className).toContain('pr-1.5');
+
+    rerender(<NumberInput aria-label="Port" value={8080} size="default" controls={false} />);
+    expect(root().className).toContain('h-8');
+    expect(root().className).toContain('pr-2.5');
+
+    rerender(<NumberInput aria-label="Port" value={8080} size="lg" />);
+    expect(root().className).toContain('h-9');
+    expect(root().className).toContain('pl-3');
+    expect(root().className).toContain('pr-2');
+
+    rerender(<NumberInput aria-label="Port" value={8080} size="lg" controls={false} />);
+    expect(root().className).toContain('h-9');
+    expect(root().className).toContain('pl-3');
+    expect(root().className).toContain('pr-3');
+  });
+
+  it('applies sm, default, and lg item heights and padding on Segmented', () => {
+    const options = [
+      { value: 'a', label: 'Alpha' },
+      { value: 'b', label: 'Beta' },
+    ] as const;
+    const { container, rerender } = render(<Segmented aria-label="Mode" options={options} value="a" size="sm" />);
+    const firstItem = () => container.querySelector<HTMLElement>('[data-slot="segmented-item"]')!;
+
+    expect(firstItem().className).toContain('min-h-6');
+    expect(firstItem().className).toContain('px-2.5');
+    expect(firstItem().className).toContain('py-0.5');
+
+    rerender(<Segmented aria-label="Mode" options={options} value="a" />);
+    expect(firstItem().className).toContain('min-h-7');
+    expect(firstItem().className).toContain('px-3');
+    expect(firstItem().className).toContain('py-1');
+
+    rerender(<Segmented aria-label="Mode" options={options} value="a" size="lg" />);
+    expect(firstItem().className).toContain('min-h-8');
+    expect(firstItem().className).toContain('px-3.5');
+    expect(firstItem().className).toContain('py-1.5');
+  });
+
+  it('maps sm, default, and lg onto Spinner icon dimensions', () => {
+    const { container, rerender } = render(<Spinner size="sm" />);
+    const icon = () => container.querySelector<SVGSVGElement>('[data-slot="spinner"]')!;
+
+    expect(icon().getAttribute('class')).toContain('size-3.5');
+
+    rerender(<Spinner />);
+    expect(icon().getAttribute('class')).toContain('size-4');
+
+    rerender(<Spinner size="lg" />);
+    expect(icon().getAttribute('class')).toContain('size-6');
+  });
+
+  it('forwards sm, default, and lg sizes cleanly through CopyButton, ToolButton, SearchInput, SecretInput, Select, Combobox, and AutoComplete', () => {
+    const { container } = renderWithOmc(
+      <div>
+        <CopyButton text="secret-key" label="Copy key" />
+        <CopyButton text="secret-key" label="Copy icon default" size="default" />
+        <CopyButton text="secret-key" label="Copy compact" showLabel size="sm" />
+        <CopyButton text="secret-key" label="Copy full" showLabel size="default" />
+        <ToolButton icon={<svg />} label="Reload" size="sm" />
+        <SearchInput value="" onChange={() => undefined} label="Find" size="sm" />
+        <SecretInput value="abc" onChange={() => undefined} aria-label="Token" size="lg" />
+        <Select aria-label="Picker" size="lg" options={[{ value: 'x', label: 'X' }]} />
+        <Combobox aria-label="Combo" size="sm" options={[{ value: 'x', label: 'X' }]} />
+        <AutoComplete aria-label="Auto" size="lg" options={[{ value: 'x', label: 'X' }]} />
+      </div>,
+    );
+
+    expect(screen.getByRole('button', { name: 'Copy key' }).getAttribute('data-size')).toBe('icon-sm');
+    expect(screen.getByRole('button', { name: 'Copy icon default' }).getAttribute('data-size')).toBe('icon');
+    expect(screen.getByRole('button', { name: 'Copy compact' }).getAttribute('data-size')).toBe('sm');
+    expect(screen.getByRole('button', { name: 'Copy full' }).getAttribute('data-size')).toBe('default');
+    expect(screen.getByRole('button', { name: 'Reload' }).getAttribute('data-size')).toBe('icon-sm');
+    expect(container.querySelector('[data-slot="select-trigger"]')?.getAttribute('data-size')).toBe('lg');
+    expect(container.querySelector('[data-slot="combobox-trigger"]')?.getAttribute('data-size')).toBe('sm');
+    expect(container.querySelector('[data-slot="autocomplete"]')?.getAttribute('data-size')).toBe('lg');
+
+    const inputWrappers = container.querySelectorAll<HTMLElement>('[data-slot="input"]');
+    expect(inputWrappers[0]?.className).toContain('h-7');
+    expect(inputWrappers[1]?.className).toContain('h-9');
+  });
+
+  it('applies sm and default density classes on Collapse, DeclarativeTabs, and DataTable', () => {
+    const { container, rerender } = render(
+      <div>
+        <Collapse size="sm" items={[{ key: 'one', label: 'Section', children: 'Details' }]} />
+        <DeclarativeTabs size="sm" items={[{ key: 'a', label: 'Tab A', children: 'Panel A' }]} />
+        <DataTable
+          size="sm"
+          rowKey="id"
+          columns={[{ key: 'name', title: 'Name', dataIndex: 'name' }]}
+          dataSource={[{ id: '1', name: 'Row 1' }]}
+        />
+      </div>,
+    );
+
+    expect(container.querySelector('[data-slot="accordion-trigger"]')?.className).toContain('px-3');
+    expect(container.querySelector('[data-slot="tabs-trigger"]')?.className).toContain('min-h-8');
+    expect(container.querySelector('[data-slot="table-head"]')?.className).toContain('h-8');
+
+    rerender(
+      <div>
+        <Collapse items={[{ key: 'one', label: 'Section', children: 'Details' }]} />
+        <DeclarativeTabs items={[{ key: 'a', label: 'Tab A', children: 'Panel A' }]} />
+        <DataTable
+          rowKey="id"
+          columns={[{ key: 'name', title: 'Name', dataIndex: 'name' }]}
+          dataSource={[{ id: '1', name: 'Row 1' }]}
+        />
+      </div>,
+    );
+
+    expect(container.querySelector('[data-slot="accordion-trigger"]')?.className).toContain('px-4');
+    expect(container.querySelector('[data-slot="tabs-trigger"]')?.className).not.toContain('min-h-8');
+    expect(container.querySelector('[data-slot="table-head"]')?.className).toContain('h-9');
   });
 });

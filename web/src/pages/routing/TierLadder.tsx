@@ -2,7 +2,7 @@ import React from 'react';
 import { MetaLine } from '../../components/common/MetaLine';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { NumberInput } from '../../components/common/NumberInput';
-import clsx from 'clsx';
+import { cn } from '@/lib/utils';
 import {
   DndContext,
   DragOverlay,
@@ -29,8 +29,8 @@ import { ActionMenu } from '../../components/common/ActionMenu';
 import { MaskedText } from '../../components/common/MaskedText';
 import { ToolButton } from '../../components/common/ToolButton';
 import { StatusLabel } from '../../components/common/StatusLabel';
-import { ArrowDownOutlined, ArrowLeftOutlined, ArrowRightOutlined, ArrowUpOutlined, HolderOutlined, VerticalAlignTopOutlined } from '../../components/icons';
-import type { RoutingMember, RoutingStrategy } from '../../types/routing';
+import { ArrowDownOutlined, ArrowLeftOutlined, ArrowRightOutlined, ArrowUpOutlined, DisconnectOutlined, HolderOutlined, VerticalAlignTopOutlined } from '../../components/icons';
+import { routingMemberAffinitySelectors, type RoutingMember, type RoutingStrategy } from '../../types/routing';
 import type { RouteMemberState, RoutePreview, RouteStep, RoutingDropTarget, RoutingTier } from '../../types/routingPlan';
 import { AnimatePresence, INSTANT, MotionScope, m, useIsPresent, useSpringTransition } from '../../motion';
 import { useWheelStep } from '../../hooks/useWheelStep';
@@ -85,6 +85,8 @@ export interface TierLadderProps {
   onStep: (key: string, direction: 'up' | 'down') => void;
   onSplit: (key: string, side: 'above' | 'below') => void;
   onWeights: (key: string, weights: (number | null)[]) => void;
+  onReleaseAffinity?: (member: RoutingMember) => void;
+  isReleasingAffinity?: boolean;
 }
 
 type DropData = RoutingDropTarget | { kind: 'card'; sortable?: { containerId: string } };
@@ -238,6 +240,7 @@ export const TierLadder: React.FC<TierLadderProps> = (props) => {
     split: (key, side) => latest.current.move.during(() => latest.current.props.onSplit(key, side)),
     weights: (key, weights) => latest.current.props.onWeights(key, weights),
     shift: (key, direction) => latest.current.shift(key, direction),
+    releaseAffinity: (member) => latest.current.props.onReleaseAffinity?.(member),
   }), []);
   const dragged = drag ? members.get(drag.key) : undefined;
   const isDragging = Boolean(drag);
@@ -331,7 +334,7 @@ const TierLink: React.FC<{ id: string; index: number; isActive: boolean; isMove:
       ref={setNodeRef}
       data-gap={isPresent ? index : undefined}
       aria-hidden="true"
-      className={clsx(styles['link'], isActive && isPresent && styles['link-active'], isOver && styles['link-over'])}
+      className={cn(styles['link'], isActive && isPresent && styles['link-active'], isOver && styles['link-over'])}
       custom={isMove}
       variants={fold.variants}
       initial={isMove ? 'folded' : false}
@@ -457,7 +460,7 @@ const TierBand: React.FC<{
       animate={isSkipped ? fold.tierSkipped : fold.tierOpen}
       exit="folded"
     >
-      <div className={clsx(styles['tier'], isTarget && styles['tier-over'], step?.isPrimary && styles['tier-primary'])}>
+      <div className={cn(styles['tier'], isTarget && styles['tier-over'], step?.isPrimary && styles['tier-primary'])}>
         <div className={styles['tier-gutter']}>
           <span className={styles['tier-step']}>{index + 1}</span>
           <span className={styles['tier-meta']}>
@@ -472,7 +475,7 @@ const TierBand: React.FC<{
           </MetaLine>
           <ul
             ref={cardsRef}
-            className={clsx(styles['tier-cards'], isPresent && tier.memberKeys.length === 0 && styles['tier-cards-vacant'])}
+            className={cn(styles['tier-cards'], isPresent && tier.memberKeys.length === 0 && styles['tier-cards-vacant'])}
             style={isPresent ? undefined : { height: cardsHeight.current }}
           >
             {isPresent ? children : null}
@@ -487,7 +490,7 @@ const TierBand: React.FC<{
 const CardFace: React.FC<{ branding: ProviderBrandSources; member: RoutingMember; label?: MemberLabel; className?: string; children?: React.ReactNode }> = ({ member, branding, label, className, children }) => {
   const t = useT();
   return (
-    <div className={clsx(styles['card-face'], className)}>
+    <div className={cn(styles['card-face'], className)}>
       <HolderOutlined className={styles['card-grip']} aria-hidden="true" />
       {member.kind === 'provider'
         ? <ProviderMark provider={member} sources={branding} size={20} />
@@ -520,6 +523,7 @@ interface CardActions {
   weights: (key: string, weights: (number | null)[]) => void;
   /** Moves the card a place along its tier: where it is drawn, not how it is routed. */
   shift: (key: string, direction: -1 | 1) => void;
+  releaseAffinity: (member: RoutingMember) => void;
 }
 
 interface RoutingCardProps extends TierLadderProps {
@@ -542,7 +546,7 @@ const NO_WEIGHTS: (number | null)[] = [];
  * `CardBody`, whose props stay the same while the card is carried.
  */
 const RoutingCard: React.FC<RoutingCardProps> = ({
-  actions, member, branding, labels, tierIndex, tierCount, isAlone, isFirstInTier, isLastInTier, isServingTier, canDrag, disabled = false, strategy, weights, preview, isLens, landedKey,
+  actions, member, branding, labels, tierIndex, tierCount, isAlone, isFirstInTier, isLastInTier, isServingTier, canDrag, disabled = false, strategy, weights, preview, isLens, landedKey, onReleaseAffinity, isReleasingAffinity = false,
 }) => {
   const label = labels.get(member.key);
   const shownName = label?.masked ?? member.name;
@@ -614,7 +618,7 @@ const RoutingCard: React.FC<RoutingCardProps> = ({
       aria-keyshortcuts={isLocked ? 'Alt+ArrowLeft Alt+ArrowRight' : 'Alt+ArrowUp Alt+ArrowDown Alt+ArrowLeft Alt+ArrowRight'}
       aria-label={shownName}
       onKeyDown={handleKeyDown}
-      className={clsx(
+      className={cn(
         styles['card'],
         canDrag && !isLocked && styles['card-draggable'],
         isDragging && styles['card-placeholder'],
@@ -644,13 +648,15 @@ const RoutingCard: React.FC<RoutingCardProps> = ({
         canShiftBefore={canShiftBefore}
         canShiftAfter={canShiftAfter}
         canSplit={!disabled && !isAlone}
+        canReleaseAffinity={Boolean(onReleaseAffinity) && !disabled && !isHidden && routingMemberAffinitySelectors(member).length > 0}
+        isReleasingAffinity={isReleasingAffinity}
       />
     </li>
   );
 };
 
 const CardBody = React.memo(function CardBody({
-  actions, branding, member, label, state, share, strategy, weights, isLens, isServingTier, isLocked, canMoveUp, canMoveDown, canShiftBefore, canShiftAfter, canSplit,
+  actions, branding, member, label, state, share, strategy, weights, isLens, isServingTier, isLocked, canMoveUp, canMoveDown, canShiftBefore, canShiftAfter, canSplit, canReleaseAffinity, isReleasingAffinity,
 }: {
   actions: CardActions;
   branding: ProviderBrandSources;
@@ -668,9 +674,12 @@ const CardBody = React.memo(function CardBody({
   canShiftBefore: boolean;
   canShiftAfter: boolean;
   canSplit: boolean;
+  canReleaseAffinity: boolean;
+  isReleasingAffinity: boolean;
 }) {
   const t = useT();
   const shownName = label?.masked ?? member.name;
+  const hasMenu = !member.is_runtime_only || canReleaseAffinity;
   return (
     <CardFace branding={branding} member={member} label={label}>
       {isLens && isServingTier && typeof share === 'number' && (
@@ -682,21 +691,33 @@ const CardBody = React.memo(function CardBody({
         {member.is_runtime_only && <StatusLabel tone="neutral" title={t('orch.state_runtime_hint')}>{t('orch.state_runtime')}</StatusLabel>}
         {state && STATE_KEYS[state] && <StatusLabel tone={state === 'blocked' ? 'warn' : 'neutral'}>{t(STATE_KEYS[state]!)}</StatusLabel>}
         {isLens && (state === 'serving' || state === 'standby') && (
-          <span className={clsx(styles['card-share'], !isServingTier && styles['card-share-idle'])}>
+          <span className={cn(styles['card-share'], !isServingTier && styles['card-share-idle'])}>
             {share === null || share === undefined ? t('orch.state_fill') : `${Math.round(share * 100)}%`}
           </span>
         )}
         {strategy === 'weighted-round-robin' && weights.length > 0 && (
           <WeightControl member={member} name={shownName} weights={weights} isLocked={isLocked} onChange={(next) => actions.weights(member.key, next)} />
         )}
-        {!member.is_runtime_only && (
+        {hasMenu && (
           <ActionMenu label={t('orch.card_actions')}>
-            <ToolButton icon={<ArrowUpOutlined />} label={t('orch.move_up')} disabled={!canMoveUp} onClick={() => actions.step(member.key, 'up')} />
-            <ToolButton icon={<ArrowDownOutlined />} label={t('orch.move_down')} disabled={!canMoveDown} onClick={() => actions.step(member.key, 'down')} />
-            <ToolButton icon={<ArrowLeftOutlined />} label={t('orch.move_before')} disabled={!canShiftBefore} onClick={() => actions.shift(member.key, -1)} />
-            <ToolButton icon={<ArrowRightOutlined />} label={t('orch.move_after')} disabled={!canShiftAfter} onClick={() => actions.shift(member.key, 1)} />
-            <ToolButton icon={<VerticalAlignTopOutlined />} label={t('orch.split_above')} disabled={!canSplit} onClick={() => actions.split(member.key, 'above')} />
-            <ToolButton icon={<VerticalAlignTopOutlined rotate={180} />} label={t('orch.split_below')} disabled={!canSplit} onClick={() => actions.split(member.key, 'below')} />
+            {!member.is_runtime_only && (
+              <>
+                <ToolButton icon={<ArrowUpOutlined />} label={t('orch.move_up')} disabled={!canMoveUp} onClick={() => actions.step(member.key, 'up')} />
+                <ToolButton icon={<ArrowDownOutlined />} label={t('orch.move_down')} disabled={!canMoveDown} onClick={() => actions.step(member.key, 'down')} />
+                <ToolButton icon={<ArrowLeftOutlined />} label={t('orch.move_before')} disabled={!canShiftBefore} onClick={() => actions.shift(member.key, -1)} />
+                <ToolButton icon={<ArrowRightOutlined />} label={t('orch.move_after')} disabled={!canShiftAfter} onClick={() => actions.shift(member.key, 1)} />
+                <ToolButton icon={<VerticalAlignTopOutlined />} label={t('orch.split_above')} disabled={!canSplit} onClick={() => actions.split(member.key, 'above')} />
+                <ToolButton icon={<VerticalAlignTopOutlined rotate={180} />} label={t('orch.split_below')} disabled={!canSplit} onClick={() => actions.split(member.key, 'below')} />
+              </>
+            )}
+            {canReleaseAffinity && (
+              <ToolButton
+                icon={<DisconnectOutlined />}
+                label={t('orch.release_affinity')}
+                disabled={isReleasingAffinity}
+                onClick={() => actions.releaseAffinity(member)}
+              />
+            )}
           </ActionMenu>
         )}
       </span>
@@ -732,7 +753,7 @@ const WeightControl: React.FC<{
         <label key={member.weights[index]?.index ?? index} className={styles['weight-row']}>
           <span>{weights.length > 1 ? t('orch.weight_key', { n: index + 1 }) : t('orch.weight')}</span>
           <NumberInput
-            size="small"
+            size="sm"
             min={0}
             max={MAX_WEIGHT}
             precision={0}

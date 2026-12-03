@@ -13,6 +13,7 @@ import { AuthGate } from './components/common/AuthGate';
 import { RouteErrorPage } from './components/common/RouteErrorPage';
 import { DemoNotice } from './components/common/DemoNotice';
 import { ConfirmDialogHost, Toaster } from './components/feedback';
+import { TooltipProvider } from './components/ui/tooltip';
 // Eager: it stands in for the shell while the shell's own download and the stored preferences are
 // in flight. It reads the locale, so a language change re-renders it rather than recreating the router.
 import { ShellLoading } from './components/common/ShellLoading';
@@ -29,7 +30,6 @@ import {
   RankingPage,
   AgentPage,
   AuthorizePage,
-  RankingGitHubReturnPage,
   PlaygroundPage,
   ModelSquarePage,
   RoutingPage,
@@ -105,17 +105,17 @@ const ConsoleIndexRedirect: React.FC = () => {
 
 const ThemedShell: React.FC = () => (
   <MotionProvider>
-    <MotionPreferenceSync />
-    <ScrollSmoothingSync />
-    <FontSync />
-    <DemoNotice />
-    <Toaster />
-    <ConfirmDialogHost />
-    <TokenDisplayProvider>
-      <CurrencyDisplayProvider>
-        <AppRoutes />
-      </CurrencyDisplayProvider>
-    </TokenDisplayProvider>
+    <TooltipProvider delay={350} closeDelay={0}>
+      <ScrollSmoothingSync />
+      <DemoNotice />
+      <Toaster />
+      <ConfirmDialogHost />
+      <TokenDisplayProvider>
+        <CurrencyDisplayProvider>
+          <AppRoutes />
+        </CurrencyDisplayProvider>
+      </TokenDisplayProvider>
+    </TooltipProvider>
   </MotionProvider>
 );
 
@@ -163,13 +163,11 @@ const AppRoutes: React.FC = () => {
         { path: '*', element: <Navigate to="/dashboard" replace /> },
       ],
     }, {
-      // The authorization screens stand outside the console's shell: see AuthorizePage and
-      // RankingGitHubReturnPage.
+      // The authorization screen stands outside the console's shell: see AuthorizePage.
       element: <React.Suspense fallback={<ShellLoading />}><Outlet /></React.Suspense>,
       errorElement: <RouteErrorPage />,
       children: [
         { path: 'authorize/:id', element: <AuthorizePage /> },
-        { path: 'ranking/github-return', element: <RankingGitHubReturnPage /> },
       ],
     }],
     { basename: config.basePath || undefined },
@@ -177,6 +175,9 @@ const AppRoutes: React.FC = () => {
 
   return (
     <AuthGate>
+      {/* Server-stored console preferences require a session; keep sync inside AuthGate alongside ThemeServerSync. */}
+      <MotionPreferenceSync />
+      <FontSync />
       {/* The deployment's copy of the theme can only be read and written with a session. Signed
           out, a theme change stays in this browser marked dirty, and this pushes it on sign-in;
           mounted outside the gate it sent the write anyway and reported the refusal in a toast. */}
