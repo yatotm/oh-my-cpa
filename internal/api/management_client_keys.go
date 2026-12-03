@@ -263,6 +263,7 @@ func (h *Handler) createClientAPIKey(writer http.ResponseWriter, request *http.R
 			return
 		}
 		h.invalidateClientKeyCatalog()
+		h.syncClientKeyAliasesAfterMutation(request.Context())
 		setStateVersionHeader(writer, version)
 		writeJSON(writer, http.StatusOK, ClientAPIKeyMutationResponseDTO{
 			Status:           "ok",
@@ -298,6 +299,7 @@ func (h *Handler) createClientAPIKey(writer http.ResponseWriter, request *http.R
 	}
 
 	_ = h.recordAudit(request, "api_key.create", "client_api_key", fmt.Sprintf("index:%d", len(currentKeys)), "success", nil)
+	h.syncClientKeyAliasesAfterMutation(request.Context())
 
 	writeJSON(writer, http.StatusOK, ClientAPIKeyMutationResponseDTO{
 		Status:           "ok",
@@ -421,6 +423,7 @@ func (h *Handler) updateClientAPIKey(writer http.ResponseWriter, request *http.R
 			return
 		}
 		h.invalidateClientKeyCatalog()
+		h.syncClientKeyAliasesAfterMutation(request.Context())
 		setStateVersionHeader(writer, version)
 		writeJSON(writer, http.StatusOK, ClientAPIKeyMutationResponseDTO{
 			Status:           "ok",
@@ -471,6 +474,7 @@ func (h *Handler) updateClientAPIKey(writer http.ResponseWriter, request *http.R
 	}
 	h.invalidateClientKeyCatalog()
 	_ = h.recordAudit(request, "api_key.update", "client_api_key", targetLabel, "success", nil)
+	h.syncClientKeyAliasesAfterMutation(request.Context())
 	writeJSON(writer, http.StatusOK, ClientAPIKeyMutationResponseDTO{
 		Status:           "ok",
 		Index:            index,
@@ -569,6 +573,7 @@ func (h *Handler) deleteClientAPIKey(writer http.ResponseWriter, request *http.R
 			return
 		}
 		h.invalidateClientKeyCatalog()
+		h.syncClientKeyAliasesAfterMutation(request.Context())
 		setStateVersionHeader(writer, version)
 		writeJSON(writer, http.StatusOK, ClientAPIKeyDeleteResponseDTO{
 			Status:  "ok",
@@ -611,6 +616,7 @@ func (h *Handler) deleteClientAPIKey(writer http.ResponseWriter, request *http.R
 	}
 
 	_ = h.recordAudit(request, "api_key.delete", "client_api_key", fmt.Sprintf("index:%d", index), "success", nil)
+	h.syncClientKeyAliasesAfterMutation(request.Context())
 
 	writeJSON(writer, http.StatusOK, ClientAPIKeyDeleteResponseDTO{
 		Status:  "ok",

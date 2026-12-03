@@ -210,6 +210,7 @@ func (h *Handler) putClientKeyAlias(writer http.ResponseWriter, request *http.Re
 	}
 
 	_ = h.recordAudit(request, action, "client_key", target, "success", map[string]any{"cleared": normalized == ""})
+	h.syncClientKeyAliasesAfterMutation(request.Context())
 	writeJSON(writer, http.StatusOK, ClientKeyAliasPutResponseDTO{Status: "ok", Alias: projectClientKeyAliasDTO(stored)})
 }
 
@@ -322,5 +323,6 @@ func (h *Handler) deleteClientKeyAlias(writer http.ResponseWriter, request *http
 		return
 	}
 	_ = h.recordAudit(request, "client_key.alias_clear", "client_key", target, "success", nil)
+	h.syncClientKeyAliasesAfterMutation(request.Context())
 	writeJSON(writer, http.StatusOK, StatusOKResponseDTO{Status: "ok"})
 }

@@ -146,6 +146,8 @@ type Handler struct {
 	githubRateLimitURL string
 	// analyticsCache caches sealed and sliding analytics segments/responses; see analytics_cache.go.
 	analyticsCache *analyticsCache
+	// clientKeyAliasSync coordinates pushing named client key caller_scope hashes to the Tongyi plugin.
+	clientKeyAliasSync clientKeyAliasSyncState
 }
 
 // now is the handler's view of the clock.

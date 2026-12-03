@@ -267,7 +267,7 @@ func fetchEndpointModels(ctx context.Context, rawBaseURL, apiKey, proxyStr, fami
 			return nil, err
 		}
 		setModelPullAuthHeaders(req, apiKey, protocol)
-		for k, v := range customHeaders {
+		for k, v := range filterOutboundProviderHeaders(customHeaders) {
 			req.Header.Set(k, v)
 		}
 		return req, nil

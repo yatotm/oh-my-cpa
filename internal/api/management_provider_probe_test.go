@@ -180,8 +180,12 @@ func TestProbeEmbeddingAndRerankModels(t *testing.T) {
 		{"qwen3.7-text-embedding", "https://workspace.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/chat/completions", "https://workspace.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/embeddings", false},
 		{"gte-rerank-v2", "https://dashscope.aliyuncs.com/compatible-mode/v1", "https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank", true},
 		{"qwen3.7-text-rerank", "https://workspace.cn-beijing.maas.aliyuncs.com/prefix/compatible-mode/v1", "https://workspace.cn-beijing.maas.aliyuncs.com/prefix/api/v1/services/rerank/text-rerank/text-rerank", true},
+		{"qwen3.7-text-rerank", "https://maas.qianwenaiapi.com/compatible-mode/v1", "https://maas.qianwenaiapi.com/api/v1/services/rerank/text-rerank/text-rerank", true},
+		{"qwen3.7-text-rerank", "https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1", "https://token-plan.maas.qianwenaiapi.com/api/v1/services/rerank/text-rerank/text-rerank", true},
+		{"qwen3.7-text-rerank", "https://maas.qwencloudapi.com/compatible-mode/v1", "https://maas.qwencloudapi.com/api/v1/services/rerank/text-rerank/text-rerank", true},
 		{"bge-reranker-v2-m3", "https://example.com/v1", "https://example.com/v1/rerank", false},
 		{"gte-rerank-v2", "https://maas.aliyuncs.com.example.com/compatible-mode/v1", "https://maas.aliyuncs.com.example.com/compatible-mode/v1/rerank", false},
+		{"gte-rerank-v2", "https://maas.qianwenaiapi.com.example.com/compatible-mode/v1", "https://maas.qianwenaiapi.com.example.com/compatible-mode/v1/rerank", false},
 	} {
 		t.Run(tc.model+tc.base, func(t *testing.T) {
 			spec, err := probeEndpointForFamily(openAICompatibilityFamily, tc.base, tc.model)

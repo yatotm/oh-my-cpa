@@ -72,9 +72,7 @@ func probeEndpointForFamily(family, baseURL, model string) (probeSpec, error) {
 			target = strings.TrimSuffix(apiRoot, "/rerank") + "/rerank"
 			body = map[string]any{"model": model, "query": "Hi", "documents": []string{"Hi"}, "top_n": 1}
 			if endpoint, err := url.Parse(apiRoot); err == nil {
-				host := strings.ToLower(endpoint.Hostname())
-				isTongyi := host == "dashscope.aliyuncs.com" || host == "dashscope-intl.aliyuncs.com" || strings.HasSuffix(host, ".dashscope.aliyuncs.com") || strings.HasSuffix(host, ".maas.aliyuncs.com")
-				if isTongyi && strings.HasSuffix(endpoint.Path, "/compatible-mode/v1") {
+				if isTongyiNativeHost(endpoint.Hostname()) && strings.HasSuffix(endpoint.Path, "/compatible-mode/v1") {
 					endpoint.Path = strings.TrimSuffix(endpoint.Path, "/compatible-mode/v1") + "/api/v1/services/rerank/text-rerank/text-rerank"
 					target = endpoint.String()
 					body = map[string]any{"model": model, "input": map[string]any{"query": "Hi", "documents": []string{"Hi"}}, "parameters": map[string]any{"top_n": 1}}
@@ -430,6 +428,7 @@ func (h *Handler) probeProvider(writer http.ResponseWriter, request *http.Reques
 		apiKey = strings.TrimSpace(req.APIKey)
 		headers = req.Headers
 	}
+	headers = filterOutboundProviderHeaders(headers)
 	secrets := probeSecrets(apiKey, headers)
 	spec, err := probeEndpointForFamily(family, baseURL, model)
 	if err != nil {
