@@ -190,7 +190,7 @@ func (options ProviderModelOptionsDTO) applyTo(model *management.ModelAlias) {
 }
 
 func compactThinking(thinking management.ThinkingSupport) *management.ThinkingSupport {
-	if thinking.Min == 0 && thinking.Max == 0 && !thinking.ZeroAllowed && !thinking.DynamicAllowed && len(thinking.Levels) == 0 {
+	if thinking.Min == 0 && thinking.Max == 0 && !thinking.ZeroAllowed && !thinking.DynamicAllowed && len(thinking.Levels) == 0 && !thinking.HasUnmodelledFields() {
 		return nil
 	}
 	return &thinking

@@ -177,9 +177,38 @@ func (e APIKeyEntry) MarshalJSON() ([]byte, error) {
 type ThinkingSupport struct {
 	Min            int      `json:"min,omitempty"`
 	Max            int      `json:"max,omitempty"`
-	ZeroAllowed    bool     `json:"zero_allowed,omitempty"`
-	DynamicAllowed bool     `json:"dynamic_allowed,omitempty"`
+	ZeroAllowed    bool     `json:"zero-allowed,omitempty"`
+	DynamicAllowed bool     `json:"dynamic-allowed,omitempty"`
 	Levels         []string `json:"levels,omitempty"`
+
+	// extra keeps CPA thinking fields this struct does not model (such as
+	// disable-type), so provider edits preserve them on round trips.
+	extra wireExtras
+}
+
+type thinkingSupportFields ThinkingSupport
+
+var thinkingSupportModelledFields = modelledWireFields(reflect.TypeOf(thinkingSupportFields{}))
+
+func (t *ThinkingSupport) UnmarshalJSON(data []byte) error {
+	var fields thinkingSupportFields
+	extra, err := decodeWithExtras(data, &fields, thinkingSupportModelledFields)
+	if err != nil {
+		return err
+	}
+	*t = ThinkingSupport(fields)
+	t.extra = extra
+	return nil
+}
+
+func (t ThinkingSupport) MarshalJSON() ([]byte, error) {
+	return encodeWithExtras(thinkingSupportFields(t), t.extra)
+}
+
+// HasUnmodelledFields reports whether this thinking config carries CPA fields
+// beyond the ones modelled by this struct.
+func (t *ThinkingSupport) HasUnmodelledFields() bool {
+	return t != nil && len(t.extra) > 0
 }
 
 type ModelAlias struct {
@@ -228,6 +257,14 @@ func (m ModelAlias) MarshalJSON() ([]byte, error) {
 // settings, for an edit that restates every modelled field of a stored model.
 func (m ModelAlias) WithUnmodelledFieldsOf(stored ModelAlias) ModelAlias {
 	m.extra = stored.extra
+	if stored.Thinking.HasUnmodelledFields() {
+		var thinking ThinkingSupport
+		if m.Thinking != nil {
+			thinking = *m.Thinking
+		}
+		thinking.extra = stored.Thinking.extra
+		m.Thinking = &thinking
+	}
 	return m
 }
 
