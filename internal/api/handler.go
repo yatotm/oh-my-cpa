@@ -31,6 +31,7 @@ import (
 	"github.com/oh-my-cpa/oh-my-cpa/internal/domain"
 	"github.com/oh-my-cpa/oh-my-cpa/internal/exchangerate"
 	"github.com/oh-my-cpa/oh-my-cpa/internal/fontasset"
+	"github.com/oh-my-cpa/oh-my-cpa/internal/pricing"
 	"github.com/oh-my-cpa/oh-my-cpa/internal/ranking"
 	"github.com/oh-my-cpa/oh-my-cpa/internal/repository"
 	"github.com/oh-my-cpa/oh-my-cpa/internal/security"
@@ -119,6 +120,8 @@ type Handler struct {
 	trustedProxies []*net.IPNet
 	// quotaAutoRefresh is the background quota refresh's memory of its own attempts.
 	quotaAutoRefresh quotaAutoRefreshState
+	// quotaAutoPause tracks dirty headerless traffic and serializes real-time header evaluations.
+	quotaAutoPause quotaAutoPauseState
 	// quotaReadGates paces the providers that rate-limit quota reads; see quota_read_gate.go.
 	quotaReadGates quotaReadGates
 	// claudeResetGrantsDelay overrides quota.DefaultClaudeResetGrantsDelay; tests set it to 0.
@@ -126,7 +129,13 @@ type Handler struct {
 	warmupRuntime          warmupRuntime
 	// providerWrites serialises whole-list provider configuration writes; see
 	// management_provider_writes.go for why one global permit is required.
-	providerWrites providerWriteGate
+	providerWrites      providerWriteGate
+	bootID              string
+	pendingRemapMu      sync.Mutex
+	pendingRemapsLoaded bool
+	pendingRemaps       []pendingConnectionRemap
+	providerBalancesMu  sync.Mutex
+	chineseHolidays     *pricing.ChinaHolidayReference
 	// beforeProviderNamesSave is a test seam for holding one overlay write open
 	// while another provider request is issued. Production leaves it nil.
 	beforeProviderNamesSave func()
@@ -180,6 +189,8 @@ func NewHandler(cfg config.Config, repo *repository.Repository, cipher *appcrypt
 		limiter:          newLoginLimiter(),
 		trustedProxies:   parseTrustedProxyNetworks(cfg.TrustedProxyCIDRs),
 		providerWrites:   newProviderWriteGate(),
+		bootID:           uuid.NewString(),
+		chineseHolidays:  pricing.NewChinaHolidayReference(),
 		providerKeyMasks: newProviderKeyMaskCache(),
 		pluginIdentities: newPluginIdentityCache(),
 		analyticsCache:   newAnalyticsCache(),
@@ -190,6 +201,7 @@ func NewHandler(cfg config.Config, repo *repository.Repository, cipher *appcrypt
 		// to the caller, which is a far worse outcome than a default logger.
 		handler.logger = slog.Default()
 	}
+	handler.loadPendingConnectionRemapsOnStartup()
 	return handler
 }
 
@@ -415,6 +427,8 @@ func (h *Handler) routes() chi.Router {
 				v1.Delete("/management/client-key-aliases/{fingerprint}", h.deleteClientKeyAlias)
 				v1.Get("/management/client-key-usage", h.clientKeyUsage)
 				v1.Get("/management/providers", h.listManagementProviders)
+				v1.Get("/management/providers/balances", h.listProviderBalances)
+				v1.Post("/management/providers/balances/refresh", h.refreshProviderBalances)
 				v1.Get("/management/identity-directory", h.getIdentityDirectory)
 				v1.Post("/management/providers", h.createManagementProvider)
 				v1.Post("/management/providers/pull-models", h.pullProviderModels)

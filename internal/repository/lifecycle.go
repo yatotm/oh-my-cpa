@@ -118,6 +118,7 @@ var TABLE_LIFECYCLES = map[string]TableLifecycle{
 	"pricing_model_links":           {Kind: LifecyclePermanent, Reason: "operator-owned price links"},
 	"pricing_match_reviews":         {Kind: LifecyclePermanent, Reason: "operator answers, one per priced model"},
 	"quota_refresh_attempts":        {Kind: LifecycleReplaced, Reason: "one row per credential, overwritten by the next attempt"},
+	"quota_auto_pauses":             {Kind: LifecycleOwnerBounded, Reason: "one active pause or reset-cycle suppression row per credential auth_index, cleared on resume and pruned once reset passes"},
 	"quota_snapshots":               {Kind: LifecycleOwnerBounded, Reason: "trimmed on every write to the newest observations per credential; capacity evidence lives in quota_capacity_cycles"},
 	"quota_capacity_cycles":         {Kind: LifecycleOwnerBounded, Reason: "the newest three cycles per credential window, pruned on write"},
 	"cpa_config_backups":            {Kind: LifecycleOwnerBounded, Reason: "trimmed to the operator's retention in the transaction that stores a copy"},
@@ -130,6 +131,8 @@ var TABLE_LIFECYCLES = map[string]TableLifecycle{
 	"exchange_rate_cache":           {Kind: LifecycleReplaced, Reason: "latest complete display-currency reference snapshot and refresh state"},
 	"pricing_sync_state":            {Kind: LifecycleReplaced, Reason: "current sync state"},
 	"pricing_upstream_catalog":      {Kind: LifecycleReplaced, Reason: "replaced whole on every successful sync"},
+	"pricing_list_price_catalog":    {Kind: LifecycleReplaced, Reason: "replaced whole on every successful list-price download"},
+	"pricing_list_price_state":      {Kind: LifecycleReplaced, Reason: "one row: when the list prices were fetched"},
 	"release_check_state":           {Kind: LifecycleReplaced, Reason: "current release-check state"},
 	"release_index":                 {Kind: LifecycleReplaced, Reason: "replaced per product on every check"},
 	"ui_preferences":                {Kind: LifecycleReplaced, Reason: "one row per preference key"},
@@ -334,10 +337,11 @@ func (r *Repository) ListLifecycleStates(ctx context.Context) ([]LifecycleState,
 // AutoVacuumIncremental is SQLite's value for `PRAGMA auto_vacuum = INCREMENTAL`.
 const AutoVacuumIncremental = 2
 
-// freePageBatch bounds one incremental_vacuum statement for the same reason
+// freePageBatchBytes bounds one incremental_vacuum statement for the same reason
 // lifecycleBatchRows bounds a delete: it holds the single connection while it
-// moves pages, and 2048 pages is a few megabytes.
-const freePageBatch = 2048
+// moves pages, and ~8 MiB per step keeps that hold to milliseconds regardless of
+// page_size (2048 pages at 4 KiB, 512 pages at 16 KiB).
+const freePageBatchBytes = 8 << 20
 
 // FreePageRelease is what one ReleaseFreePages call did.
 type FreePageRelease struct {
@@ -369,6 +373,11 @@ func (r *Repository) ReleaseFreePages(ctx context.Context, maxBatches int) (Free
 		return release, nil
 	}
 	release.IsIncremental = true
+	var pageSize int64
+	if err := r.SQL().QueryRowContext(ctx, `PRAGMA page_size`).Scan(&pageSize); err != nil || pageSize <= 0 {
+		pageSize = 4096
+	}
+	batchPages := max(int64(1), freePageBatchBytes/pageSize)
 	if maxBatches <= 0 {
 		maxBatches = 1
 	}
@@ -385,7 +394,7 @@ func (r *Repository) ReleaseFreePages(ctx context.Context, maxBatches int) (Free
 		}
 		// SQLite frees one page per step of this pragma, and an Exec steps once,
 		// so it is read as a query and drained to step it to completion.
-		rows, err := r.SQL().QueryContext(ctx, fmt.Sprintf(`PRAGMA incremental_vacuum(%d)`, freePageBatch))
+		rows, err := r.SQL().QueryContext(ctx, fmt.Sprintf(`PRAGMA incremental_vacuum(%d)`, batchPages))
 		if err != nil {
 			return release, fmt.Errorf("release free pages: %w", err)
 		}

@@ -46,6 +46,8 @@ type providerFakeServerState struct {
 	// beforeCodexRead runs on the serving goroutine before the codex list is
 	// read, which lets a test slow a read down so a second toggle really races it.
 	beforeCodexRead func()
+	// onGroupWrite runs under state.mu after serveProviderGroups applies a v8 write.
+	onGroupWrite func(family string)
 	// openCodexSections counts how many codex read-modify-write windows are open
 	// at once, and peakCodexSections is the high-water mark. One flight at a time
 	// is the property that stops a whole-list write from discarding another; a
@@ -210,7 +212,12 @@ func newProviderTestFixture(t *testing.T) providerTestFixture {
 				return
 			}
 		}
-		if serveProviderGroups(writer, request, state.providerList, func(string) { state.putCount++ }, state.storedGroups) {
+		if serveProviderGroups(writer, request, state.providerList, func(family string) {
+			state.putCount++
+			if state.onGroupWrite != nil {
+				state.onGroupWrite(family)
+			}
+		}, state.storedGroups) {
 			return
 		}
 		writer.Header().Set("Content-Type", "application/json")
@@ -249,7 +256,7 @@ func newProviderTestFixture(t *testing.T) providerTestFixture {
 		t.Fatal(err)
 	}
 	db, err := repository.Open(context.Background(),
-		fmt.Sprintf("file:mem_providers_%d?mode=memory&cache=shared", time.Now().UnixNano()),
+		apiMemoryDSN(),
 		repository.WithCipher(cipher))
 	if err != nil {
 		t.Fatal(err)
@@ -288,6 +295,7 @@ func newProviderTestFixture(t *testing.T) providerTestFixture {
 }
 
 func TestManagementProviderListsReadConcurrentlyInRegistryOrder(t *testing.T) {
+	t.Parallel()
 	fixture := newProviderTestFixture(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 
@@ -358,6 +366,7 @@ func TestManagementProviderListsReadConcurrentlyInRegistryOrder(t *testing.T) {
 }
 
 func TestManagementProvidersEndpoints(t *testing.T) {
+	t.Parallel()
 	client, baseURL, state := startProviderTestServer(t)
 
 	// 1. GET providers: assert plaintext keys and raw URLs are returned unmasked
@@ -408,6 +417,7 @@ func TestManagementProvidersEndpoints(t *testing.T) {
 }
 
 func TestManagementProviderListFallsBackWhenStoredGroupsFail(t *testing.T) {
+	t.Parallel()
 	client, baseURL, state := startProviderTestServer(t)
 	state.mu.Lock()
 	state.groupsReadErrors = map[string]int{
@@ -454,6 +464,7 @@ func TestManagementProviderListFallsBackWhenStoredGroupsFail(t *testing.T) {
 }
 
 func TestUnifiedProviderArchitectureClaudeCodexGemini(t *testing.T) {
+	t.Parallel()
 	client, baseURL, _ := startProviderTestServer(t)
 
 	// 1. Verify Claude provider displays key entries and can be updated with custom name & new key
@@ -534,6 +545,7 @@ func TestUnifiedProviderArchitectureClaudeCodexGemini(t *testing.T) {
 }
 
 func TestProviderFamiliesXAIVertexInteractions(t *testing.T) {
+	t.Parallel()
 	client, baseURL, state := startProviderTestServer(t)
 
 	listProviders := func() map[string]ProviderItemDTO {
@@ -624,6 +636,7 @@ func TestProviderFamiliesXAIVertexInteractions(t *testing.T) {
 }
 
 func TestProviderEditKeepsTheSettingsTheFormDoesNotShow(t *testing.T) {
+	t.Parallel()
 	fixture := newProviderTestFixture(t)
 	fixture.state.mu.Lock()
 	fixture.state.oaiProviders = []map[string]any{{
@@ -674,6 +687,7 @@ func TestProviderEditKeepsTheSettingsTheFormDoesNotShow(t *testing.T) {
 // and refuses a config API-key list that carries it ("field image not found in
 // type config.CodexModel"), so a flagged model must reach CPA without the key.
 func TestConfigFamilyModelsNeverCarryTheImageFlag(t *testing.T) {
+	t.Parallel()
 	client, baseURL, state := startProviderTestServer(t)
 
 	storedModels := func(index int) []any {

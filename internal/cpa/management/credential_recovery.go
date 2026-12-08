@@ -54,6 +54,7 @@ var AllowedRefreshErrorCodes = []string{
 	"refresh_outcome_unknown",
 	"refresh_failed",
 	"antigravity_terminal_oauth_grant",
+	"account_on_hold",
 	"tos_violation",
 	"validation_required",
 	"terminal_unauthorized",
@@ -76,7 +77,7 @@ var allowedRefreshErrorCodeSet = func() map[string]struct{} {
 
 func (s CredentialRecoverySummary) SafeRecoverySummary() CredentialRecoverySummary {
 	switch s.RenewalState {
-	case "sign_in_required", "expired_sign_in_required", "retry_scheduled", "awaiting_first_renewal", "renewal_verified":
+	case "sign_in_required", "expired_sign_in_required", "retry_scheduled", "awaiting_first_renewal", "renewal_verified", "disabled":
 	default:
 		s.RenewalState = ""
 	}

@@ -99,6 +99,7 @@ const FIXED_ROUTES = new Map([
   ['/api/v1/management/config/source', 'config-source'],
   ['/api/v1/management/config/backups', 'config-backups'],
   ['/api/v1/management/providers', 'providers'],
+  ['/api/v1/management/providers/balances', 'provider-balances'],
   ['/api/v1/management/identity-directory', 'identity-directory'],
   ['/api/v1/management/routing', 'routing'],
   ['/api/v1/management/routing/models', 'routing-models'],
@@ -191,10 +192,10 @@ const PARAMETERISED_ROUTES = [
   {
     path: '/api/v1/management/ranking/leaderboard',
     resolve: (url) => {
-      const board = (url.searchParams.get('board') ?? 'overall').toLowerCase();
+      const board = (url.searchParams.get('board') ?? 'usage').toLowerCase();
       const period = (url.searchParams.get('period') ?? 'today').toLowerCase();
       const name = `ranking-leaderboard-${board}-${period}`;
-      return Object.hasOwn(dataset.responses, name) ? name : 'ranking-leaderboard-overall-today';
+      return Object.hasOwn(dataset.responses, name) ? name : 'ranking-leaderboard-usage-today';
     },
   },
   {

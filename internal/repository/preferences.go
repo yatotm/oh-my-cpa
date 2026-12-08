@@ -16,26 +16,45 @@ const (
 	PreferenceDashboardRange = "dashboard_range"
 	// PreferenceInsightsRange is the Insights page's window, kept apart from the
 	// dashboard's: the two pages answer different questions over different spans.
-	PreferenceInsightsRange       = "insights_range"
-	PreferenceLogFilters          = "log_filters"
-	PreferenceProviderIcons       = "provider_icons"
-	PreferenceModelIcons          = "model_icons"
-	PreferenceProviderNames       = "provider_names"
-	PreferenceProviderWebsites    = "provider_websites"
-	PreferenceProviderTestModels  = "provider_test_models"
-	PreferenceUsageEventsView     = "usage_events_view"
-	PreferenceUsageEventsColumns  = "usage_events_columns"
-	PreferenceOAuthManagementView = "oauth_management_view_v1"
+	PreferenceInsightsRange      = "insights_range"
+	PreferenceLogFilters         = "log_filters"
+	PreferenceProviderIcons      = "provider_icons"
+	PreferenceModelIcons         = "model_icons"
+	PreferenceProviderNames      = "provider_names"
+	PreferenceProviderWebsites   = "provider_websites"
+	PreferenceProviderTestModels = "provider_test_models"
+	PreferenceProviderBalances   = "omc_provider_balances"
+	// PreferenceProviderBalanceKeys holds, per positional provider id, the account key a
+	// provider's balance is read with (OpenRouter's management key). Values are sealed with
+	// the instance cipher; the key is never on the preferences API's allowlist.
+	PreferenceProviderBalanceKeys = "provider_balance_keys"
+	// PreferencePendingProviderRemaps stores uncommitted local metadata remap intents after
+	// CPA accepts a provider write whose post-write readback was unavailable or lagged.
+	// Credentials are matched only by keyed-HMAC fingerprints, never plaintext keys; this key
+	// is never on the preferences API's allowlist.
+	PreferencePendingProviderRemaps = "omc_pending_provider_remaps"
+	// PreferenceProviderLayoutRevision holds a monotonic decimal counter bumped atomically in
+	// SQLite whenever a provider create, resize, move, or delete changes positional provider
+	// IDs, so stale positional preference PUTs can be rejected under the provider write gate.
+	PreferenceProviderLayoutRevision = "omc_provider_layout_revision"
+	PreferenceUsageEventsView        = "usage_events_view"
+	PreferenceUsageEventsColumns     = "usage_events_columns"
+	PreferenceOAuthManagementView    = "oauth_management_view_v1"
 
-	// PreferenceProviderOrder is the AI providers list's display order: each provider's positional
+	// PreferenceProviderOrder is the API Connections list's display order: each provider's positional
 	// id mapped to a rank, as a decimal string so it shares the names', websites' and icons' shape
 	// and is re-keyed with them when a delete moves later entries down. It is presentation only;
 	// which provider serves a request is the routing arrangement's business, never this order.
 	PreferenceProviderOrder = "provider_order"
 
-	// PreferenceProviderListView is the AI providers list's stored view: the order it is drawn in,
+	// PreferenceProviderListView is the API Connections list's stored view: the order it is drawn in,
 	// the custom order above or CPA's routing priority. It only reads priority; it never writes it.
 	PreferenceProviderListView = "provider_list_view"
+
+	// PreferenceProviderBalancePins is which credential each API connection's balance tag reports,
+	// as its positional id mapped to a key index. A connection it does not name shows the tag's
+	// automatic choice, so a replaced or removed key needs no rewrite.
+	PreferenceProviderBalancePins = "provider_balance_pins"
 
 	// PreferenceCredentialOrder is the OAuth list's display order: each provider section mapped
 	// to its credential file names in the order the operator arranged them. A credential the
@@ -155,6 +174,10 @@ const (
 	// environment configuration because it is an operator's running decision about how often
 	// credentials are read, made from the console that shows the readings.
 	PreferenceQuotaAutoRefresh = "omc_quota_auto_refresh"
+
+	// PreferenceQuotaAutoPause stores the proactive quota threshold auto-pause policy and
+	// per-credential overrides (global and per-auth_index 5h / weekly max used percent).
+	PreferenceQuotaAutoPause = "omc_quota_auto_pause"
 
 	// PreferenceUpdateCheck is the deployment-wide scheduled update check intervals for
 	// OMC/CPA releases and the plugin store. The background refresh scheduler reads it on

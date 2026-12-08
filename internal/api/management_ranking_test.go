@@ -100,9 +100,6 @@ func startRankingAPITestServer(t *testing.T, serverID string) (*http.Client, str
 		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/leaderboards/"):
 			parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/v1/leaderboards/"), "/")
 			end := now.AddDate(0, 0, 1).Format("2006-01-02")
-			cacheRate := "60.00"
-			ttft := "190.00"
-			lat := "1100.00"
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(ranking.LeaderboardResponse{
 				Board:       parts[0],
@@ -116,15 +113,7 @@ func startRankingAPITestServer(t *testing.T, serverID string) (*http.Client, str
 						ClientID:    "77",
 						DisplayName: "Console Pilot",
 						AvatarID:    "3",
-						Metric:      "91.25",
-						Details: &ranking.OverallDetails{
-							TotalTokens:   "50000",
-							RequestCount:  "12",
-							SuccessRate:   "100.00",
-							CacheReadRate: &cacheRate,
-							TTFTMeanMS:    &ttft,
-							LatencyMeanMS: &lat,
-						},
+						Metric:      "1234.56",
 					},
 				},
 			})
@@ -179,6 +168,7 @@ func startRankingAPITestServer(t *testing.T, serverID string) (*http.Client, str
 }
 
 func TestManagementRankingFullHTTPFlowAndSecretRedaction(t *testing.T) {
+	t.Parallel()
 	const cpaServerID = "550e8400-e29b-41d4-a716-446655440000"
 	client, baseURL, repo, fakeRanking, capturedSecret := startRankingAPITestServer(t, cpaServerID)
 
@@ -263,7 +253,7 @@ func TestManagementRankingFullHTTPFlowAndSecretRedaction(t *testing.T) {
 	}
 
 	// 5. Leaderboard annotates my_entry, and the avatar proxies refuse what they cannot name.
-	resp, body = doJSON(t, client, http.MethodGet, baseURL+"/omc/api/v1/management/ranking/leaderboard?board=overall&period=today", "")
+	resp, body = doJSON(t, client, http.MethodGet, baseURL+"/omc/api/v1/management/ranking/leaderboard?board=cost&period=today", "")
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("leaderboard GET = %d %s", resp.StatusCode, body)
 	}
@@ -272,6 +262,10 @@ func TestManagementRankingFullHTTPFlowAndSecretRedaction(t *testing.T) {
 	if err := json.Unmarshal(body, &lb); err != nil || lb.MyEntry == nil || lb.MyEntry.ClientID != "77" || lb.MyEntry.Rank != 1 ||
 		!strings.Contains(string(body), `"reporting_clients":[]`) {
 		t.Fatalf("unexpected leaderboard DTO: %+v err=%v", lb, err)
+	}
+	// The retired composite board is no longer proxied.
+	if resp, body = doJSON(t, client, http.MethodGet, baseURL+"/omc/api/v1/management/ranking/leaderboard?board=overall&period=today", ""); resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("overall leaderboard GET = %d %s, want 400", resp.StatusCode, body)
 	}
 
 	resp, body = doJSON(t, client, http.MethodGet, baseURL+"/omc/api/v1/management/ranking/avatars/github/0?v=4", "")
@@ -323,6 +317,7 @@ func TestManagementRankingFullHTTPFlowAndSecretRedaction(t *testing.T) {
 }
 
 func TestManagementRankingDemoModeIsolation(t *testing.T) {
+	t.Parallel()
 	handler := demoHandler(t, "/omc")
 	srv := httptest.NewServer(handler.Router())
 	t.Cleanup(srv.Close)
@@ -333,7 +328,7 @@ func TestManagementRankingDemoModeIsolation(t *testing.T) {
 	// Read routes work offline in demo mode across all boards & periods.
 	for _, path := range []string{
 		"/omc/api/v1/management/ranking/status",
-		"/omc/api/v1/management/ranking/leaderboard?board=overall&period=today",
+		"/omc/api/v1/management/ranking/leaderboard?board=cost&period=today",
 		"/omc/api/v1/management/ranking/leaderboard?board=ttft&period=all",
 		"/omc/api/v1/management/ranking/avatars/4",
 		"/omc/api/v1/management/ranking/preview?day=today",
@@ -377,6 +372,7 @@ func TestManagementRankingDemoModeIsolation(t *testing.T) {
 }
 
 func TestWriteRankingErrorClassification(t *testing.T) {
+	t.Parallel()
 	var h Handler
 	cases := []struct {
 		name       string

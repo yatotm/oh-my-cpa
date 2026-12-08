@@ -8,6 +8,8 @@ import (
 	"io"
 	"net/http"
 	"slices"
+	"strconv"
+	"strings"
 
 	"github.com/go-chi/chi/v5"
 
@@ -35,6 +37,7 @@ var knownPreferences = map[string]bool{
 	repository.PreferenceOAuthManagementView:    true,
 	repository.PreferenceProviderOrder:          true,
 	repository.PreferenceProviderListView:       true,
+	repository.PreferenceProviderBalancePins:    true,
 	repository.PreferenceRoutingCardOrder:       true,
 	repository.PreferenceCredentialOrder:        true,
 	repository.PreferenceOAuthSectionOrder:      true,
@@ -64,6 +67,7 @@ var knownPreferences = map[string]bool{
 	repository.PreferenceAgentTarget:            true,
 	repository.PreferenceUpdateDismissals:       true,
 	repository.PreferenceQuotaAutoRefresh:       true,
+	repository.PreferenceQuotaAutoPause:         true,
 	repository.PreferenceUpdateCheck:            true,
 	repository.PreferenceExchangeRateRefresh:    true,
 	repository.PreferenceOMCPluginSource:        true,
@@ -116,11 +120,13 @@ func (h *Handler) listPreferences(writer http.ResponseWriter, request *http.Requ
 		}
 		preferences[key] = json.RawMessage(raw)
 	}
+	layoutRevision := parseProviderLayoutRevision(stored[repository.PreferenceProviderLayoutRevision])
 	zone, err := h.repo.ReadTimezone(ctx)
 	if err != nil {
 		writeInternalError(writer, err)
 		return
 	}
+	setProviderLayoutRevisionHeader(writer, layoutRevision)
 	writeJSON(writer, http.StatusOK, PreferenceListResponseDTO{Preferences: preferences, TimeZone: zone})
 }
 
@@ -131,6 +137,7 @@ func (h *Handler) listPreferences(writer http.ResponseWriter, request *http.Requ
 // @Produce json
 // @Security CookieAuth
 // @Param key path string true "Allowlisted preference key"
+// @Param expected_layout_revision query string false "Optional provider layout revision required when updating a positional provider overlay"
 // @Param body body any true "Valid JSON value (object, array, string, number, boolean, or null) for the preference key"
 // @Success 200 {object} PreferencePutResponseDTO
 // @Failure 400 {object} ErrorResponseDTO
@@ -200,6 +207,12 @@ func (h *Handler) putPreference(writer http.ResponseWriter, request *http.Reques
 			return
 		}
 	}
+	if key == repository.PreferenceQuotaAutoPause {
+		if _, err := quota.ParseAutoPauseSettings(body); err != nil {
+			writeError(writer, http.StatusBadRequest, quota.ErrInvalidAutoPauseSettings.Error())
+			return
+		}
+	}
 	// The update check intervals decide how often the background sweeps read GitHub and
 	// the plugin store, so they are validated strictly on write.
 	if key == repository.PreferenceUpdateCheck {
@@ -260,7 +273,62 @@ func (h *Handler) putPreference(writer http.ResponseWriter, request *http.Reques
 			return
 		}
 	}
-	if err := h.repo.PutPreference(request.Context(), key, string(body)); err != nil {
+	var releaseProviderGate func()
+	var currentLayoutRevision uint64
+	if isPositionalProviderOverlay(key) {
+		if err := h.providerWrites.acquire(request.Context()); err != nil {
+			writeProviderWriteError(writer, err)
+			return
+		}
+		didReconcile, reconcileErr := h.reconcilePendingConnectionRemapsWithStatusLocked(request.Context())
+		if reconcileErr != nil {
+			h.providerWrites.release()
+			writeProviderWriteError(writer, reconcileErr)
+			return
+		}
+		if didReconcile {
+			h.providerWrites.release()
+			writeProviderWriteError(writer, newProviderWriteErrorWithCode(
+				http.StatusConflict,
+				"provider positions changed after reconciliation; reload and retry",
+				providerStaleIdentityCode,
+			))
+			return
+		}
+		currentLayoutRevision = h.loadProviderLayoutRevision(request.Context())
+		expectedRev := strings.TrimSpace(firstNonEmpty(
+			request.URL.Query().Get("expected_layout_revision"),
+			request.Header.Get(providerLayoutRevisionHeader),
+		))
+		if expectedRev != "" && expectedRev != strconv.FormatUint(currentLayoutRevision, 10) {
+			h.providerWrites.release()
+			writeProviderWriteError(writer, newProviderWriteErrorWithCode(
+				http.StatusConflict,
+				"provider positions changed; reload preferences and retry",
+				providerStaleIdentityCode,
+			))
+			return
+		}
+		releaseProviderGate = h.providerWrites.release
+	}
+	if key == repository.PreferenceQuotaAutoPause {
+		h.quotaAutoPause.policyMu.Lock()
+		err := h.repo.PutPreference(request.Context(), key, string(body))
+		h.quotaAutoPause.policyMu.Unlock()
+		if err != nil {
+			if releaseProviderGate != nil {
+				releaseProviderGate()
+			}
+			if errors.Is(err, context.Canceled) {
+				return
+			}
+			writeInternalError(writer, fmt.Errorf("write preference: %w", err))
+			return
+		}
+	} else if err := h.repo.PutPreference(request.Context(), key, string(body)); err != nil {
+		if releaseProviderGate != nil {
+			releaseProviderGate()
+		}
 		if errors.Is(err, repository.ErrCustomIconMissing) || errors.Is(err, repository.ErrCustomIconName) {
 			writeCustomIconError(writer, err)
 			return
@@ -279,6 +347,9 @@ func (h *Handler) putPreference(writer http.ResponseWriter, request *http.Reques
 		writeInternalError(writer, fmt.Errorf("write preference: %w", err))
 		return
 	}
+	if releaseProviderGate != nil {
+		releaseProviderGate()
+	}
 	if key == repository.PreferenceProviderIcons || key == repository.PreferenceProviderNames {
 		h.identityArchive.reset()
 		if client, clientErr := h.capabilityClient(request.Context()); clientErr == nil {
@@ -294,6 +365,11 @@ func (h *Handler) putPreference(writer http.ResponseWriter, request *http.Reques
 		if h.exchangeRates != nil {
 			h.exchangeRates.Wake()
 		}
+	} else if key == repository.PreferenceQuotaAutoPause {
+		h.wakeRefresh("quota_auto_refresh")
+	}
+	if isPositionalProviderOverlay(key) {
+		setProviderLayoutRevisionHeader(writer, currentLayoutRevision)
 	}
 	writeJSON(writer, http.StatusOK, PreferencePutResponseDTO{Key: key, Value: json.RawMessage(body)})
 }

@@ -131,6 +131,7 @@ func demoExportCases() []demoExportCase {
 		{Name: "config-source", Path: "/api/v1/management/config/source"},
 		{Name: "config-backups", Path: "/api/v1/management/config/backups"},
 		{Name: "providers", Path: "/api/v1/management/providers"},
+		{Name: "provider-balances", Path: "/api/v1/management/providers/balances"},
 		{Name: "identity-directory", Path: "/api/v1/management/identity-directory"},
 		{Name: "providers-with-keys", Path: "/api/v1/management/providers?include_keys=true"},
 		{Name: "routing", Path: "/api/v1/management/routing"},
@@ -658,7 +659,7 @@ var demoExportMeasuredKeys = map[string]bool{
 
 // demoExportHostKeys are runtime facts about the machine that ran the export. They
 // differ between a developer's laptop and CI, so the dataset states the release
-// build's values instead: the pinned Go toolchain in `scripts/tools-versions.json`
+// build's values instead: the pinned Go toolchain in `scripts/verify/tools-versions.json`
 // (which the Dockerfile's builder image also pins) and the release image's default
 // platform. `TestDemoExportHostKeysFollowThePinnedToolchain` keeps the version in step.
 var demoExportHostKeys = map[string]string{
@@ -729,6 +730,11 @@ func demoExportRebase(value any, deltaMS int64, requestIDs map[string]int) any {
 		// A leaderboard is generated on the pinned handler clock, and its window is named
 		// from that clock too; the Worker re-derives both for the viewer.
 		if typed["board"] != nil && typed["period"] != nil && typed["entries"] != nil {
+			deltaMS = 0
+		}
+		// A provider balance reading is stamped on the pinned handler clock, four minutes
+		// before the reference; the Worker alone moves it onto the viewer's clock.
+		if typed["key_mask"] != nil && typed["observed_at_ms"] != nil && (typed["deepseek"] != nil || typed["openrouter"] != nil) {
 			deltaMS = 0
 		}
 		// The FX cache is seeded reference data, not an attempt made during export.
@@ -1482,7 +1488,7 @@ func demoExportPlaygroundModelsPath(captured map[string]demoExportResponse) (str
 // The host facts are pinned rather than measured, so this is what keeps the pin
 // honest: bumping the toolchain without the dataset would publish a stale version.
 func TestDemoExportHostKeysFollowThePinnedToolchain(t *testing.T) {
-	raw, err := os.ReadFile(filepath.Join("..", "..", "scripts", "tools-versions.json"))
+	raw, err := os.ReadFile(filepath.Join("..", "..", "scripts", "verify", "tools-versions.json"))
 	if err != nil {
 		t.Fatalf("read pinned tool versions: %v", err)
 	}
@@ -1640,6 +1646,15 @@ func TestDemoExportPreservesSeededQuotaCyclesAndUsageEnds(t *testing.T) {
 		t.Fatalf("quota detail cycle was shifted twice: %+v", currentCycle)
 	}
 
+	balance := map[string]any{
+		"key_index": float64(0), "key_mask": "relay-de••••mary", "status": "ok",
+		"observed_at_ms": float64(reference - 240000),
+		"deepseek":       map[string]any{"is_available": true},
+	}
+	rebasedBalance := demoExportRebase(balance, -90*86400000, map[string]int{}).(map[string]any)
+	if rebasedBalance["observed_at_ms"] != float64(reference-240000) {
+		t.Fatalf("seeded balance reading shifted: %+v", rebasedBalance)
+	}
 }
 
 func TestDemoExportPreservesSeededLatencyAndSourceSize(t *testing.T) {

@@ -16,7 +16,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -37,6 +36,7 @@ const testServerID2 = "660e8400-e29b-41d4-a716-446655440000"
 var minimalWebP = []byte{'R', 'I', 'F', 'F', 0x16, 0x00, 0x00, 0x00, 'W', 'E', 'B', 'P', 'V', 'P', '8', ' ', 0x0a, 0x00, 0x00, 0x00, 0x30, 0x01, 0x00, 0x9d, 0x01, 0x2a, 0x01, 0x00, 0x01, 0x00}
 
 func TestValidateAndNormalizeServiceURL(t *testing.T) {
+	t.Parallel()
 	validCases := map[string]string{
 		"":                                   DefaultServiceURL,
 		"  ":                                 DefaultServiceURL,
@@ -80,6 +80,7 @@ func TestValidateAndNormalizeServiceURL(t *testing.T) {
 }
 
 func TestBuildDailyReportModelFoldingAndWeightedAverages(t *testing.T) {
+	t.Parallel()
 	agg := []repository.RankingModelAggregate{
 		{
 			Model:           "openai/GPT-5",
@@ -170,6 +171,7 @@ func TestBuildDailyReportModelFoldingAndWeightedAverages(t *testing.T) {
 }
 
 func TestBuildDailyReportDropsOutOfRangeDurationAverages(t *testing.T) {
+	t.Parallel()
 	agg := []repository.RankingModelAggregate{
 		{
 			Model:          "sub-ms-ttft",
@@ -241,6 +243,7 @@ func TestBuildDailyReportDropsOutOfRangeDurationAverages(t *testing.T) {
 }
 
 func TestBuildDailyReportCapsAt1024Models(t *testing.T) {
+	t.Parallel()
 	agg := make([]repository.RankingModelAggregate, 0, 1100)
 	for i := 0; i < 1100; i++ {
 		agg = append(agg, repository.RankingModelAggregate{
@@ -471,9 +474,6 @@ func (f *fakeRankingServer) handle(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("ETag", etag)
 		end := "2026-06-16"
-		cacheRate := "45.50"
-		ttft := "210.00"
-		lat := "1200.00"
 		entry := LeaderboardEntry{
 			Rank:        1,
 			ClientID:    f.completeID,
@@ -484,15 +484,9 @@ func (f *fakeRankingServer) handle(w http.ResponseWriter, r *http.Request) {
 			ReportingClients: []string{"keeper", "Not A Slug", "oh-my-cpa", "oh-my-cpa"},
 			Metric:           "88.50",
 		}
-		if parts[0] == BoardOverall {
-			entry.Details = &OverallDetails{
-				TotalTokens:   "9007199254740993",
-				RequestCount:  "128",
-				SuccessRate:   "99.22",
-				CacheReadRate: &cacheRate,
-				TTFTMeanMS:    &ttft,
-				LatencyMeanMS: &lat,
-			}
+		if parts[0] == BoardCost {
+			// Spend past float64's exact range still reads to the cent.
+			entry.Metric = "90071992547409.93"
 		}
 		_ = json.NewEncoder(w).Encode(LeaderboardResponse{
 			Board:       parts[0],
@@ -544,10 +538,12 @@ func writeFakeErr(w http.ResponseWriter, status int, code, msg string) {
 	})
 }
 
+var rankingTestDBCounter atomic.Uint64
+
 func setupTestRankingService(t *testing.T, serverURL string, nowRef *time.Time, serverIDRef *string, ingestActive *bool) (*Service, *repository.Repository) {
 	t.Helper()
 	ctx := context.Background()
-	db, err := repository.Open(ctx, filepath.Join(t.TempDir(), "ranking-svc.db"))
+	db, err := repository.Open(ctx, fmt.Sprintf("file:omc_ranking_%d?mode=memory&cache=shared", rankingTestDBCounter.Add(1)))
 	if err != nil {
 		t.Fatalf("open db: %v", err)
 	}
@@ -604,6 +600,7 @@ func seedUsageEvent(t *testing.T, repo *repository.Repository, id, model string,
 }
 
 func TestRankingFullLifecycleSyncConflictsWithdrawRejoinAndSecurity(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	fake := newFakeRankingServer(t)
 	now := time.Date(2026, 6, 15, 14, 0, 0, 0, time.UTC)
@@ -770,30 +767,30 @@ func TestRankingFullLifecycleSyncConflictsWithdrawRejoinAndSecurity(t *testing.T
 	}
 
 	// 10. Public leaderboard caching + ETag 304 + avatar catalog path traversal filtering + WebP validation.
-	lb1, myID, err := svc.GetLeaderboard(ctx, BoardOverall, PeriodToday, false)
-	if err != nil || myID != "42" || len(lb1.Entries) != 1 || lb1.Entries[0].Details == nil || lb1.Entries[0].Details.TotalTokens != "9007199254740993" ||
+	lb1, myID, err := svc.GetLeaderboard(ctx, BoardCost, PeriodToday, false)
+	if err != nil || myID != "42" || len(lb1.Entries) != 1 || lb1.Entries[0].Metric != "90071992547409.93" ||
 		lb1.Entries[0].AvatarURL != nil || !slices.Equal(lb1.Entries[0].ReportingClients, []string{"keeper", "oh-my-cpa"}) {
 		t.Fatalf("unexpected leaderboard: %+v myID=%q err=%v", lb1, myID, err)
 	}
 	// Cached hit -> no upstream call.
 	callsAfterFirst := fake.leaderboardCalls.Load()
-	if _, _, err := svc.GetLeaderboard(ctx, BoardOverall, PeriodToday, false); err != nil || fake.leaderboardCalls.Load() != callsAfterFirst {
+	if _, _, err := svc.GetLeaderboard(ctx, BoardCost, PeriodToday, false); err != nil || fake.leaderboardCalls.Load() != callsAfterFirst {
 		t.Fatalf("expected cached leaderboard hit, calls %d -> %d err=%v", callsAfterFirst, fake.leaderboardCalls.Load(), err)
 	}
 	// Force refresh hits upstream with If-None-Match and handles 304 cleanly.
-	lb2, _, err := svc.GetLeaderboard(ctx, BoardOverall, PeriodToday, true)
+	lb2, _, err := svc.GetLeaderboard(ctx, BoardCost, PeriodToday, true)
 	if err != nil || fake.leaderboardCalls.Load() != callsAfterFirst+1 || fake.leaderboard304s.Load() != 1 || len(lb2.Entries) != 1 {
 		t.Fatalf("expected 304 revalidated leaderboard, got %+v err=%v", lb2, err)
 	}
 
 	// A copy fetched before a UTC midnight is never served after it, however young: the period turned.
 	now = time.Date(2026, 6, 15, 23, 59, 50, 0, time.UTC)
-	if _, _, err := svc.GetLeaderboard(ctx, BoardOverall, PeriodToday, true); err != nil {
+	if _, _, err := svc.GetLeaderboard(ctx, BoardCost, PeriodToday, true); err != nil {
 		t.Fatalf("pre-cut leaderboard: %v", err)
 	}
 	callsBeforeCut := fake.leaderboardCalls.Load()
 	now = time.Date(2026, 6, 16, 0, 0, 5, 0, time.UTC)
-	if _, _, err := svc.GetLeaderboard(ctx, BoardOverall, PeriodToday, false); err != nil || fake.leaderboardCalls.Load() != callsBeforeCut+1 {
+	if _, _, err := svc.GetLeaderboard(ctx, BoardCost, PeriodToday, false); err != nil || fake.leaderboardCalls.Load() != callsBeforeCut+1 {
 		t.Fatalf("expected a read across the UTC cut to reach upstream, calls %d -> %d err=%v", callsBeforeCut, fake.leaderboardCalls.Load(), err)
 	}
 	now = time.Date(2026, 6, 15, 14, 0, 0, 0, time.UTC)
@@ -817,6 +814,7 @@ func TestRankingFullLifecycleSyncConflictsWithdrawRejoinAndSecurity(t *testing.T
 }
 
 func TestRankingRegressionHoldAndExpiredDayAndIngestDisabled(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	fake := newFakeRankingServer(t)
 	now := time.Date(2026, 6, 15, 14, 0, 0, 0, time.UTC)
@@ -880,6 +878,7 @@ func TestRankingRegressionHoldAndExpiredDayAndIngestDisabled(t *testing.T) {
 }
 
 func TestRankingErrorCodesGzipAndResetSafety(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	fake := newFakeRankingServer(t)
 	now := time.Date(2026, 6, 15, 14, 0, 0, 0, time.UTC)
@@ -996,6 +995,7 @@ func TestRankingErrorCodesGzipAndResetSafety(t *testing.T) {
 }
 
 func TestRankingDeploymentEndpointDoesNotReuseOldBinding(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	oldServer, newServer := newFakeRankingServer(t), newFakeRankingServer(t)
 	now := time.Date(2026, 6, 15, 14, 0, 0, 0, time.UTC)
@@ -1032,7 +1032,7 @@ func TestRankingDeploymentEndpointDoesNotReuseOldBinding(t *testing.T) {
 		status.ReportingEnabled || status.ClientID != "" || status.PendingOAuth != nil {
 		t.Fatalf("changed endpoint: status=%+v err=%v", status, err)
 	}
-	if _, myID, err := switched.GetLeaderboard(ctx, BoardOverall, PeriodToday, false); err != nil || myID != "" || newServer.leaderboardCalls.Load() != 1 {
+	if _, myID, err := switched.GetLeaderboard(ctx, BoardCost, PeriodToday, false); err != nil || myID != "" || newServer.leaderboardCalls.Load() != 1 {
 		t.Fatalf("expected public leaderboard from new service without old seat, myID=%q err=%v", myID, err)
 	}
 	if _, err := switched.StartRegistration(ctx); !errors.Is(err, ErrServiceURLMismatch) {
@@ -1069,6 +1069,7 @@ func TestRankingDeploymentEndpointDoesNotReuseOldBinding(t *testing.T) {
 }
 
 func TestRankingSyncResendsPendingOverrideAndSkipsPrunedDays(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	fake := newFakeRankingServer(t)
 	now := time.Date(2026, 6, 15, 14, 0, 0, 0, time.UTC)
@@ -1137,6 +1138,7 @@ func TestRankingSyncResendsPendingOverrideAndSkipsPrunedDays(t *testing.T) {
 }
 
 func TestRankingUpstreamErrorCodeSanitization(t *testing.T) {
+	t.Parallel()
 	resp := &http.Response{StatusCode: http.StatusBadRequest, Header: http.Header{}}
 	up := parseUpstreamError(resp, []byte(`{"error":{"code":"unknown_custom_leak_secret","message":"Bearer sk-secret"}}`), "sk-secret")
 	if up.Code != "ranking_upstream_error" {
@@ -1157,6 +1159,7 @@ func TestRankingUpstreamErrorCodeSanitization(t *testing.T) {
 }
 
 func TestRankingRegistrationGateSkipsPendingAndAbortsActivationOnGateFailure(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	fake := newFakeRankingServer(t)
 	now := time.Date(2026, 6, 15, 14, 0, 0, 0, time.UTC)
@@ -1198,12 +1201,13 @@ func TestRankingRegistrationGateSkipsPendingAndAbortsActivationOnGateFailure(t *
 }
 
 func TestRankingLeaderboardRejectsMismatchedBoardOrPeriod(t *testing.T) {
+	t.Parallel()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
-		case "/v1/leaderboards/overall/today":
+		case "/v1/leaderboards/cost/today":
 			_, _ = w.Write([]byte(`{"board":"usage","period":"today","start":"2026-06-15","generated_at":"2026-06-15T00:00:00Z","entries":[]}`))
-		case "/v1/leaderboards/overall/week":
+		case "/v1/leaderboards/cost/week":
 			_, _ = w.Write([]byte(`{"board":"   ","period":"  ","start":"2026-06-15","generated_at":"2026-06-15T00:00:00Z","entries":[]}`))
 		default:
 			http.NotFound(w, r)
@@ -1212,16 +1216,17 @@ func TestRankingLeaderboardRejectsMismatchedBoardOrPeriod(t *testing.T) {
 	t.Cleanup(srv.Close)
 	client := NewClient(srv.Client().Transport, 5*time.Second)
 
-	if _, err := client.GetLeaderboard(context.Background(), srv.URL, BoardOverall, PeriodToday, ""); !errors.Is(err, ErrUpstreamProtocol) {
+	if _, err := client.GetLeaderboard(context.Background(), srv.URL, BoardCost, PeriodToday, ""); !errors.Is(err, ErrUpstreamProtocol) {
 		t.Fatalf("expected ErrUpstreamProtocol for mismatched board, got %v", err)
 	}
-	lb, err := client.GetLeaderboard(context.Background(), srv.URL, BoardOverall, PeriodWeek, "")
-	if err != nil || lb.Board != BoardOverall || lb.Period != PeriodWeek {
+	lb, err := client.GetLeaderboard(context.Background(), srv.URL, BoardCost, PeriodWeek, "")
+	if err != nil || lb.Board != BoardCost || lb.Period != PeriodWeek {
 		t.Fatalf("expected whitespace-only board/period to default cleanly, got %+v err=%v", lb, err)
 	}
 }
 
 func TestRankingCodeRabbitHardeningRegressions(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	// 1. Oversized (100 KiB) HTTP 413 error page preserves HTTP 413 *UpstreamError instead of transport error.
@@ -1358,7 +1363,7 @@ func TestRankingCodeRabbitHardeningRegressions(t *testing.T) {
 	// 1c. Plaintext http://localhost:<port> dials a 127.0.0.1 listener cleanly even on dual-stack hosts.
 	localhostSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"board":"overall","period":"today","start":"2026-06-15","generated_at":"2026-06-15T00:00:00Z","entries":[]}`))
+		_, _ = w.Write([]byte(`{"board":"cost","period":"today","start":"2026-06-15","generated_at":"2026-06-15T00:00:00Z","entries":[]}`))
 	}))
 	t.Cleanup(localhostSrv.Close)
 	_, port, splitErr := net.SplitHostPort(localhostSrv.Listener.Addr().String())
@@ -1366,7 +1371,7 @@ func TestRankingCodeRabbitHardeningRegressions(t *testing.T) {
 		t.Fatal(splitErr)
 	}
 	localhostClient := NewClient(localhostSrv.Client().Transport, 5*time.Second)
-	if _, lhErr := localhostClient.GetLeaderboard(ctx, "http://localhost:"+port, BoardOverall, PeriodToday, ""); lhErr != nil {
+	if _, lhErr := localhostClient.GetLeaderboard(ctx, "http://localhost:"+port, BoardCost, PeriodToday, ""); lhErr != nil {
 		t.Fatalf("expected http://localhost:%s to dial 127.0.0.1 listener cleanly, got %v", port, lhErr)
 	}
 
@@ -1458,6 +1463,7 @@ func TestRankingCodeRabbitHardeningRegressions(t *testing.T) {
 }
 
 func TestRankingUnsavedConflictHoldBlocksResendUntilPersisted(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	fake := newFakeRankingServer(t)
 	now := time.Date(2026, 6, 15, 14, 0, 0, 0, time.UTC)
@@ -1563,7 +1569,7 @@ func newLeaderboardGate(t *testing.T) (*leaderboardGate, string) {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(LeaderboardResponse{
-			Board: BoardOverall, Period: PeriodToday, Start: "2026-06-15", GeneratedAt: "2026-06-15T12:00:00Z",
+			Board: BoardCost, Period: PeriodToday, Start: "2026-06-15", GeneratedAt: "2026-06-15T12:00:00Z",
 			Entries: []LeaderboardEntry{{Rank: 1, ClientID: "7", DisplayName: "Runner", AvatarID: "1", Metric: metric}},
 		})
 	}))
@@ -1590,7 +1596,7 @@ func (g *leaderboardGate) start(t *testing.T, svc *Service, force bool, wantIfNo
 	t.Helper()
 	done := make(chan leaderboardResult, 1)
 	go func() {
-		board, _, err := svc.GetLeaderboard(context.Background(), BoardOverall, PeriodToday, force)
+		board, _, err := svc.GetLeaderboard(context.Background(), BoardCost, PeriodToday, force)
 		done <- leaderboardResult{board, err}
 	}()
 	var arrival leaderboardArrival
@@ -1613,6 +1619,7 @@ func requireLeaderboard(t *testing.T, label string, got leaderboardResult, wantM
 }
 
 func TestRankingLeaderboardRevalidationsAnsweringOutOfOrderKeepTheNewestCopy(t *testing.T) {
+	t.Parallel()
 	setup := func(t *testing.T) (*leaderboardGate, *Service, *time.Time) {
 		t.Helper()
 		gate, url := newLeaderboardGate(t)
@@ -1626,7 +1633,7 @@ func TestRankingLeaderboardRevalidationsAnsweringOutOfOrderKeepTheNewestCopy(t *
 	}
 	cachedRead := func(t *testing.T, gate *leaderboardGate, svc *Service, wantMetric, wantETag string, wantCalls int32) {
 		t.Helper()
-		board, _, err := svc.GetLeaderboard(context.Background(), BoardOverall, PeriodToday, false)
+		board, _, err := svc.GetLeaderboard(context.Background(), BoardCost, PeriodToday, false)
 		requireLeaderboard(t, "cached read", leaderboardResult{board, err}, wantMetric, wantETag)
 		if calls := gate.calls.Load(); calls != wantCalls {
 			t.Fatalf("upstream reads = %d, want %d", calls, wantCalls)
