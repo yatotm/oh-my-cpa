@@ -85,7 +85,6 @@ const REQUEST_FACETS: FacetSpec[] = [
 const ROUTING_FACETS: FacetSpec[] = [
   { key: 'auth_index', facet: 'auth_indexes', labelKey: 'events.credential_filter' },
   { key: 'source', facet: 'sources', labelKey: 'events.source' },
-  { key: 'api_key', facet: 'api_group_keys', labelKey: 'events.caller' },
   { key: 'executor', facet: 'executors', labelKey: 'events.executor' },
 ];
 
@@ -95,10 +94,11 @@ const ROUTING_FACETS: FacetSpec[] = [
  * it as a text box would leave every edit silently ignored, so it gets the same
  * multi-select as the other exact dimensions.
  */
-/** The two facets the desktop bar draws inline; a phone's bar has no room for them, so the panel does. */
+/** The three facets the desktop bar draws inline; a phone's bar has no room for them, so the panel does. */
 const INLINE_FACETS: FacetSpec[] = [
   { key: 'model', facet: 'models', labelKey: 'events.col_model' },
   { key: 'provider', facet: 'providers', labelKey: 'events.provider' },
+  { key: 'api_key', facet: 'api_group_keys', labelKey: 'events.caller' },
 ];
 
 const ALIAS_FACETS: FacetSpec[] = [

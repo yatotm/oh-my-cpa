@@ -20,14 +20,11 @@
 }
 /* The multi-select facets hold several tags, so they get more room than a
    single-value dropdown and cannot be squeezed to a tag-less stub. */
-/* The window and the two facets are one family of fields and share one size, so the row reads as a
-   rhythm of equal wells rather than three widths chosen apart. The basis is what decides wrapping:
-   at the narrowest desktop content column (1440px viewport) search, window, verdict, two facets and
-   "More filters" fit on one line, and the three fields take whatever the row has left above that. */
+/* The window and the three inline facets share one size family so the toolbar reads evenly across desktop widths. */
 .request-filters > .req-facet-select,
 .request-filters > .req-time-button {
-  flex: 1 1 160px;
-  min-width: 140px;
+  flex: 1 1 144px;
+  min-width: 132px;
   max-width: 280px;
 }
 .request-filters > .req-result-segmented {

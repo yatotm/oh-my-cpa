@@ -56,7 +56,7 @@ interface RequestToolbarProps {
 
 /**
  * The request list's filter bar: the search box, the window, the result verdict,
- * the two facets worth an inline control, and the way into the rest.
+ * the three facets worth an inline control, and the way into the rest.
  *
  * It owns the facet control's option shape for one reason: a selected value must
  * survive a capped response, and that is a property of the control rather than of
@@ -257,6 +257,7 @@ export const RequestToolbar = React.memo(function RequestToolbar({
         {resultFilter}
         {facetMulti('model', 'events.col_model', facets?.models)}
         {facetMulti('provider', 'events.provider', facets?.providers)}
+        {facetMulti('api_key', 'events.caller', facets?.api_group_keys)}
         {moreFilters}
       </div>
       <div className="request-toolbar-bottom">

@@ -894,4 +894,48 @@ describe('request stream virtualization and desktop/mobile header fold', () => {
       }
     }
   });
+
+  it('exposes the request origin (caller) filter inline on the desktop toolbar beside model and provider', async () => {
+    const api = installOmcApi({
+      preferences: { usage_events_view: { preset: '24h', limit: 100, grouping: 'time' } },
+    });
+    api.on('GET', '/usage/ingest-status', () => ({ enabled: false }));
+    api.on('GET', '/usage/events', () => ({ items: makeSyntheticEvents(2), has_more: false }));
+    api.on('GET', '/usage/facets', () => ({
+      facets: {
+        ...Object.fromEntries(USAGE_FACET_KEYS.map((key) => [key, []])),
+        models: [{ value: 'gpt-5', requests: 2 }],
+        providers: [{ value: 'codex', requests: 2 }],
+        api_group_keys: [{ value: 'hmac:caller-ruilong', alias: 'Ruilong', mask: 'sk-rui****1234', requests: 2 }],
+      },
+    }));
+
+    const router = createMemoryRouter([{ path: '/usage/events', element: <UsageEventsPage /> }], {
+      initialEntries: ['/usage/events?preset=24h'],
+    });
+    const { container } = renderWithOmc(
+      <ThemeProvider>
+        <TokenDisplayProvider>
+          <RouterProvider router={router} />
+        </TokenDisplayProvider>
+      </ThemeProvider>,
+    );
+
+    await waitFor(() => expect(container.querySelector('.request-pagination')?.textContent).toContain('Page 1, 2 records'));
+    const toolbar = container.querySelector('.request-toolbar')!;
+    const inlineFacets = toolbar.querySelectorAll('.req-facet-select');
+    expect(inlineFacets).toHaveLength(3);
+
+    const callerInput = screen.getByRole('combobox', { name: 'Request origin' });
+    fireEvent.click(callerInput);
+    const option = await screen.findByText('Ruilong (2)');
+    fireEvent.click(option);
+
+    await waitFor(() => {
+      const filteredReqs = api.requests.filter(
+        (req) => req.path === '/usage/events' && req.query.getAll('api_key').includes('hmac:caller-ruilong'),
+      );
+      expect(filteredReqs.length).toBeGreaterThan(0);
+    });
+  });
 });
