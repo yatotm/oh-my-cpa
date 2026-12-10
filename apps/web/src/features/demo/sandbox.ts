@@ -50,7 +50,10 @@ import type {
   UpstreamModel,
 } from '../../shared/types/pricing';
 import type {
+  ACLExclusiveTarget,
   ClientAPIKeyItem,
+  ClientKeyPolicy,
+  ClientKeyPolicyPutPayload,
   ProviderErrorRule,
   ProviderItem,
   ProviderKeyEntry,
@@ -147,6 +150,8 @@ export interface DemoSandboxState {
   apiKeys: {
     items?: StoredApiKeyEntry[];
     aliasesByFingerprint: Record<string, { alias: string; version: number }>;
+    policiesByFingerprint?: Record<string, ClientKeyPolicy>;
+    exclusiveTargets?: ACLExclusiveTarget[];
   };
   providers: {
     byId: Record<string, ProviderItem>;
@@ -3229,6 +3234,98 @@ export async function interceptDemoRequest(
     recordSandboxAudit(state, 'client_key.alias_set', 'client_key', fp, { cleared: alias === '' });
     saveState(state);
     return jsonResponse({ status: 'ok', alias: { alias, version: nextVersion } });
+  }
+
+  if (pathname === '/management/client-key-policies' && method === 'GET') {
+    return jsonResponse({
+      policies: state.apiKeys.policiesByFingerprint ?? {},
+      exclusive_targets: state.apiKeys.exclusiveTargets ?? [],
+      plugin_available: true,
+    });
+  }
+
+  if (pathname === '/management/client-key-policies' && method === 'PUT') {
+    const body = parseJsonBody<ClientKeyPolicyPutPayload>(options);
+    const fp = (body?.key_fingerprint ?? '').trim();
+    if (!fp) return errorResponse('Missing key_fingerprint', 'invalid_request', 400);
+    const policies = { ...(state.apiKeys.policiesByFingerprint ?? {}) };
+    const prev = policies[fp];
+    const now = Date.now();
+    const isEmpty =
+      !(body?.allow_models?.length) &&
+      !(body?.deny_models?.length) &&
+      !(body?.allow_auth_indexes?.length) &&
+      !(body?.deny_auth_indexes?.length) &&
+      !(body?.allow_providers?.length) &&
+      !(body?.deny_providers?.length);
+    let stored: ClientKeyPolicy = {
+      key_fingerprint: fp,
+      allow_models: body?.allow_models ?? [],
+      deny_models: body?.deny_models ?? [],
+      allow_auth_indexes: body?.allow_auth_indexes ?? [],
+      deny_auth_indexes: body?.deny_auth_indexes ?? [],
+      allow_providers: body?.allow_providers ?? [],
+      deny_providers: body?.deny_providers ?? [],
+      version: (prev?.version ?? body?.version ?? 0) + 1,
+      created_at_ms: prev?.created_at_ms ?? now,
+      updated_at_ms: now,
+    };
+    if (isEmpty) {
+      delete policies[fp];
+      stored = { ...stored, version: 0 };
+    } else {
+      policies[fp] = stored;
+    }
+    state.apiKeys.policiesByFingerprint = policies;
+    if (body?.exclusive_auth_indexes) {
+      const desired = new Set(body.exclusive_auth_indexes);
+      const nextExcl: ACLExclusiveTarget[] = [];
+      const seen = new Set<string>();
+      for (const item of state.apiKeys.exclusiveTargets ?? []) {
+        if (item.target_kind !== 'auth_index') {
+          nextExcl.push(item);
+          continue;
+        }
+        seen.add(item.target_id);
+        const fps = item.allowed_key_fingerprints.filter((id) => id !== fp);
+        if (desired.has(item.target_id)) fps.push(fp);
+        if (fps.length > 0) nextExcl.push({ ...item, allowed_key_fingerprints: fps.sort(), updated_at_ms: now });
+      }
+      for (const id of desired) {
+        if (!seen.has(id)) {
+          nextExcl.push({
+            target_kind: 'auth_index',
+            target_id: id,
+            allowed_key_fingerprints: [fp],
+            version: 1,
+            created_at_ms: now,
+            updated_at_ms: now,
+          });
+        }
+      }
+      state.apiKeys.exclusiveTargets = nextExcl;
+    }
+    saveState(state);
+    return jsonResponse({ status: 'ok', policy: stored, exclusive_targets: state.apiKeys.exclusiveTargets ?? [] });
+  }
+
+  if (pathname.startsWith('/management/client-key-policies/') && method === 'DELETE') {
+    const fp = decodeURIComponent(pathname.slice('/management/client-key-policies/'.length));
+    const policies = { ...(state.apiKeys.policiesByFingerprint ?? {}) };
+    delete policies[fp];
+    state.apiKeys.policiesByFingerprint = policies;
+    state.apiKeys.exclusiveTargets = (state.apiKeys.exclusiveTargets ?? [])
+      .map((item) => ({
+        ...item,
+        allowed_key_fingerprints: item.allowed_key_fingerprints.filter((id) => id !== fp),
+      }))
+      .filter((item) => item.allowed_key_fingerprints.length > 0);
+    saveState(state);
+    return jsonResponse({ status: 'ok' });
+  }
+
+  if (pathname === '/management/acl-targets' && method === 'GET') {
+    return jsonResponse({ channels: [], models: [], plugin_available: true });
   }
 
   // Providers

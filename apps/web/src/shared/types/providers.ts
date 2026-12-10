@@ -34,6 +34,81 @@ export interface ClientKeyUsageItem {
   buckets?: TrafficBucket[];
 }
 
+export interface ClientKeyPolicy {
+  key_fingerprint: string;
+  allow_models: string[];
+  deny_models: string[];
+  allow_auth_indexes: string[];
+  deny_auth_indexes: string[];
+  allow_providers: string[];
+  deny_providers: string[];
+  version: number;
+  created_at_ms: number;
+  updated_at_ms: number;
+}
+
+export interface ACLExclusiveTarget {
+  target_kind: 'auth_index' | 'provider';
+  target_id: string;
+  allowed_key_fingerprints: string[];
+  version: number;
+  created_at_ms: number;
+  updated_at_ms: number;
+}
+
+export interface ClientKeyPoliciesResponse {
+  policies: Record<string, ClientKeyPolicy>;
+  exclusive_targets: ACLExclusiveTarget[];
+  plugin_available: boolean;
+}
+
+export interface ClientKeyPolicyPutPayload {
+  key_fingerprint: string;
+  allow_models: string[];
+  deny_models: string[];
+  allow_auth_indexes: string[];
+  deny_auth_indexes: string[];
+  allow_providers: string[];
+  deny_providers: string[];
+  exclusive_auth_indexes?: string[];
+  version: number;
+}
+
+export interface ACLTargetCredential {
+  auth_index: string;
+  label: string;
+  sub_label?: string;
+  provider: string;
+  disabled: boolean;
+  status?: string;
+  weight?: number;
+  proxy_configured?: boolean;
+  models: string[];
+}
+
+export interface ACLTargetChannel {
+  id: string;
+  category: 'oauth' | 'api_key';
+  protocol: string;
+  family: string;
+  name: string;
+  endpoint_host?: string;
+  disabled: boolean;
+  models: string[];
+  credentials: ACLTargetCredential[];
+}
+
+export interface ACLTargetModel {
+  id: string;
+  channels: string[];
+}
+
+export interface ACLTargetsResponse {
+  channels: ACLTargetChannel[];
+  models: ACLTargetModel[];
+  plugin_available: boolean;
+}
+
 /** A present empty block opts in; omitted/null subfields inherit group values. */
 export interface ProviderConnectionPoolSettings {
   enabled?: boolean | null;

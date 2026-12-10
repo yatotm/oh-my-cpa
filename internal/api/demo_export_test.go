@@ -144,6 +144,8 @@ func demoExportCases() []demoExportCase {
 		{Name: "playground-models", Route: "/api/v1/playground/models", From: demoExportPlaygroundModelsPath},
 		{Name: "api-keys-with-keys", Path: "/api/v1/management/api-keys?include_keys=true"},
 		{Name: "client-key-aliases", Path: "/api/v1/management/client-key-aliases"},
+		{Name: "client-key-policies", Path: "/api/v1/management/client-key-policies"},
+		{Name: "acl-targets", Path: "/api/v1/management/acl-targets"},
 		{Name: "model-square", Path: "/api/v1/management/model-square"},
 		{Name: "pricing", Path: "/api/v1/pricing"},
 		{Name: "pricing-sync-schedule", Path: "/api/v1/pricing/sync-schedule"},

@@ -26,6 +26,8 @@ export const QUERY_KEYS = {
   clientKeys: (mode: 'with-keys' | 'masked' = 'masked') => ['management-client-keys', mode] as const,
   clientKeysPrefix: ['management-client-keys'] as const,
   clientKeyUsage: ['management-client-key-usage'] as const,
+  clientKeyPolicies: ['management-client-key-policies'] as const,
+  aclTargets: ['management-acl-targets'] as const,
   authFiles: ['management-auth-files'] as const,
   oauthModelAliases: ['management-oauth-model-aliases'] as const,
   oauthExcludedModels: ['management-oauth-excluded-models'] as const,

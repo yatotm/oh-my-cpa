@@ -157,6 +157,8 @@ type Handler struct {
 	analyticsCache *analyticsCache
 	// clientKeyAliasSync coordinates pushing named client key caller_scope hashes to the Tongyi plugin.
 	clientKeyAliasSync clientKeyAliasSyncState
+	// clientKeyPolicySyncMu serializes pushing compiled client key ACL snapshots to the acl-native plugin.
+	clientKeyPolicySyncMu sync.Mutex
 }
 
 // now is the handler's view of the clock.
@@ -425,6 +427,11 @@ func (h *Handler) routes() chi.Router {
 				v1.Get("/management/client-key-aliases", h.listClientKeyAliases)
 				v1.Put("/management/client-key-aliases", h.putClientKeyAlias)
 				v1.Delete("/management/client-key-aliases/{fingerprint}", h.deleteClientKeyAlias)
+				v1.Get("/management/client-key-policies", h.listClientKeyPolicies)
+				v1.Put("/management/client-key-policies", h.putClientKeyPolicy)
+				v1.Delete("/management/client-key-policies/{fingerprint}", h.deleteClientKeyPolicy)
+				v1.Put("/management/acl-exclusive", h.putACLExclusiveTarget)
+				v1.Get("/management/acl-targets", h.listACLTargets)
 				v1.Get("/management/client-key-usage", h.clientKeyUsage)
 				v1.Get("/management/providers", h.listManagementProviders)
 				v1.Get("/management/providers/balances", h.listProviderBalances)

@@ -105,6 +105,9 @@ func (h *Handler) RunClientKeyAliasSync(ctx context.Context) error {
 		if err := h.SyncClientKeyAliasesToPlugin(ctx); err != nil && ctx.Err() == nil && h.logger != nil {
 			h.logger.Warn("client key alias sync to plugin failed", "error", err)
 		}
+		if err := h.SyncClientKeyPoliciesToPlugin(ctx); err != nil && ctx.Err() == nil && h.logger != nil {
+			h.logger.Warn("client key policy sync to plugin failed", "error", err)
+		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -123,6 +126,12 @@ func (h *Handler) syncClientKeyAliasesAfterMutation(ctx context.Context) {
 	if err := h.SyncClientKeyAliasesToPlugin(syncCtx); err != nil {
 		if h.logger != nil {
 			h.logger.Warn("immediate client key alias sync failed; scheduling retry", "error", err)
+		}
+		h.WakeClientKeyAliasSync()
+	}
+	if err := h.SyncClientKeyPoliciesToPlugin(syncCtx); err != nil {
+		if h.logger != nil {
+			h.logger.Warn("immediate client key policy sync failed; scheduling retry", "error", err)
 		}
 		h.WakeClientKeyAliasSync()
 	}

@@ -2004,6 +2004,118 @@
         }
       }
     },
+    "/v1/management/acl-exclusive": {
+      "put": {
+        "security": [
+          {
+            "CookieAuth": []
+          }
+        ],
+        "description": "Reserve a specific upstream credential (auth_index) or provider exclusively for the listed client key fingerprints, or clear the lock when the list is empty.",
+        "consumes": [
+          "application/json"
+        ],
+        "produces": [
+          "application/json"
+        ],
+        "tags": [
+          "ClientKeys"
+        ],
+        "summary": "Set or clear an exclusive ACL lock",
+        "parameters": [
+          {
+            "description": "Exclusive target lock payload",
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/api.aclExclusivePutRequest"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "schema": {
+              "$ref": "#/definitions/api.ACLExclusivePutResponseDTO"
+            }
+          },
+          "400": {
+            "description": "Bad Request",
+            "schema": {
+              "$ref": "#/definitions/api.ErrorResponseDTO"
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "schema": {
+              "$ref": "#/definitions/api.ErrorResponseDTO"
+            }
+          },
+          "409": {
+            "description": "Conflict",
+            "schema": {
+              "$ref": "#/definitions/api.ErrorResponseDTO"
+            }
+          },
+          "413": {
+            "description": "Request Entity Too Large",
+            "schema": {
+              "$ref": "#/definitions/api.ErrorResponseDTO"
+            }
+          },
+          "500": {
+            "description": "Internal Server Error",
+            "schema": {
+              "$ref": "#/definitions/api.ErrorResponseDTO"
+            }
+          },
+          "503": {
+            "description": "Service Unavailable",
+            "schema": {
+              "$ref": "#/definitions/api.ErrorResponseDTO"
+            }
+          }
+        }
+      }
+    },
+    "/v1/management/acl-targets": {
+      "get": {
+        "security": [
+          {
+            "CookieAuth": []
+          }
+        ],
+        "description": "Return a secret-free tree of OAuth accounts, API-key channels (down to individual masked API keys), and routable models for client key access policy configuration.",
+        "produces": [
+          "application/json"
+        ],
+        "tags": [
+          "ClientKeys"
+        ],
+        "summary": "List upstream credentials and models available for ACL targeting",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "schema": {
+              "$ref": "#/definitions/api.ACLTargetsResponseDTO"
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "schema": {
+              "$ref": "#/definitions/api.ErrorResponseDTO"
+            }
+          },
+          "502": {
+            "description": "Bad Gateway",
+            "schema": {
+              "$ref": "#/definitions/api.ErrorResponseDTO"
+            }
+          }
+        }
+      }
+    },
     "/v1/management/api-keys": {
       "get": {
         "security": [
@@ -4008,6 +4120,180 @@
           },
           "409": {
             "description": "Conflict",
+            "schema": {
+              "$ref": "#/definitions/api.ErrorResponseDTO"
+            }
+          },
+          "500": {
+            "description": "Internal Server Error",
+            "schema": {
+              "$ref": "#/definitions/api.ErrorResponseDTO"
+            }
+          },
+          "503": {
+            "description": "Service Unavailable",
+            "schema": {
+              "$ref": "#/definitions/api.ErrorResponseDTO"
+            }
+          }
+        }
+      }
+    },
+    "/v1/management/client-key-policies": {
+      "get": {
+        "security": [
+          {
+            "CookieAuth": []
+          }
+        ],
+        "description": "Return all persisted fine-grained client API key access policies and exclusive credential locks.",
+        "produces": [
+          "application/json"
+        ],
+        "tags": [
+          "ClientKeys"
+        ],
+        "summary": "List client key ACL policies",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "schema": {
+              "$ref": "#/definitions/api.ClientKeyPoliciesResponseDTO"
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "schema": {
+              "$ref": "#/definitions/api.ErrorResponseDTO"
+            }
+          },
+          "500": {
+            "description": "Internal Server Error",
+            "schema": {
+              "$ref": "#/definitions/api.ErrorResponseDTO"
+            }
+          },
+          "503": {
+            "description": "Service Unavailable",
+            "schema": {
+              "$ref": "#/definitions/api.ErrorResponseDTO"
+            }
+          }
+        }
+      },
+      "put": {
+        "security": [
+          {
+            "CookieAuth": []
+          }
+        ],
+        "description": "Persist or clear fine-grained model and upstream credential access rules for a client key fingerprint, optionally updating its exclusive credential locks atomically.",
+        "consumes": [
+          "application/json"
+        ],
+        "produces": [
+          "application/json"
+        ],
+        "tags": [
+          "ClientKeys"
+        ],
+        "summary": "Set or clear a client key ACL policy",
+        "parameters": [
+          {
+            "description": "Client key ACL policy payload",
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/api.clientKeyPolicyPutRequest"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "schema": {
+              "$ref": "#/definitions/api.ClientKeyPolicyPutResponseDTO"
+            }
+          },
+          "400": {
+            "description": "Bad Request",
+            "schema": {
+              "$ref": "#/definitions/api.ErrorResponseDTO"
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "schema": {
+              "$ref": "#/definitions/api.ErrorResponseDTO"
+            }
+          },
+          "409": {
+            "description": "Conflict",
+            "schema": {
+              "$ref": "#/definitions/api.ClientKeyPolicyConflictResponseDTO"
+            }
+          },
+          "413": {
+            "description": "Request Entity Too Large",
+            "schema": {
+              "$ref": "#/definitions/api.ErrorResponseDTO"
+            }
+          },
+          "500": {
+            "description": "Internal Server Error",
+            "schema": {
+              "$ref": "#/definitions/api.ErrorResponseDTO"
+            }
+          },
+          "503": {
+            "description": "Service Unavailable",
+            "schema": {
+              "$ref": "#/definitions/api.ErrorResponseDTO"
+            }
+          }
+        }
+      }
+    },
+    "/v1/management/client-key-policies/{fingerprint}": {
+      "delete": {
+        "security": [
+          {
+            "CookieAuth": []
+          }
+        ],
+        "description": "Clear the fine-grained access policy for a client key fingerprint and remove it from any exclusive credential locks.",
+        "produces": [
+          "application/json"
+        ],
+        "tags": [
+          "ClientKeys"
+        ],
+        "summary": "Delete a client key ACL policy",
+        "parameters": [
+          {
+            "type": "string",
+            "description": "Usage key fingerprint",
+            "name": "fingerprint",
+            "in": "path",
+            "required": true
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "schema": {
+              "$ref": "#/definitions/api.StatusOKResponseDTO"
+            }
+          },
+          "400": {
+            "description": "Bad Request",
+            "schema": {
+              "$ref": "#/definitions/api.ErrorResponseDTO"
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
             "schema": {
               "$ref": "#/definitions/api.ErrorResponseDTO"
             }
@@ -15533,6 +15819,150 @@
         }
       }
     },
+    "api.ACLExclusivePutResponseDTO": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "type": "string"
+        },
+        "target": {
+          "$ref": "#/definitions/api.ACLExclusiveTargetDTO"
+        }
+      }
+    },
+    "api.ACLExclusiveTargetDTO": {
+      "type": "object",
+      "properties": {
+        "allowed_key_fingerprints": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "created_at_ms": {
+          "type": "integer"
+        },
+        "target_id": {
+          "type": "string"
+        },
+        "target_kind": {
+          "type": "string"
+        },
+        "updated_at_ms": {
+          "type": "integer"
+        },
+        "version": {
+          "type": "integer"
+        }
+      }
+    },
+    "api.ACLTargetChannelDTO": {
+      "type": "object",
+      "properties": {
+        "category": {
+          "type": "string"
+        },
+        "credentials": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/api.ACLTargetCredentialDTO"
+          }
+        },
+        "disabled": {
+          "type": "boolean"
+        },
+        "endpoint_host": {
+          "type": "string"
+        },
+        "family": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "models": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "name": {
+          "type": "string"
+        },
+        "protocol": {
+          "type": "string"
+        }
+      }
+    },
+    "api.ACLTargetCredentialDTO": {
+      "type": "object",
+      "properties": {
+        "auth_index": {
+          "type": "string"
+        },
+        "disabled": {
+          "type": "boolean"
+        },
+        "label": {
+          "type": "string"
+        },
+        "models": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "provider": {
+          "type": "string"
+        },
+        "proxy_configured": {
+          "type": "boolean"
+        },
+        "status": {
+          "type": "string"
+        },
+        "sub_label": {
+          "type": "string"
+        },
+        "weight": {
+          "type": "integer"
+        }
+      }
+    },
+    "api.ACLTargetModelDTO": {
+      "type": "object",
+      "properties": {
+        "channels": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "id": {
+          "type": "string"
+        }
+      }
+    },
+    "api.ACLTargetsResponseDTO": {
+      "type": "object",
+      "properties": {
+        "channels": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/api.ACLTargetChannelDTO"
+          }
+        },
+        "models": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/api.ACLTargetModelDTO"
+          }
+        },
+        "plugin_available": {
+          "type": "boolean"
+        }
+      }
+    },
     "api.AgentDataRowsRequestDTO": {
       "type": "object",
       "properties": {
@@ -16109,6 +16539,113 @@
           "additionalProperties": {
             "$ref": "#/definitions/api.ClientKeyAliasDTO"
           }
+        }
+      }
+    },
+    "api.ClientKeyPoliciesResponseDTO": {
+      "type": "object",
+      "properties": {
+        "exclusive_targets": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/api.ACLExclusiveTargetDTO"
+          }
+        },
+        "plugin_available": {
+          "type": "boolean"
+        },
+        "policies": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/definitions/api.ClientKeyPolicyDTO"
+          }
+        }
+      }
+    },
+    "api.ClientKeyPolicyConflictResponseDTO": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "detail": {
+          "type": "string"
+        },
+        "error": {
+          "type": "string"
+        },
+        "policy": {
+          "$ref": "#/definitions/api.ClientKeyPolicyDTO"
+        }
+      }
+    },
+    "api.ClientKeyPolicyDTO": {
+      "type": "object",
+      "properties": {
+        "allow_auth_indexes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "allow_models": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "allow_providers": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "created_at_ms": {
+          "type": "integer"
+        },
+        "deny_auth_indexes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "deny_models": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "deny_providers": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "key_fingerprint": {
+          "type": "string"
+        },
+        "updated_at_ms": {
+          "type": "integer"
+        },
+        "version": {
+          "type": "integer"
+        }
+      }
+    },
+    "api.ClientKeyPolicyPutResponseDTO": {
+      "type": "object",
+      "properties": {
+        "exclusive_targets": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/api.ACLExclusiveTargetDTO"
+          }
+        },
+        "policy": {
+          "$ref": "#/definitions/api.ClientKeyPolicyDTO"
+        },
+        "status": {
+          "type": "string"
         }
       }
     },
@@ -21881,6 +22418,26 @@
         }
       }
     },
+    "api.aclExclusivePutRequest": {
+      "type": "object",
+      "properties": {
+        "allowed_key_fingerprints": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "target_id": {
+          "type": "string"
+        },
+        "target_kind": {
+          "type": "string"
+        },
+        "version": {
+          "type": "integer"
+        }
+      }
+    },
     "api.agentConversationDTO": {
       "type": "object",
       "properties": {
@@ -22095,6 +22652,59 @@
       "properties": {
         "alias": {
           "type": "string"
+        },
+        "key_fingerprint": {
+          "type": "string"
+        },
+        "version": {
+          "type": "integer"
+        }
+      }
+    },
+    "api.clientKeyPolicyPutRequest": {
+      "type": "object",
+      "properties": {
+        "allow_auth_indexes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "allow_models": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "allow_providers": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "deny_auth_indexes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "deny_models": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "deny_providers": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "exclusive_auth_indexes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         },
         "key_fingerprint": {
           "type": "string"

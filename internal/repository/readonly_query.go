@@ -49,6 +49,8 @@ var QUERY_READABLE_TABLES = map[string][]string{
 	"credential_warmup_runs":        nil,
 	"audit_events":                  nil,
 	"client_key_aliases":            nil,
+	"client_key_policies":           nil,
+	"acl_exclusive_targets":         nil,
 	"credential_display_names":      nil,
 	"archived_credentials":          {"key_fingerprint"},
 	"archived_providers":            nil,

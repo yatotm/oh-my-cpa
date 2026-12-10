@@ -2,7 +2,7 @@ import { useTimeZone } from '../../../shared/utils/TimeZoneProvider';
 import React from 'react';
 import { Button } from '@/shared/components/ui/button';
 import type { ColumnsType } from '@/shared/components/common/DataTable';
-import { DeleteOutlined, EditOutlined, EyeInvisibleOutlined, EyeOutlined, HistoryOutlined, KeyOutlined } from '../../../shared/components/icons';
+import { DeleteOutlined, EditOutlined, EyeInvisibleOutlined, EyeOutlined, HistoryOutlined, KeyOutlined, SafetyCertificateOutlined } from '../../../shared/components/icons';
 import { useT } from '../../../shared/i18n';
 import { maskKeyText } from '../../../shared/utils/maskKey';
 import { formatTimeAgo } from '../../../shared/utils/format';
@@ -21,7 +21,9 @@ import { useIsPhoneViewport } from '../../../shared/hooks/useIsPhoneViewport';
 import { Tooltip } from '../../../shared/components/common/Tooltip';
 import { successRateTone } from '../../../shared/types/usageEventMetrics';
 import { cn } from '@/shared/lib/utils';
+import type { ACLExclusiveTarget, ClientKeyPolicy } from '../../../shared/types/providers';
 import type { ApiKeyRecord } from './keyOverview';
+import { summarizeKeyPolicy } from './keyPolicyLogic';
 import styles from './ApiKeysList.module.css';
 
 export type { ApiKeyRecord } from './keyOverview';
@@ -45,6 +47,10 @@ export interface ApiKeysListProps {
   isReadOnly?: boolean;
   /** Opens the row's editor: one panel for its name and its secret. */
   onEdit: (index: number) => void;
+  /** Opens the row's fine-grained model and upstream credential ACL drawer. */
+  onManageAccess?: (record: ApiKeyRecord) => void;
+  policiesByFingerprint?: Readonly<Record<string, ClientKeyPolicy>>;
+  exclusives?: readonly ACLExclusiveTarget[];
   onDelete: (record: ApiKeyRecord) => void;
   onViewRequests: (record: ApiKeyRecord) => void;
 }
@@ -66,6 +72,9 @@ export const ApiKeysList: React.FC<ApiKeysListProps> = ({
   isBusy = false,
   isReadOnly = false,
   onEdit,
+  onManageAccess,
+  policiesByFingerprint,
+  exclusives,
   onDelete,
   onViewRequests,
 }) => {
@@ -176,9 +185,34 @@ export const ApiKeysList: React.FC<ApiKeysListProps> = ({
     );
   };
 
-  // Three glyphs, in the provider list's order with a look in front: look, edit, remove. Looking at a key is
-  // following its traffic, which needs the fingerprint stored traffic carries; without one the
-  // action is disabled and says why, because that absence is worth seeing.
+  const accessCell = (record: ApiKeyRecord) => {
+    const fp = record.usageFingerprint;
+    const summary = summarizeKeyPolicy(fp ? policiesByFingerprint?.[fp] : undefined, exclusives, fp);
+    const parts: string[] = [];
+    if (summary.allowModelsCount > 0) parts.push(t('keys.access_allow_models', { n: summary.allowModelsCount }));
+    if (summary.denyModelsCount > 0) parts.push(t('keys.access_deny_models', { n: summary.denyModelsCount }));
+    if (summary.allowCredsCount > 0) parts.push(t('keys.access_allow_creds', { n: summary.allowCredsCount }));
+    if (summary.denyCredsCount > 0) parts.push(t('keys.access_deny_creds', { n: summary.denyCredsCount }));
+    if (summary.exclusiveOwnedCount > 0) parts.push(t('keys.access_exclusive_creds', { n: summary.exclusiveOwnedCount }));
+    const label = summary.isRestricted ? parts.join(', ') : t('keys.access_all');
+    const canConfigure = Boolean(fp && onManageAccess && !isReadOnly);
+
+    return (
+      <Tooltip title={canConfigure ? t('keys.acl_manage_access') : undefined}>
+        <button
+          type="button"
+          className={cn(styles['access-btn'], summary.isRestricted && styles['access-btn-restricted'])}
+          disabled={!canConfigure}
+          onClick={() => canConfigure && onManageAccess?.(record)}
+          aria-label={`${t('keys.acl_manage_access')}: ${nameOf(record)} (${label})`}
+        >
+          <span>{label}</span>
+        </button>
+      </Tooltip>
+    );
+  };
+
+  // Actions: look, access policy, edit, remove.
   const renderActions = (record: ApiKeyRecord) => (
     <div className="row-actions">
       <Tooltip title={record.usageFingerprint ? t('keys.view_requests') : t('keys.not_linked')}>
@@ -191,6 +225,18 @@ export const ApiKeysList: React.FC<ApiKeysListProps> = ({
           aria-label={`${t('keys.view_requests')}: ${nameOf(record)}`}
         />
       </Tooltip>
+      {onManageAccess && (
+        <Tooltip title={isReadOnly ? t('demo.blocked') : !record.usageFingerprint ? t('keys.not_linked') : t('keys.acl_manage_access')}>
+          <Button
+            size="sm"
+            variant="ghost" className="row-action-btn"
+            icon={<SafetyCertificateOutlined />}
+            disabled={isReadOnly || !record.usageFingerprint}
+            onClick={() => onManageAccess(record)}
+            aria-label={`${t('keys.acl_manage_access')}: ${nameOf(record)}`}
+          />
+        </Tooltip>
+      )}
       <Tooltip title={isReadOnly ? t('demo.blocked') : t('cfg.api_keys_edit')}>
         <Button
           size="sm"
@@ -243,7 +289,10 @@ export const ApiKeysList: React.FC<ApiKeysListProps> = ({
           {nameCell(record)}
           {renderActions(record)}
         </div>
-        <div className={styles['phone-card-state']}>{statusCell(record)}</div>
+        <div className={styles['phone-card-state']}>
+          {statusCell(record)}
+          {accessCell(record)}
+        </div>
         {traffic && (
           <div className={styles['reading']}>
             <span className={styles['reading-name']}>{t('pro.window_24h')}</span>
@@ -290,6 +339,12 @@ export const ApiKeysList: React.FC<ApiKeysListProps> = ({
       render: (_: unknown, record: ApiKeyRecord) => statusCell(record),
     },
     {
+      title: t('keys.col_access'),
+      key: 'access',
+      width: 184,
+      render: (_: unknown, record: ApiKeyRecord) => accessCell(record),
+    },
+    {
       title: t('pro.col_traffic'),
       key: 'traffic',
       width: 168,
@@ -312,7 +367,7 @@ export const ApiKeysList: React.FC<ApiKeysListProps> = ({
     {
       title: t('keys.col_actions'),
       key: 'actions',
-      width: 120,
+      width: 152,
       align: 'right' as const,
       render: (_: unknown, record: ApiKeyRecord) => renderActions(record),
     },

@@ -15,8 +15,10 @@ import { useOptimisticClientKeyMutation } from '../../shared/hooks/useConfigMuta
 import { invalidateQueriesSilently } from '../../shared/utils/progressSources';
 import { useT } from '../../shared/i18n';
 import { ApiKeysList } from './components/ApiKeysList';
+import { KeyAccessPolicyDrawer } from './components/KeyAccessPolicyDrawer';
 import { buildKeyRecords, summarizeKeys, type ApiKeyRecord, type KeyUseFilter } from './components/keyOverview';
-import type { ClientAPIKeyItem, ClientKeyUsageItem } from '../../shared/types/providers';
+import type { ClientAPIKeyItem, ClientKeyPolicyPutPayload, ClientKeyUsageItem } from '../../shared/types/providers';
+import { maskKeyText } from '../../shared/utils/maskKey';
 import { PageHeader } from '../../shared/components/common/PageHeader';
 import { useIsPhoneViewport } from '../../shared/hooks/useIsPhoneViewport';
 import { SecretInput } from '../../shared/components/common/SecretInput';
@@ -113,6 +115,12 @@ export const ApiKeysPage: React.FC = () => {
     staleTime: 60_000,
   });
 
+  const policiesQuery = useQuery({
+    queryKey: QUERY_KEYS.clientKeyPolicies,
+    queryFn: () => api.getClientKeyPolicies(),
+    staleTime: 30_000,
+  });
+
   const [searchQuery, setSearchQuery] = React.useState('');
   const [useFilter, setUseFilter] = React.useState<KeyUseFilter>('all');
   const [editor, setEditor] = React.useState<EditorState>(CLOSED_EDITOR);
@@ -120,6 +128,8 @@ export const ApiKeysPage: React.FC = () => {
   const [aliasInput, setAliasInput] = React.useState('');
   const [isKeyVisible, setIsKeyVisible] = React.useState(false);
   const [isSavingEditor, setIsSavingEditor] = React.useState(false);
+  const [policyTarget, setPolicyTarget] = React.useState<{ fingerprint: string; label: string } | null>(null);
+  const [isSavingPolicy, setIsSavingPolicy] = React.useState(false);
 
   const currentApiKeys: string[] = React.useMemo(
     () => (keysQuery.data?.keys ?? []).map((item) => item.key),
@@ -388,6 +398,66 @@ export const ApiKeysPage: React.FC = () => {
     [navigate],
   );
 
+  const openPolicyEditor = React.useCallback((record: ApiKeyRecord) => {
+    if (!record.usageFingerprint) return;
+    setPolicyTarget({
+      fingerprint: record.usageFingerprint,
+      label: record.alias || maskKeyText(record.key),
+    });
+  }, []);
+
+  const handleSavePolicy = React.useCallback(
+    async (payload: ClientKeyPolicyPutPayload) => {
+      setIsSavingPolicy(true);
+      try {
+        await api.setClientKeyPolicy(payload);
+        await invalidateQueriesSilently(queryClient, { queryKey: QUERY_KEYS.clientKeyPolicies });
+        toast.success(t('keys.acl_saved'));
+        setPolicyTarget(null);
+      } catch (error) {
+        if (
+          error instanceof ApiError &&
+          (error.status === 409 || (error.data as Record<string, unknown>)?.code === 'policy_version_conflict')
+        ) {
+          toast.warning(t('keys.acl_conflict'));
+          await invalidateQueriesSilently(queryClient, { queryKey: QUERY_KEYS.clientKeyPolicies });
+          return;
+        }
+        toast.error(describeError(error) || t('keys.acl_save_failed'));
+      } finally {
+        setIsSavingPolicy(false);
+      }
+    },
+    [queryClient, toast, t],
+  );
+
+  const handleResetPolicy = React.useCallback(
+    async (fingerprint: string) => {
+      setIsSavingPolicy(true);
+      try {
+        await api.deleteClientKeyPolicy(fingerprint);
+        await invalidateQueriesSilently(queryClient, { queryKey: QUERY_KEYS.clientKeyPolicies });
+        toast.success(t('keys.acl_cleared'));
+        setPolicyTarget(null);
+      } catch (error) {
+        toast.error(describeError(error) || t('keys.acl_save_failed'));
+      } finally {
+        setIsSavingPolicy(false);
+      }
+    },
+    [queryClient, toast, t],
+  );
+
+  const keyNameByFingerprint = React.useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const item of keysQuery.data?.keys ?? []) {
+      if (item.usage_fingerprint) {
+        map[item.usage_fingerprint] = item.alias || maskKeyText(item.key);
+      }
+    }
+    return map;
+  }, [keysQuery.data]);
+
   const usageByFingerprint = React.useMemo(() => {
     const indexed: Record<string, ClientKeyUsageItem> = {};
     for (const entry of usageQuery.data?.usage ?? []) indexed[entry.key_fingerprint] = entry;
@@ -534,8 +604,25 @@ export const ApiKeysPage: React.FC = () => {
         isBusy={false}
         isReadOnly={false}
         onEdit={openKeyEditor}
+        onManageAccess={openPolicyEditor}
+        policiesByFingerprint={policiesQuery.data?.policies}
+        exclusives={policiesQuery.data?.exclusive_targets}
         onDelete={(record) => void handleDeleteRecord(record)}
         onViewRequests={viewRequestsFor}
+      />
+
+      <KeyAccessPolicyDrawer
+        open={Boolean(policyTarget)}
+        keyLabel={policyTarget?.label ?? ''}
+        keyFingerprint={policyTarget?.fingerprint ?? ''}
+        policy={policyTarget ? policiesQuery.data?.policies?.[policyTarget.fingerprint] : undefined}
+        exclusives={policiesQuery.data?.exclusive_targets ?? []}
+        pluginAvailable={policiesQuery.data?.plugin_available ?? false}
+        keyNameByFingerprint={keyNameByFingerprint}
+        isSaving={isSavingPolicy}
+        onClose={() => setPolicyTarget(null)}
+        onSave={handleSavePolicy}
+        onReset={handleResetPolicy}
       />
 
       {/* One editor for both of a key's editable parts: the secret CPA authenticates it with,

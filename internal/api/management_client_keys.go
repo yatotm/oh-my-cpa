@@ -423,6 +423,9 @@ func (h *Handler) updateClientAPIKey(writer http.ResponseWriter, request *http.R
 			return
 		}
 		h.invalidateClientKeyCatalog()
+		if oldUsageFP, fpErr := h.repo.UsageClientKeyFingerprint(strings.TrimSpace(expectedKey)); fpErr == nil && oldUsageFP != "" && usageFingerprint != "" && oldUsageFP != usageFingerprint {
+			_ = h.repo.MigrateClientKeyPolicyFingerprint(request.Context(), defaultInstanceID(), oldUsageFP, usageFingerprint)
+		}
 		h.syncClientKeyAliasesAfterMutation(request.Context())
 		setStateVersionHeader(writer, version)
 		writeJSON(writer, http.StatusOK, ClientAPIKeyMutationResponseDTO{
@@ -474,6 +477,9 @@ func (h *Handler) updateClientAPIKey(writer http.ResponseWriter, request *http.R
 	}
 	h.invalidateClientKeyCatalog()
 	_ = h.recordAudit(request, "api_key.update", "client_api_key", targetLabel, "success", nil)
+	if oldUsageFP, fpErr := h.repo.UsageClientKeyFingerprint(strings.TrimSpace(currentKeys[index])); fpErr == nil && oldUsageFP != "" && usageFingerprint != "" && oldUsageFP != usageFingerprint {
+		_ = h.repo.MigrateClientKeyPolicyFingerprint(request.Context(), defaultInstanceID(), oldUsageFP, usageFingerprint)
+	}
 	h.syncClientKeyAliasesAfterMutation(request.Context())
 	writeJSON(writer, http.StatusOK, ClientAPIKeyMutationResponseDTO{
 		Status:           "ok",
@@ -573,6 +579,9 @@ func (h *Handler) deleteClientAPIKey(writer http.ResponseWriter, request *http.R
 			return
 		}
 		h.invalidateClientKeyCatalog()
+		if deletedUsageFP, fpErr := h.repo.UsageClientKeyFingerprint(strings.TrimSpace(expectedKey)); fpErr == nil && deletedUsageFP != "" {
+			_ = h.repo.DeleteClientKeyPolicy(request.Context(), defaultInstanceID(), deletedUsageFP)
+		}
 		h.syncClientKeyAliasesAfterMutation(request.Context())
 		setStateVersionHeader(writer, version)
 		writeJSON(writer, http.StatusOK, ClientAPIKeyDeleteResponseDTO{
@@ -616,6 +625,9 @@ func (h *Handler) deleteClientAPIKey(writer http.ResponseWriter, request *http.R
 	}
 
 	_ = h.recordAudit(request, "api_key.delete", "client_api_key", fmt.Sprintf("index:%d", index), "success", nil)
+	if fingerprint != "" {
+		_ = h.repo.DeleteClientKeyPolicy(request.Context(), defaultInstanceID(), fingerprint)
+	}
 	h.syncClientKeyAliasesAfterMutation(request.Context())
 
 	writeJSON(writer, http.StatusOK, ClientAPIKeyDeleteResponseDTO{

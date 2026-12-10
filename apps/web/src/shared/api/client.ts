@@ -70,7 +70,18 @@ import {
   ConfigSourceResponse,
   ConfigSourceSaveResponse,
 } from '../types/configManagement';
-import { ClientAPIKeyItem, ClientKeyUsageItem, ProviderErrorRule, ProviderItem, SaveProviderPayload } from '../types/providers';
+import {
+  ACLExclusiveTarget,
+  ACLTargetsResponse,
+  ClientAPIKeyItem,
+  ClientKeyPoliciesResponse,
+  ClientKeyPolicy,
+  ClientKeyPolicyPutPayload,
+  ClientKeyUsageItem,
+  ProviderErrorRule,
+  ProviderItem,
+  SaveProviderPayload,
+} from '../types/providers';
 import { GatewayModelItem } from '../types/gatewayModels';
 import { OAuthProviderItem, StartOAuthResponse, OAuthStatusResponse, OAuthCallbackResponse, OAuthCancelResponse, SIWCBindingStart, SIWCBindingStatus } from '../types/oauth';
 import { QuotaOverviewResponse, CredentialQuotaDetailResponse, QuotaItem, QuotaCapacityHistory, QuotaSubscriptionCycleHistory } from '../types/quota';
@@ -926,6 +937,30 @@ export const api = {
       '/management/client-key-aliases',
       { method: 'PUT', body: JSON.stringify({ key_fingerprint: keyFingerprint, alias, version }) },
     );
+  },
+
+  async getClientKeyPolicies(): Promise<ClientKeyPoliciesResponse> {
+    return request<ClientKeyPoliciesResponse>('/management/client-key-policies', { method: 'GET' });
+  },
+
+  async setClientKeyPolicy(
+    payload: ClientKeyPolicyPutPayload,
+  ): Promise<{ status: string; policy: ClientKeyPolicy; exclusive_targets: ACLExclusiveTarget[] }> {
+    return request<{ status: string; policy: ClientKeyPolicy; exclusive_targets: ACLExclusiveTarget[] }>(
+      '/management/client-key-policies',
+      { method: 'PUT', body: JSON.stringify(payload) },
+    );
+  },
+
+  async deleteClientKeyPolicy(keyFingerprint: string): Promise<{ status: string }> {
+    return request<{ status: string }>(
+      `/management/client-key-policies/${encodeURIComponent(keyFingerprint)}`,
+      { method: 'DELETE' },
+    );
+  },
+
+  async getACLTargets(): Promise<ACLTargetsResponse> {
+    return request<ACLTargetsResponse>('/management/acl-targets', { method: 'GET' });
   },
 
   /**
