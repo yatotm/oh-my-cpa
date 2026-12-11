@@ -168,6 +168,19 @@ func newProviderWriteErrorWithCode(status int, message, code string) error {
 	return &providerWriteError{status: status, message: message, code: code}
 }
 
+var providerStateScopes = []string{
+	"management-providers",
+	"management-providers-sanitized",
+	"management-routing",
+	"management-config",
+	stateScopeIdentityDirectory,
+}
+
+func isProviderStaleIdentityError(err error) bool {
+	var writeErr *providerWriteError
+	return errors.As(err, &writeErr) && writeErr.code == providerStaleIdentityCode
+}
+
 // providerPartialCommitError marks the narrow window where CPA has accepted a
 // provider write but the console's local overlay could not be persisted.
 type providerPartialCommitError struct {
@@ -265,6 +278,9 @@ func gatedProviderListWrite[T any](
 
 	if check, ok := ctx.Value(providerPreconditionKey{}).(func(context.Context) error); ok {
 		if err := check(ctx); err != nil {
+			if isProviderStaleIdentityError(err) {
+				h.invalidateCoordinator(providerStateScopes...)
+			}
 			return err
 		}
 	}
@@ -273,9 +289,15 @@ func gatedProviderListWrite[T any](
 		return err
 	}
 	if err := mutate(&list); err != nil {
+		if isProviderStaleIdentityError(err) {
+			h.invalidateCoordinator(providerStateScopes...)
+		}
 		return err
 	}
 	if err := update(ctx, list); err != nil {
+		if isProviderStaleIdentityError(err) {
+			h.invalidateCoordinator(providerStateScopes...)
+		}
 		return err
 	}
 	// The credential lists have changed, so the masks the request list resolves from
@@ -288,11 +310,11 @@ func gatedProviderListWrite[T any](
 		err := afterUpdate(overlayCtx, list)
 		cancel()
 		if err != nil {
-			h.invalidateCoordinator("management-providers", "management-providers-sanitized", "management-routing", "management-config", stateScopeIdentityDirectory)
+			h.invalidateCoordinator(providerStateScopes...)
 			return &providerPartialCommitError{err: err}
 		}
 	}
-	h.invalidateCoordinator("management-providers", "management-providers-sanitized", "management-routing", "management-config", stateScopeIdentityDirectory)
+	h.invalidateCoordinator(providerStateScopes...)
 	// Refresh and archive the updated provider list (including any regenerated runtime
 	// auth_indexes and new custom names/icons) immediately so subsequent reads do not race.
 	if client, clientErr := h.capabilityClient(ctx); clientErr == nil {

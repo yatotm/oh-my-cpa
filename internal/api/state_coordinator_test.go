@@ -2124,3 +2124,387 @@ func TestStateCoordinatorRefreshDoesNotBlockConcurrentWriteGate(t *testing.T) {
 		}
 	})
 }
+
+func TestStateCoordinatorRuntimeReloadWatchKeepsFastWatchUntilUnindexedSettled(t *testing.T) {
+	w := newRuntimeReloadWatch()
+	w.seedInitial(projectedConfigState{
+		Revision:        "rev-1",
+		StoredETag:      `"etag-1"`,
+		RuntimeRevision: "rt-1",
+		ConfigFamilies: map[management.ConfigKeyFamily][]management.ConfigAPIKey{
+			management.ConfigFamilyClaude: {
+				{APIKey: "k1", AuthIndex: "idx-1"},
+			},
+		},
+	}, 1)
+
+	// Stored config changes while RuntimeRevision has not yet advanced and the newly added
+	// enabled key has no auth-index yet -> arms fast watch.
+	pFileChanged := extractStateRefreshProbe(projectedConfigState{
+		Revision:        "rev-2",
+		StoredETag:      `"etag-2"`,
+		RuntimeRevision: "rt-1",
+		ConfigFamilies: map[management.ConfigKeyFamily][]management.ConfigAPIKey{
+			management.ConfigFamilyClaude: {
+				{APIKey: "k1", AuthIndex: "idx-1"},
+				{APIKey: "k2", AuthIndex: ""},
+			},
+		},
+	})
+	if mode := w.nextCheckMode(pFileChanged); mode != runtimeCheckModeFastWatch {
+		t.Fatalf("file change with unindexed key mode = %v, want FastWatch", mode)
+	}
+	w.recordUnchanged(pFileChanged, runtimeCheckModeFastWatch)
+
+	// RuntimeRevision advances while k2 is still waiting for CPA's async auth-index synthesis
+	// -> fast watch must stay armed rather than disarming prematurely.
+	pRuntimeUpdatedStillUnindexed := extractStateRefreshProbe(projectedConfigState{
+		Revision:        "rev-2",
+		StoredETag:      `"etag-2"`,
+		RuntimeRevision: "rt-2",
+		ConfigFamilies: map[management.ConfigKeyFamily][]management.ConfigAPIKey{
+			management.ConfigFamilyClaude: {
+				{APIKey: "k1", AuthIndex: "idx-1"},
+				{APIKey: "k2", AuthIndex: ""},
+			},
+		},
+	})
+	if mode := w.nextCheckMode(pRuntimeUpdatedStillUnindexed); mode != runtimeCheckModeFastWatch {
+		t.Fatalf("runtime advance with unindexed key still pending mode = %v, want FastWatch", mode)
+	}
+	w.recordUnchanged(pRuntimeUpdatedStillUnindexed, runtimeCheckModeFastWatch)
+
+	// Once k2 receives its auth-index, authIndexFingerprint advances with no unindexed enabled
+	// credentials left -> fast watch disarms immediately back to ETagOnly.
+	pSettled := extractStateRefreshProbe(projectedConfigState{
+		Revision:        "rev-2",
+		StoredETag:      `"etag-2"`,
+		RuntimeRevision: "rt-2",
+		ConfigFamilies: map[management.ConfigKeyFamily][]management.ConfigAPIKey{
+			management.ConfigFamilyClaude: {
+				{APIKey: "k1", AuthIndex: "idx-1"},
+				{APIKey: "k2", AuthIndex: "idx-2"},
+			},
+		},
+	})
+	if mode := w.nextCheckMode(pSettled); mode != runtimeCheckModeETagOnly {
+		t.Fatalf("settled auth-index mode = %v, want ETagOnly", mode)
+	}
+}
+
+func TestStateCoordinatorDelayedAuthIndexSynthesisWithUnchangedRuntimeConfig(t *testing.T) {
+	t.Setenv(envStateConditionalRefresh, "true")
+
+	var (
+		mu             sync.Mutex
+		yamlDoc        = "debug: false\nclaude-api-key:\n  - api-key: k1\n"
+		runtimeConfig  = `{"runtime-generation":1}`
+		claudeEntries  = `[{"api-key":"k1","auth-index":"idx-1","base-url":"https://api.anthropic.com"}]`
+		openAIEntries  = `[{"name":"compat","base-url":"https://relay.test/v1","disabled":false,"api-key-entries":[{"api-key":"o1","auth-index":"o-idx-1"}]}]`
+		configYAMLReqs atomic.Int64
+		configVerReqs  atomic.Int64
+		runtimeCfgReqs atomic.Int64
+		claudeKeyReqs  atomic.Int64
+		counting       atomic.Bool
+	)
+
+	cpaServer := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.Header.Get("Authorization") != "Bearer management-secret-value" {
+			writer.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		mu.Lock()
+		doc := yamlDoc
+		rtCfg := runtimeConfig
+		claudeJSON := claudeEntries
+		openAIJSON := openAIEntries
+		mu.Unlock()
+
+		sum := sha256.Sum256([]byte(doc))
+		etag := `"` + hex.EncodeToString(sum[:]) + `"`
+		isCounting := counting.Load()
+
+		switch {
+		case request.Method == http.MethodGet && request.URL.Path == "/v8/management/config/config-version":
+			if isCounting {
+				configVerReqs.Add(1)
+			}
+			writer.Header().Set("ETag", etag)
+			if request.Header.Get("If-None-Match") == etag {
+				writer.WriteHeader(http.StatusNotModified)
+				return
+			}
+			writer.Header().Set("Content-Type", "application/json")
+			_, _ = writer.Write([]byte("8"))
+		case request.Method == http.MethodGet && (request.URL.Path == "/v8/management/config.yaml" || request.URL.Path == "/v0/management/config.yaml"):
+			if isCounting {
+				configYAMLReqs.Add(1)
+			}
+			writer.Header().Set("ETag", etag)
+			writer.Header().Set("Content-Type", "application/yaml")
+			_, _ = writer.Write([]byte(doc))
+		case request.Method == http.MethodGet && request.URL.Path == "/v8/management/config":
+			writer.Header().Set("ETag", etag)
+			writer.Header().Set("Content-Type", "application/json")
+			_, _ = writer.Write([]byte(`{"observability":{"logs":{"debug":false}}}`))
+		case request.Method == http.MethodGet && request.URL.Path == "/v0/management/config":
+			if isCounting {
+				runtimeCfgReqs.Add(1)
+			}
+			writer.Header().Set("Content-Type", "application/json")
+			_, _ = writer.Write([]byte(rtCfg))
+		case request.Method == http.MethodGet && request.URL.Path == "/v0/management/claude-api-key":
+			if isCounting {
+				claudeKeyReqs.Add(1)
+			}
+			writer.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(writer, `{"claude-api-key":%s}`, claudeJSON)
+		case request.Method == http.MethodGet && request.URL.Path == "/v0/management/openai-compatibility":
+			writer.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(writer, `{"openai-compatibility":%s}`, openAIJSON)
+		case request.Method == http.MethodGet && request.URL.Path == "/v8/management/credentials":
+			writer.Header().Set("Content-Type", "application/json")
+			_, _ = writer.Write([]byte(`{"files":[]}`))
+		case strings.HasPrefix(request.URL.Path, "/v8/management/config/api-keys/"):
+			writer.Header().Set("Content-Type", "application/json")
+			_, _ = writer.Write([]byte(`[]`))
+		default:
+			writer.Header().Set("Content-Type", "application/json")
+			_, _ = writer.Write([]byte(`{}`))
+		}
+	}))
+	t.Cleanup(cpaServer.Close)
+
+	var handler *Handler
+	client, baseURL, repo := startDashboardTestServer(t, nil, func(h *Handler) { handler = h })
+	inst, err := repo.GetInstance(context.Background(), "default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	inst.BaseURL = cpaServer.URL
+	inst.UpdatedAt = time.Now().UTC()
+	if err := repo.UpsertInstance(context.Background(), inst); err != nil {
+		t.Fatal(err)
+	}
+	if err := handler.EnableStateCoordinator(t.Context(), StateCoordinatorOptions{
+		DebounceWindow:  time.Hour,
+		MaxBatchWait:    time.Hour,
+		RefreshInterval: time.Hour,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { handler.CloseStateCoordinator(context.Background()) })
+
+	// 1. Mimic CPA PutConfigYAML: both StoredETag and /v0/management/config update immediately
+	// when adding k2, while authManager has not yet synthesized k2's auth-index.
+	mu.Lock()
+	yamlDoc = "debug: false\nclaude-api-key:\n  - api-key: k1\n  - api-key: k2\n"
+	runtimeConfig = `{"runtime-generation":2}`
+	claudeEntries = `[{"api-key":"k1","auth-index":"idx-1","base-url":"https://api.anthropic.com"},{"api-key":"k2","base-url":"https://api.anthropic.com"}]`
+	mu.Unlock()
+
+	if err := handler.stateCoord.RefreshNow(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := handler.stateCoord.Read(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.Data.ConfigFamilies[management.ConfigFamilyClaude]) != 2 || snap.Data.ConfigFamilies[management.ConfigFamilyClaude][1].AuthIndex != "" {
+		t.Fatalf("expected k2 to start unindexed, got %+v", snap.Data.ConfigFamilies[management.ConfigFamilyClaude])
+	}
+
+	// 2. While k2 is still unindexed, fast-watch checks claude-api-key without triggering a full YAML reload.
+	configYAMLReqs.Store(0)
+	claudeKeyReqs.Store(0)
+	counting.Store(true)
+	if err := handler.stateCoord.RefreshNow(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	counting.Store(false)
+	if configYAMLReqs.Load() != 0 || claudeKeyReqs.Load() != 1 {
+		t.Fatalf("pending unindexed tick reqs: yaml=%d claude=%d, want 0/1", configYAMLReqs.Load(), claudeKeyReqs.Load())
+	}
+
+	// 3. CPA's async watcher assigns idx-2 to k2 WITHOUT changing StoredETag or /v0/management/config.
+	mu.Lock()
+	claudeEntries = `[{"api-key":"k1","auth-index":"idx-1","base-url":"https://api.anthropic.com"},{"api-key":"k2","auth-index":"idx-2","base-url":"https://api.anthropic.com"}]`
+	mu.Unlock()
+
+	if err := handler.stateCoord.RefreshNow(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	providersResp, providersBody := getJSON(t, client, baseURL+"/omc/api/v1/management/providers")
+	if providersResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /management/providers status = %d body = %s", providersResp.StatusCode, providersBody)
+	}
+	var providersDTO ManagementProviderListResponseDTO
+	if err := json.Unmarshal(providersBody, &providersDTO); err != nil {
+		t.Fatalf("decode /management/providers: %v (%s)", err, providersBody)
+	}
+	if !slices.ContainsFunc(providersDTO.Providers, func(item ProviderItemDTO) bool {
+		return item.Family == "claude" && item.AuthIndex == "idx-2"
+	}) {
+		t.Fatalf("delayed auth-index idx-2 was not reconciled despite unchanged config ETag and runtime config: %s", providersBody)
+	}
+
+	// 4. Once idx-2 settled, steady state immediately returns to 1 cheap ETag probe and 0 family calls.
+	configVerReqs.Store(0)
+	runtimeCfgReqs.Store(0)
+	configYAMLReqs.Store(0)
+	claudeKeyReqs.Store(0)
+	counting.Store(true)
+	if err := handler.stateCoord.RefreshNow(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	counting.Store(false)
+	if configVerReqs.Load() != 1 || runtimeCfgReqs.Load() != 0 || configYAMLReqs.Load() != 0 || claudeKeyReqs.Load() != 0 {
+		t.Fatalf("post-settlement steady reqs: ver=%d runtime=%d yaml=%d claude=%d, want 1/0/0/0",
+			configVerReqs.Load(), runtimeCfgReqs.Load(), configYAMLReqs.Load(), claudeKeyReqs.Load())
+	}
+
+	// 5. Disabled unindexed keys must not trigger extra family probes, while OpenAI-compat
+	// enabled unindexed keys also self-heal when auth-index arrives later.
+	mu.Lock()
+	yamlDoc = "debug: false\nclaude-api-key:\n  - api-key: k1\n  - api-key: k2\n  - api-key: k3\n"
+	runtimeConfig = `{"runtime-generation":3}`
+	claudeEntries = `[{"api-key":"k1","auth-index":"idx-1","base-url":"https://api.anthropic.com"},{"api-key":"k2","auth-index":"idx-2","base-url":"https://api.anthropic.com"},{"api-key":"k3","base-url":"https://api.anthropic.com","excluded-models":["*"]}]`
+	openAIEntries = `[{"name":"compat","base-url":"https://relay.test/v1","disabled":false,"api-key-entries":[{"api-key":"o1","auth-index":"o-idx-1"},{"api-key":"o2"}]}]`
+	mu.Unlock()
+
+	if err := handler.stateCoord.RefreshNow(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	openAIEntries = `[{"name":"compat","base-url":"https://relay.test/v1","disabled":false,"api-key-entries":[{"api-key":"o1","auth-index":"o-idx-1"},{"api-key":"o2","auth-index":"o-idx-2"}]}]`
+	mu.Unlock()
+
+	claudeKeyReqs.Store(0)
+	counting.Store(true)
+	if err := handler.stateCoord.RefreshNow(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	counting.Store(false)
+	// Full reload fetches claude-api-key once inside loadUpstreamProjectedState, NOT during the
+	// unindexed probe check (where disabled k3 is ignored).
+	snap2, err := handler.stateCoord.Read(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap2.Data.OpenAICompat) != 1 || len(snap2.Data.OpenAICompat[0].APIKeyEntries) != 2 || snap2.Data.OpenAICompat[0].APIKeyEntries[1].AuthIndex != "o-idx-2" {
+		t.Fatalf("expected OpenAI-compat delayed auth-index o-idx-2 to reconcile, got %+v", snap2.Data.OpenAICompat)
+	}
+}
+
+func TestProviderStaleIdentityInvalidatesCoordinatorForImmediateRetry(t *testing.T) {
+	fixture := newProviderTestFixture(t)
+	fixture.state.mu.Lock()
+	fixture.state.storedGroups = map[string][]map[string]any{
+		"claude": {{
+			"base-url": "https://api.anthropic.com",
+			"keys": []any{
+				map[string]any{"api-key": "sk-claude-1"},
+				map[string]any{"api-key": "sk-claude-2"},
+			},
+		}},
+	}
+	fixture.state.claudeProviders = []map[string]any{
+		{"api-key": "sk-claude-1", "auth-index": "ant-1", "base-url": "https://api.anthropic.com"},
+		{"api-key": "sk-claude-2", "base-url": "https://api.anthropic.com"},
+	}
+	fixture.state.mu.Unlock()
+
+	if err := fixture.handler.EnableStateCoordinator(context.Background(), StateCoordinatorOptions{
+		DebounceWindow:  time.Hour,
+		MaxBatchWait:    time.Hour,
+		RefreshInterval: time.Hour,
+	}); err != nil {
+		t.Fatalf("EnableStateCoordinator failed: %v", err)
+	}
+	t.Cleanup(func() { fixture.handler.CloseStateCoordinator(context.Background()) })
+
+	// 1. Initial connection view caches k2 as unindexed -> membership_tokens carries an hmac fallback token.
+	resp, raw := getJSON(t, fixture.client, fixture.baseURL+providersEndpoint+"?connection=true")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("initial GET providers?connection=true status = %d body = %s", resp.StatusCode, raw)
+	}
+	var listed struct {
+		Providers []ProviderItemDTO `json:"providers"`
+	}
+	if err := json.Unmarshal(raw, &listed); err != nil {
+		t.Fatalf("decode providers: %v", err)
+	}
+	var staleTokens []string
+	for _, p := range listed.Providers {
+		if p.ID == "claude-0" {
+			staleTokens = p.MembershipTokens
+		}
+	}
+	if len(staleTokens) != 2 || staleTokens[0] != "ant-1" || !strings.HasPrefix(staleTokens[1], "hmac:") {
+		t.Fatalf("expected initial membership tokens [ant-1, hmac:...], got %v", staleTokens)
+	}
+
+	// 2. CPA finishes assigning auth-index ant-2 to k2 without changing config.yaml or /v0/management/config.
+	fixture.state.mu.Lock()
+	fixture.state.claudeProviders[1]["auth-index"] = "ant-2"
+	fixture.state.mu.Unlock()
+
+	// 3. Submitting with stale tokens fails with 409 provider_stale_identity AND must invalidate stateCoord.
+	staleBody, err := json.Marshal(map[string]any{
+		"family":                "claude",
+		"base_url":              "https://api.anthropic.com",
+		"expected_auth_index":   staleTokens[0],
+		"expected_auth_indexes": staleTokens,
+		"runtime_policy":        map[string]any{"cooling": "enabled"},
+		"keys": []map[string]any{
+			{"source_index": 0},
+			{"source_index": 1},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	putResp, putRaw := doJSON(t, fixture.client, http.MethodPut, fixture.baseURL+providersEndpoint+"/claude-0?connection=true", string(staleBody))
+	if putResp.StatusCode != http.StatusConflict || !strings.Contains(string(putRaw), providerStaleIdentityCode) {
+		t.Fatalf("stale connection PUT = %d %s, want 409 %s", putResp.StatusCode, putRaw, providerStaleIdentityCode)
+	}
+
+	// 4. Reloading providers immediately (no background refresh) must now return live ant-2 instead of stale hmac.
+	resp, raw = getJSON(t, fixture.client, fixture.baseURL+providersEndpoint+"?connection=true")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("reloaded GET providers?connection=true status = %d body = %s", resp.StatusCode, raw)
+	}
+	listed.Providers = nil
+	if err := json.Unmarshal(raw, &listed); err != nil {
+		t.Fatalf("decode reloaded providers: %v", err)
+	}
+	var refreshedTokens []string
+	for _, p := range listed.Providers {
+		if p.ID == "claude-0" {
+			refreshedTokens = p.MembershipTokens
+		}
+	}
+	if !slices.Equal(refreshedTokens, []string{"ant-1", "ant-2"}) {
+		t.Fatalf("reloaded membership tokens = %v, want [ant-1 ant-2]", refreshedTokens)
+	}
+
+	// 5. Retrying the save with refreshed tokens succeeds with 200.
+	freshBody, err := json.Marshal(map[string]any{
+		"family":                "claude",
+		"base_url":              "https://api.anthropic.com",
+		"expected_auth_index":   refreshedTokens[0],
+		"expected_auth_indexes": refreshedTokens,
+		"runtime_policy":        map[string]any{"cooling": "enabled"},
+		"keys": []map[string]any{
+			{"source_index": 0},
+			{"source_index": 1},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	retryResp, retryRaw := doJSON(t, fixture.client, http.MethodPut, fixture.baseURL+providersEndpoint+"/claude-0?connection=true", string(freshBody))
+	if retryResp.StatusCode != http.StatusOK {
+		t.Fatalf("retry connection PUT after reload = %d %s, want 200", retryResp.StatusCode, retryRaw)
+	}
+}

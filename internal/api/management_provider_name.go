@@ -99,6 +99,9 @@ func (h *Handler) putManagementProviderName(writer http.ResponseWriter, request 
 		ExpectedName:        payload.ExpectedName,
 	}
 	if err := h.writeProviderName(request.Context(), client, id, family, index, name, precondition); err != nil {
+		if isProviderStaleIdentityError(err) {
+			h.invalidateCoordinator(providerStateScopes...)
+		}
 		_ = h.recordAudit(request, action, "provider", id, "failure", map[string]any{"error": err.Error()})
 		writeProviderWriteError(writer, err)
 		return

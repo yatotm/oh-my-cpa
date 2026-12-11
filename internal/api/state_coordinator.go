@@ -71,25 +71,154 @@ func isConditionalStateRefreshEnabled(opts StateCoordinatorOptions) bool {
 	return enabled
 }
 
+type unindexedFamilyProbe struct {
+	family             management.ConfigKeyFamily
+	indexedAuthIndexes []string
+}
+
 type stateRefreshProbe struct {
-	revision        string
-	runtimeRevision string
-	storedETag      string
-	needsReload     bool
+	revision                 string
+	runtimeRevision          string
+	storedETag               string
+	authIndexFingerprint     string
+	needsReload              bool
+	unindexedFamilies        []unindexedFamilyProbe
+	unindexedOpenAI          bool
+	openAIIndexedAuthIndexes []string
+}
+
+func (p stateRefreshProbe) hasUnindexedEnabled() bool {
+	return len(p.unindexedFamilies) > 0 || p.unindexedOpenAI
+}
+
+func computeProviderAuthIndexFingerprint(state projectedConfigState) string {
+	var b strings.Builder
+	for _, spec := range providerConfigFamilies {
+		for _, entry := range state.ConfigFamilies[spec.Family] {
+			idx := strings.TrimSpace(entry.AuthIndex)
+			if idx == "" {
+				continue
+			}
+			b.WriteString(string(spec.Family))
+			b.WriteByte('=')
+			b.WriteString(idx)
+			b.WriteByte(';')
+		}
+	}
+	for _, entry := range state.OpenAICompat {
+		for _, key := range entry.APIKeyEntries {
+			idx := strings.TrimSpace(key.AuthIndex)
+			if idx == "" {
+				continue
+			}
+			b.WriteString(openAICompatibilityFamily)
+			b.WriteByte('=')
+			b.WriteString(idx)
+			b.WriteByte(';')
+		}
+	}
+	return b.String()
 }
 
 func extractStateRefreshProbe(state projectedConfigState) stateRefreshProbe {
+	var unindexedFamilies []unindexedFamilyProbe
+	for _, spec := range providerConfigFamilies {
+		entries := state.ConfigFamilies[spec.Family]
+		if len(entries) == 0 {
+			continue
+		}
+		var indexed []string
+		hasUnindexedEnabled := false
+		for _, entry := range entries {
+			if idx := strings.TrimSpace(entry.AuthIndex); idx != "" {
+				indexed = append(indexed, idx)
+			} else if !management.IsExcludedAll(entry.ExcludedModels) {
+				hasUnindexedEnabled = true
+			}
+		}
+		if hasUnindexedEnabled {
+			unindexedFamilies = append(unindexedFamilies, unindexedFamilyProbe{
+				family:             spec.Family,
+				indexedAuthIndexes: indexed,
+			})
+		}
+	}
+
+	var openAIIndexed []string
+	unindexedOpenAI := false
+	for _, entry := range state.OpenAICompat {
+		for _, key := range entry.APIKeyEntries {
+			if idx := strings.TrimSpace(key.AuthIndex); idx != "" {
+				openAIIndexed = append(openAIIndexed, idx)
+			} else if !entry.Disabled {
+				unindexedOpenAI = true
+			}
+		}
+	}
+	if !unindexedOpenAI {
+		openAIIndexed = nil
+	}
+
 	return stateRefreshProbe{
-		revision:        state.Revision,
-		runtimeRevision: state.RuntimeRevision,
-		storedETag:      state.StoredETag,
+		revision:             state.Revision,
+		runtimeRevision:      state.RuntimeRevision,
+		storedETag:           state.StoredETag,
+		authIndexFingerprint: computeProviderAuthIndexFingerprint(state),
 		needsReload: state.RuntimeRevision == "" ||
 			state.ProviderSliceFailed ||
 			state.OAuthAliasesUnavailable ||
 			state.OAuthExcludedUnavailable ||
 			state.OAuthErrorRulesUnavailable ||
 			state.AuthFilesUnavailable,
+		unindexedFamilies:        unindexedFamilies,
+		unindexedOpenAI:          unindexedOpenAI,
+		openAIIndexedAuthIndexes: openAIIndexed,
 	}
+}
+
+func providerAuthIndexesChanged(ctx context.Context, client *management.Client, probe stateRefreshProbe) (bool, error) {
+	if !probe.hasUnindexedEnabled() {
+		return false, nil
+	}
+	for _, famProbe := range probe.unindexedFamilies {
+		entries, err := client.ConfigAPIKeys(ctx, famProbe.family)
+		if err != nil {
+			if management.IsMissingCapability(err) {
+				continue
+			}
+			return false, err
+		}
+		liveIndexed := make([]string, 0, len(entries))
+		for _, entry := range entries {
+			if idx := strings.TrimSpace(entry.AuthIndex); idx != "" {
+				liveIndexed = append(liveIndexed, idx)
+			}
+		}
+		if !slices.Equal(liveIndexed, famProbe.indexedAuthIndexes) {
+			return true, nil
+		}
+	}
+	if probe.unindexedOpenAI {
+		resp, err := client.OpenAICompatibility(ctx)
+		if err != nil {
+			if management.IsMissingCapability(err) {
+				return false, nil
+			}
+			return false, err
+		}
+		var liveIndexed []string
+		for _, entry := range resp.Entries {
+			for _, key := range entry.APIKeyEntries {
+				if idx := strings.TrimSpace(key.AuthIndex); idx != "" {
+					liveIndexed = append(liveIndexed, idx)
+				}
+			}
+		}
+		if !slices.Equal(liveIndexed, probe.openAIIndexedAuthIndexes) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 type runtimeCheckMode uint8
@@ -111,15 +240,16 @@ const (
 // in steady state so neither fast nor late runtime hot reloads remain hidden behind an
 // unchanged stored-file ETag.
 type runtimeReloadWatch struct {
-	mu                  sync.Mutex
-	initialized         bool
-	hasPolled           bool
-	seededVersion       uint64
-	lastRevision        string
-	lastStoredETag      string
-	lastRuntimeRevision string
-	remainingChecks     int
-	steadyETagTicks     int
+	mu                       sync.Mutex
+	initialized              bool
+	hasPolled                bool
+	seededVersion            uint64
+	lastRevision             string
+	lastStoredETag           string
+	lastRuntimeRevision      string
+	lastAuthIndexFingerprint string
+	remainingChecks          int
+	steadyETagTicks          int
 }
 
 func newRuntimeReloadWatch() *runtimeReloadWatch {
@@ -139,6 +269,7 @@ func (w *runtimeReloadWatch) seedInitial(state projectedConfigState, version uin
 	w.lastRevision = state.Revision
 	w.lastStoredETag = state.StoredETag
 	w.lastRuntimeRevision = state.RuntimeRevision
+	w.lastAuthIndexFingerprint = computeProviderAuthIndexFingerprint(state)
 	w.remainingChecks = 0
 	w.steadyETagTicks = 0
 }
@@ -152,12 +283,14 @@ func (w *runtimeReloadWatch) nextCheckMode(probe stateRefreshProbe) runtimeCheck
 		w.lastRevision = probe.revision
 		w.lastStoredETag = probe.storedETag
 		w.lastRuntimeRevision = probe.runtimeRevision
+		w.lastAuthIndexFingerprint = probe.authIndexFingerprint
 		w.remainingChecks = 0
 		w.steadyETagTicks = 0
 		return runtimeCheckModeETagOnly
 	}
 	fileChanged := probe.revision != w.lastRevision || probe.storedETag != w.lastStoredETag
-	runtimeChanged := probe.runtimeRevision != w.lastRuntimeRevision
+	runtimeChanged := probe.runtimeRevision != w.lastRuntimeRevision ||
+		probe.authIndexFingerprint != w.lastAuthIndexFingerprint
 	if fileChanged {
 		// Arm the fast watch whenever the stored file changes, even if RuntimeRevision
 		// also changed: the observed runtime revision may correspond to an earlier save
@@ -165,12 +298,17 @@ func (w *runtimeReloadWatch) nextCheckMode(probe stateRefreshProbe) runtimeCheck
 		w.lastRevision = probe.revision
 		w.lastStoredETag = probe.storedETag
 		w.lastRuntimeRevision = probe.runtimeRevision
+		w.lastAuthIndexFingerprint = probe.authIndexFingerprint
 		w.remainingChecks = delayedRuntimeReloadMaxChecks
 		w.steadyETagTicks = 0
 	} else if runtimeChanged {
-		// A runtime-only advance against the same file identity confirms the reload settled.
+		// A runtime-only advance against the same file identity confirms the reload settled,
+		// unless an enabled credential is still waiting for CPA's async auth-index synthesis.
 		w.lastRuntimeRevision = probe.runtimeRevision
-		w.remainingChecks = 0
+		w.lastAuthIndexFingerprint = probe.authIndexFingerprint
+		if !probe.hasUnindexedEnabled() {
+			w.remainingChecks = 0
+		}
 		w.steadyETagTicks = 0
 	}
 	if w.remainingChecks > 0 {
@@ -187,7 +325,8 @@ func (w *runtimeReloadWatch) recordUnchanged(probe stateRefreshProbe, mode runti
 	defer w.mu.Unlock()
 	if w.lastRevision != probe.revision ||
 		w.lastStoredETag != probe.storedETag ||
-		w.lastRuntimeRevision != probe.runtimeRevision {
+		w.lastRuntimeRevision != probe.runtimeRevision ||
+		w.lastAuthIndexFingerprint != probe.authIndexFingerprint {
 		return
 	}
 	switch mode {
@@ -504,10 +643,13 @@ func (h *Handler) EnableStateCoordinator(ctx context.Context, opts StateCoordina
 		if err != nil {
 			return false, err
 		}
-		return configyaml.ComputeRevision(yamlDoc) != probe.revision ||
+		if configyaml.ComputeRevision(yamlDoc) != probe.revision ||
 			runtimeRevision != probe.runtimeRevision ||
 			runtimeRevision == "" ||
-			probe.needsReload, nil
+			probe.needsReload {
+			return true, nil
+		}
+		return providerAuthIndexesChanged(ctx, client, probe)
 	}
 
 	collectSecrets := func(s projectedConfigState) []string {
@@ -689,6 +831,13 @@ func (h *Handler) EnableStateCoordinator(ctx context.Context, opts StateCoordina
 					if runtimeRevision == "" || runtimeRevision != probe.runtimeRevision {
 						return true, nil
 					}
+					authIndexesChanged, err := providerAuthIndexesChanged(ctx, client, probe)
+					if err != nil {
+						return false, err
+					}
+					if authIndexesChanged {
+						return true, nil
+					}
 					reloadWatch.recordUnchanged(probe, checkMode)
 					return false, nil
 				}
@@ -712,6 +861,13 @@ func (h *Handler) EnableStateCoordinator(ctx context.Context, opts StateCoordina
 						return false, err
 					}
 					if runtimeRevision == "" || runtimeRevision != probe.runtimeRevision {
+						return true, nil
+					}
+					authIndexesChanged, err := providerAuthIndexesChanged(ctx, client, probe)
+					if err != nil {
+						return false, err
+					}
+					if authIndexesChanged {
 						return true, nil
 					}
 				}
