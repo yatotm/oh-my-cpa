@@ -26,11 +26,29 @@ export const QUOTA_GROUP_LABEL_SEPARATOR = ' \u00b7 '; // separator-ok: parses t
  * Keep aligned with `quotaEvaluationPolicies` in `internal/quota/policy.go`.
  * Add, adjust, or remove entries here when upstream subscription policies change.
  */
+function hasOnlyLegacyGroupWindows(item: QuotaEvaluationInput): boolean {
+  let hasGroup = false;
+  for (const window of item.windows ?? []) {
+    const scope = (window.scope ?? '').trim().toLowerCase();
+    if (scope === 'standard') return false;
+    if (scope === 'group') hasGroup = true;
+  }
+  return hasGroup;
+}
+
 export const QUOTA_EVALUATION_POLICIES: readonly QuotaEvaluationPolicy[] = [
   {
     provider: 'antigravity',
     mode: 'independent_pools',
     poolOf: groupScopeQuotaPool,
+  },
+  {
+    provider: 'google-ultra',
+    mode: 'independent_pools',
+    poolOf: groupScopeQuotaPool,
+    // Keep independent-pool evaluation only for stored legacy per-model group
+    // readings until a refresh replaces them with the pooled monthly window.
+    matches: hasOnlyLegacyGroupWindows,
   },
 ];
 
@@ -56,6 +74,16 @@ function normalizedQuotaProvider(item: Partial<Pick<QuotaItem, 'provider' | 'typ
   const type = (item.type ?? '').trim().toLowerCase();
   const provider = (item.provider ?? '').trim().toLowerCase();
   if (type === 'antigravity' || provider === 'antigravity') return 'antigravity';
+  if (
+    type === 'google-ultra'
+    || type === 'google_ultra'
+    || type === 'google-ai-ultra'
+    || provider === 'google-ultra'
+    || provider === 'google_ultra'
+    || provider === 'google-ai-ultra'
+  ) {
+    return 'google-ultra';
+  }
   return provider || type;
 }
 

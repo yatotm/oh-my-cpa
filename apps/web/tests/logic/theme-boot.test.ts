@@ -1259,6 +1259,7 @@ test('no retired Ant Design, rc-component, dayjs or ECharts packages or selector
 
 test('foldable panels, Collapse variants, and payload builder do not clip edge shadows or focus rings', () => {
   const indexCss = readStrippedSource('index.css');
+  const foldCss = readStrippedSource('shared/components/common/Fold.module.css');
   const configCss = readStrippedSource('features/config/components/config.css');
   const agentCss = readStrippedSource('features/agent/AgentPage.module.css');
   const accordionTsx = readStrippedSource('shared/components/ui/accordion.tsx');
@@ -1267,7 +1268,10 @@ test('foldable panels, Collapse variants, and payload builder do not clip edge s
   const configRenderersTsx = readStrippedSource('features/config/components/configSectionRenderers.tsx');
 
   assert.match(indexCss, /\.omc-fold-panel\[data-open\]:not\(\[data-starting-style\]\):not\(\[data-ending-style\]\)\s*\{[^}]*overflow:\s*visible\s*;/);
+  assert.match(foldCss, /\.fold\[data-open\]\s*>\s*\.fold-inner\s*\{[^}]*overflow:\s*visible\s*;/);
+  assert.match(foldCss, /--fold-bleed:/);
   assert.match(agentCss, /\.fold\[data-open\]\s*>\s*\.fold-inner\s*\{[^}]*overflow:\s*visible\s*;/);
+  assert.match(agentCss, /--fold-bleed:/);
   assert.match(configCss, /\.settings-tls-body\.is-open\s*>\s*\.settings-tls-inner\s*\{[^}]*overflow:\s*visible\s*;/);
   assert.match(configCss, /\.payload-collapse\s*\{[^}]*overflow:\s*visible\s*;/);
   assert.match(configCss, /\.payload-collapse\s*>\s*\[data-slot="accordion-item"\]\s*\{[^}]*overflow:\s*visible\s*;/);
@@ -1325,10 +1329,18 @@ test('no retired input-wrapper slot selectors remain and alignment invariants ho
   );
   assert.match(
     indexCss,
+    /\.settings-group-body\s*\+\s*\.settings-list-rows\s*\{[^}]*border-top:\s*var\(--hairline\)\s+solid\s+var\(--border-soft\);/,
+  );
+  assert.match(
+    indexCss,
+    /\.settings-toggle-row:has\(:is\(\.string-map-editor,\s*\.pattern-rules-editor,\s*\.ice-servers-editor\)\.has-rows\)\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\);/,
+  );
+  assert.match(
+    indexCss,
     /\[data-slot="panel"\]:has\(>\s*\[data-slot="panel-body"\]\s*>\s*\.empty-state:only-child\)\s*>\s*\[data-slot="panel-body"\]/,
   );
-  assert.match(configCss, /\.settings-field-control\.is-switch\s*\{[^}]*margin-top:\s*0;/);
-  assert.equal(/\.settings-field-switch-header\s*\{[^}]*min-height:/.test(configCss), false);
+  assert.equal(/\.settings-field-switch-header/.test(configCss), false);
+  assert.match(configCss, /\.settings-field-heading\s*\{[^}]*min-height:\s*20px;/);
   assert.match(dashboardCss, /\.model-trend-legend\s*\{\s*margin:\s*0 0 8px;/);
   assert.match(dashboardCss, /\.heatmap-head,\s*\.quota-head\s*\{\s*min-height:\s*28px;/);
   assert.match(
@@ -2045,4 +2057,26 @@ test('skeleton breathing, sidebar selection highlight, and request stream avoid 
   const checkedIdx = requestListCss.indexOf('.request-row.is-checked {');
   assert.ok(selectedIdx > -1 && checkedIdx > selectedIdx, '.request-row.is-checked keeps its tint and precedence after .is-selected');
   assert.doesNotMatch(foldControlsCss, /:has\(/);
+
+  // Request Events page height subtracts both the app header and the desktop shell body inset
+  // so `.app-content` has zero spurious overflow behind the virtualized list.
+  assert.match(indexCss, /--app-body-inset:\s*8px;/);
+  assert.match(indexCss, /\.app-shell > \.app-body\s*\{[^}]*height:\s*calc\(100% - var\(--app-body-inset\) \* 2\);/);
+  assert.match(indexCss, /@media\s*\(max-width:\s*900px\)\s*\{[^}]*:root\s*\{\s*--app-body-inset:\s*0px;\s*\}/);
+  assert.match(usageEventsCss, /\.request-events-page\s*\{[^}]*height:\s*calc\(100dvh - var\(--app-header-height\) - var\(--app-body-inset\) \* 2\);/);
+
+  // Page scroller compositing & Model Square scroll-path isolation.
+  const appContentRule = indexCss.match(/\.app-content\s*\{([^}]*)\}/)?.[1] ?? '';
+  const workspaceContentRule = indexCss.match(/\.app-content\.is-workspace\s*\{([^}]*)\}/)?.[1] ?? '';
+  assert.match(appContentRule, /will-change:\s*scroll-position;/);
+  assert.match(workspaceContentRule, /will-change:\s*auto;/);
+
+  const modelSquareCss = readStrippedSource('features/modelSquare/ModelSquarePage.module.css');
+  assert.doesNotMatch(modelSquareCss, /:has\(/);
+  assert.match(modelSquareCss, /\.model-row\s*\{[^}]*contain:\s*layout style;/);
+  assert.match(modelSquareCss, /\.group-list:not\(\.is-scrolling\)\s+\.model-row:hover/);
+  assert.match(modelSquareCss, /\.group-list:not\(\.is-scrolling\)\s+\.model-details:hover/);
+  assert.match(modelSquareCss, /\.is-scrolling\s+\.model-row[^{]*\{[^}]*transition:\s*none;/);
+  assert.match(modelSquareCss, /\.model-details:focus-visible::after\s*\{[^}]*outline:/);
+  assert.match(modelSquareCss, /@media\s*\(min-width:\s*641px\)\s*\{[^}]*\.maker-strip:global\(\.scroll-fade-x\)\s*\{[^}]*mask:\s*none;[^}]*animation:\s*none;/);
 });

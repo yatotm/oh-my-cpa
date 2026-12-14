@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"maps"
 	"net/http"
 	"sort"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"github.com/oh-my-cpa/oh-my-cpa/internal/cpa/management"
 	"github.com/oh-my-cpa/oh-my-cpa/internal/repository"
 	"github.com/oh-my-cpa/oh-my-cpa/internal/security"
+	"github.com/oh-my-cpa/oh-my-cpa/internal/statecoord"
 )
 
 const stateScopeIdentityDirectory = "management-identity-directory"
@@ -132,7 +134,7 @@ type IdentityProviderDTO struct {
 	KeyConfigured bool     `json:"key_configured"`
 }
 
-// IdentityCredentialDTO is the secret-free OAuth credential entry returned by the unified identity directory.
+// IdentityCredentialDTO is the secret-free credential entry returned by the unified identity directory.
 type IdentityCredentialDTO struct {
 	Name          string `json:"name"`
 	AuthIndex     string `json:"auth_index,omitempty"`
@@ -143,6 +145,7 @@ type IdentityCredentialDTO struct {
 	ProjectID     string `json:"project_id,omitempty"`
 	DisplayName   string `json:"display_name,omitempty"`
 	Disabled      bool   `json:"disabled"`
+	RuntimeOnly   bool   `json:"runtime_only,omitempty"`
 }
 
 // IdentityCatalogStatusDTO reports whether each live upstream source responded,
@@ -419,7 +422,7 @@ func (h *Handler) observeAuthFileIdentities(ctx context.Context, files []managem
 		emitted[idx] = true
 		isAmb := indexClaims[idx] > 1
 		fileType := strings.TrimSpace(file.Type)
-		if strings.EqualFold(fileType, "oauth") {
+		if strings.EqualFold(fileType, "oauth") || strings.EqualFold(fileType, "apikey") || strings.EqualFold(fileType, "api_key") {
 			fileType = ""
 		}
 		providerKey := strings.ToLower(strings.TrimSpace(firstNonEmpty(file.Provider, fileType)))
@@ -462,7 +465,8 @@ func (h *Handler) observeAuthFileIdentities(ctx context.Context, files []managem
 var builtinAndReservedPluginKeys = map[string]bool{
 	"kimi": true, "kimi-ai": true, "codex": true, "anthropic": true, "claude": true,
 	"antigravity": true, "xai": true, "grok": true, "devin": true, "meta": true,
-	"copilot": true, "gemini": true, "google": true, "vertex": true, "interactions": true,
+	"copilot": true, "google-ultra": true, "google-ai-ultra": true, "gemini": true,
+	"google": true, "vertex": true, "interactions": true,
 }
 
 func (h *Handler) observePluginIdentities(ctx context.Context, plugins []PluginItemDTO) error {
@@ -810,6 +814,7 @@ func (h *Handler) getIdentityDirectory(writer http.ResponseWriter, request *http
 					ProjectID:     item.ProjectID,
 					DisplayName:   item.DisplayName,
 					Disabled:      item.Disabled,
+					RuntimeOnly:   item.RuntimeOnly,
 				})
 			}
 		})
@@ -857,9 +862,14 @@ func (h *Handler) readRawAuthFilesForDirectory(ctx context.Context, client *mana
 	if files, err := client.AuthFiles(ctx); err == nil {
 		rawFiles := files.Files
 		if h.stateCoord != nil {
-			if envelope, coordErr := h.stateCoord.Read(ctx); coordErr == nil && len(envelope.Data.PendingAuthStatus) > 0 {
+			if envelope, coordErr := statecoord.ProjectTyped(ctx, h.stateCoord, func(state projectedConfigState, _ uint64) (map[string]pendingAuthFileStatus, error) {
+				if len(state.PendingAuthStatus) == 0 {
+					return nil, nil
+				}
+				return maps.Clone(state.PendingAuthStatus), nil
+			}); coordErr == nil && len(envelope.Data) > 0 {
 				for idx := range rawFiles {
-					for _, pending := range envelope.Data.PendingAuthStatus {
+					for _, pending := range envelope.Data {
 						if rawFiles[idx].Name != pending.Name && rawFiles[idx].ID != pending.Name {
 							continue
 						}
@@ -874,8 +884,13 @@ func (h *Handler) readRawAuthFilesForDirectory(ctx context.Context, client *mana
 		return rawFiles, true
 	}
 	if h.stateCoord != nil {
-		if envelope, coordErr := h.stateCoord.Read(ctx); coordErr == nil && !envelope.Data.AuthFilesUnavailable {
-			return envelope.Data.AuthFiles, false
+		if envelope, coordErr := statecoord.ProjectTyped(ctx, h.stateCoord, func(state projectedConfigState, _ uint64) ([]management.AuthFile, error) {
+			if state.AuthFilesUnavailable {
+				return nil, errStateSliceUnavailable
+			}
+			return management.CloneAuthFiles(state.AuthFiles), nil
+		}); coordErr == nil {
+			return envelope.Data, false
 		}
 	}
 	return nil, false

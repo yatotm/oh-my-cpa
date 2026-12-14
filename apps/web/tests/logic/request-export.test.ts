@@ -16,6 +16,7 @@ import {
   REQUEST_RECORD_LOG_SCHEMA,
   requestRecordLogFileName,
 } from '../../src/features/usage/components/requestRecordLog.ts';
+import { clientOwnLogo } from '../../src/shared/types/clientAgents.ts';
 import { buildRequestSheet, sheetStrings } from '../../src/features/usage/components/requestSheetModel.ts';
 import { tokenBarSegmentWidths } from '../../src/features/usage/components/requestSheetPainter.ts';
 import { TEXT } from '../../src/shared/theme/typography.ts';
@@ -52,6 +53,25 @@ test('request image export uses the same issuing portal name and artwork as the 
   });
   assert.equal(sheet.rows[0].cells.provider.mark?.logo, cnLogo);
   assert.ok(sheetStrings(sheet).includes('Qoder CN'));
+
+  const ompSheet = buildRequestSheet({
+    rows: [{ ...event, client_agent: 'oh-my-pi' }],
+    masks: effectiveMasks([], []),
+    colWidths: {},
+    caption: '',
+    t: (key) => key,
+    lang: 'en',
+    tokenStyle: 'en-compact',
+    tpsMode: 'exclude_ttft',
+    credentials,
+  });
+  const ompLine = ompSheet.rows[0].cells.client.lines[0];
+  assert.equal(ompLine[0]?.kind, 'mark');
+  if (ompLine[0]?.kind === 'mark') {
+    assert.equal(ompLine[0].mark.logo, clientOwnLogo('oh-my-pi'));
+    assert.equal(ompLine[0].mark.iconId, undefined);
+  }
+  assert.equal(ompLine[1]?.kind === 'text' ? ompLine[1].text : '', 'Oh-My-Pi');
 });
 
 test('request image export prints the plugin meter and falls back to the model estimate', () => {
@@ -569,7 +589,7 @@ test('single-record OMC log captures full diagnostics, masks identities, and for
   assert.ok(enTextBody.includes('=== Upstream response ==='));
   assert.ok(enTextBody.includes('retry-after: 30'));
   assert.ok(enTextBody.includes('is disabled due to rate limit'));
-  assert.ok(enTextBody.includes('=== Correlated Errors & Credential Status ==='));
+  assert.ok(enTextBody.includes('=== Correlated errors & credential status ==='));
   assert.ok(enTextBody.includes('Quota reason: rpm_exceeded'));
 
   assert.ok(zhTextBody.includes('=== 请求详情 ==='));
@@ -642,4 +662,163 @@ test('single-record OMC log captures full diagnostics, masks identities, and for
   assert.equal(requestRecordLogFileName({ id: 88, request_id: '../bad/id' }, 'log'), 'record-bad-id.log');
   assert.equal(requestRecordLogFileName({ id: 88 }, 'log'), 'record-event-88.log');
   assert.equal(requestRecordLogFileName({ id: 88, request_id: '' }, 'json'), 'record-event-88.json');
+});
+
+test('request sheet, JSON export, and record log handle file-backed API-key plugin credentials without OAuth badges', () => {
+  const zaiLogo = 'https://cdn.example.test/zai.svg';
+  const plugins = [{
+    id: 'zai',
+    configured: true,
+    registered: true,
+    enabled: true,
+    effective_enabled: true,
+    supports_oauth: true,
+    oauth_providers: ['zai'],
+    logo: zaiLogo,
+    metadata: { name: 'Z.ai' },
+    config_fields: [],
+  }];
+  const credentials = indexCredentialFiles([
+    { name: 'zai-work.json', auth_index: 'idx-zai-1', provider: 'zai', type: 'zai', display_name: 'Work Plan' },
+  ]);
+  const event = {
+    id: 501,
+    event_key: 'evt-zai-1',
+    request_id: 'req-zai-1',
+    timestamp_ms: 1_700_000_000_000,
+    provider: 'zai',
+    auth_type: 'apikey',
+    auth_index: 'idx-zai-1',
+    source: 'zai-work.json',
+    resource_name: 'zai-work.json',
+    model: 'glm-5',
+    failed: false,
+    generate: true,
+    latency_ms: 800,
+    tokens: { input: 100, output: 50, reasoning: 0, cached: 0, cache_read: 0, cache_creation: 0, total: 150 },
+    has_request_log: false,
+  } as UsageEvent;
+  const pluginLogos = pluginOAuthProviderLogos(plugins);
+  const pluginTitles = pluginOAuthProviderTitles(plugins);
+  const multiPortalKeys = pluginMultiPortalKeys(plugins);
+
+  const openSheet = buildRequestSheet({
+    rows: [event],
+    masks: effectiveMasks([], []),
+    colWidths: {},
+    caption: '',
+    t: (key) => key,
+    lang: 'en',
+    tokenStyle: 'en-compact',
+    tpsMode: 'exclude_ttft',
+    credentials,
+    pluginLogos,
+    pluginTitles,
+    multiPortalKeys,
+  });
+  const openProviderCell = openSheet.rows[0].cells.provider;
+  assert.equal(openProviderCell.mark?.logo, zaiLogo);
+  assert.deepEqual(openProviderCell.lines, [
+    [{ kind: 'text', text: 'Z.ai', tone: 'fg', size: 13, weight: 500, isMono: false }],
+    [{ kind: 'text', text: 'Work Plan', tone: 'muted', size: 11, weight: 400, isMono: false }],
+  ]);
+
+  const redactedSheet = buildRequestSheet({
+    rows: [event],
+    masks: effectiveMasks(DEFAULT_SENSITIVE_DETAILS, []),
+    colWidths: {},
+    caption: '',
+    t: (key) => key,
+    lang: 'en',
+    tokenStyle: 'en-compact',
+    tpsMode: 'exclude_ttft',
+    credentials,
+    pluginLogos,
+    pluginTitles,
+    multiPortalKeys,
+  });
+  assert.deepEqual(redactedSheet.rows[0].cells.provider.lines, [
+    [{ kind: 'text', text: 'Z.ai', tone: 'fg', size: 13, weight: 500, isMono: false }],
+    [{ kind: 'mask' }],
+  ]);
+
+  const openJson = buildRequestExport({
+    rows: [event],
+    masks: effectiveMasks([], []),
+    exportedAt: new Date(0),
+    tpsMode: 'exclude_ttft',
+    credentials,
+    pluginLogos,
+    pluginTitles,
+    multiPortalKeys,
+  }).requests[0];
+  assert.equal(openJson.auth_type, 'apikey');
+  assert.equal(openJson.account, 'Work Plan');
+  assert.equal(openJson.source, 'zai-work.json');
+  assert.equal(openJson.resource_name, 'zai-work.json');
+
+  const redactedJson = buildRequestExport({
+    rows: [event],
+    masks: effectiveMasks(DEFAULT_SENSITIVE_DETAILS, []),
+    exportedAt: new Date(0),
+    tpsMode: 'exclude_ttft',
+    credentials,
+    pluginLogos,
+    pluginTitles,
+    multiPortalKeys,
+  }).requests[0];
+  assert.equal(redactedJson.auth_type, 'apikey');
+  assert.equal(redactedJson.auth_index, 'idx-zai-1');
+  assert.equal('account' in redactedJson, false);
+  assert.equal('source' in redactedJson, false);
+  assert.equal('resource_name' in redactedJson, false);
+
+  const recordLog = buildRequestRecordLog({
+    detail: { event },
+    tpsMode: 'exclude_ttft',
+    exportedAt: new Date(0),
+    credentials,
+    pluginLogos,
+    pluginTitles,
+    multiPortalKeys,
+  });
+  assert.equal(recordLog.routing.is_oauth, false);
+  assert.equal(recordLog.routing.auth_type, 'apikey');
+  assert.equal(recordLog.routing.provider_title, 'Z.ai');
+  assert.equal(recordLog.routing.credential, 'Work Plan');
+
+  // Unredacted exports must not leak a newly renamed file's email onto an older resource_name.
+  const renamedCreds = indexCredentialFiles([
+    { name: 'zai-new.json', auth_index: 'idx-zai-1', type: 'apikey', email: 'new-owner@example.com' },
+  ]);
+  const historicalEvent = { ...event, resource_name: 'zai-old.json', source: 'zai-old.json' } as UsageEvent;
+  const historicalJson = buildRequestExport({
+    rows: [historicalEvent],
+    masks: effectiveMasks([], []),
+    exportedAt: new Date(0),
+    tpsMode: 'exclude_ttft',
+    credentials: renamedCreds,
+    pluginLogos,
+    pluginTitles,
+    multiPortalKeys,
+  }).requests[0];
+  assert.equal(historicalJson.account, 'zai-old.json');
+  const historicalSheet = buildRequestSheet({
+    rows: [historicalEvent],
+    masks: effectiveMasks([], []),
+    colWidths: {},
+    caption: '',
+    t: (key) => key,
+    lang: 'en',
+    tokenStyle: 'en-compact',
+    tpsMode: 'exclude_ttft',
+    credentials: renamedCreds,
+    pluginLogos,
+    pluginTitles,
+    multiPortalKeys,
+  });
+  assert.deepEqual(historicalSheet.rows[0].cells.provider.lines, [
+    [{ kind: 'text', text: 'Z.ai', tone: 'fg', size: 13, weight: 500, isMono: false }],
+    [{ kind: 'text', text: 'zai-old.json', tone: 'muted', size: 11, weight: 400, isMono: false }],
+  ]);
 });

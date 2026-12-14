@@ -16,7 +16,7 @@ import {
   type ProviderResolutionArchive,
 } from '../../../shared/types/usageEventIdentity';
 import { eventKeyLabel, eventResultLabelKey } from '../../../shared/types/usageEventLabels';
-import { clientDisplayName, clientIconId, eventClientId } from '../../../shared/types/clientAgents';
+import { clientDisplayName, clientIconId, clientOwnLogo, eventClientId } from '../../../shared/types/clientAgents';
 import {
   eventCacheRate,
   eventTokensPerSecond,
@@ -208,11 +208,13 @@ const text = (
   isMono = false,
 ): SheetSegment => ({ kind: 'text', text: value, tone, size, weight, isMono });
 
-/** The client as the list names it: its catalog mark, where it has one, before its name. */
+/** The client as the list names it: its brand mark, where it has one, before its name. */
 function clientLine(clientId: string | undefined, t: TFunc): SheetLine {
   if (!clientId) return [text('—', 'muted', 12)];
+  const logo = clientOwnLogo(clientId);
   const iconId = clientIconId(clientId);
   const name = text(clientDisplayName(clientId, t), 'fg2', 12, 500);
+  if (logo) return [{ kind: 'mark', mark: { logo } }, name];
   return iconId ? [{ kind: 'mark', mark: { iconId } }, name] : [name];
 }
 
@@ -233,7 +235,8 @@ export function buildRequestSheet(input: RequestSheetInput): RequestSheet {
       input.multiPortalKeys,
       input.archive,
     );
-    const providerKeyMask = provider.isOAuth ? '' : maskKeyText(event.provider_key_mask);
+    const isFileBackedCredential = provider.isOAuth || Boolean(provider.isFileCredential);
+    const providerKeyMask = isFileBackedCredential ? '' : maskKeyText(event.provider_key_mask);
     const cache = eventCacheRate(event.tokens);
     // When Cache is masked, collapse cache reads into input before building the token bar
     // so the image never leaks whether cache reads occurred or their prompt share.
@@ -287,11 +290,11 @@ export function buildRequestSheet(input: RequestSheetInput): RequestSheet {
             text(provider.title, 'fg', 13, 500),
             ...(provider.isOAuth ? [{ kind: 'tag', text: 'OAuth', tone: 'fg2' } as const] : []),
           ],
-          // The credential line: an OAuth account - usually an address - or the
-          // masked key. Each has its own mask; the provider's name always stays.
-          // An unredacted sheet is the operator's explicit disclosure, so it prints
-          // the account itself rather than the screen's mask.
-          ...(provider.isOAuth && provider.credential
+          // The credential line: a file-backed credential profile or the masked key.
+          // Each has its own mask; the provider's name always stays. An unredacted
+          // sheet is the operator's explicit disclosure, so it prints the account
+          // itself rather than the screen's mask.
+          ...(isFileBackedCredential && provider.credential
             ? [masks.has('provider_account') ? MASK_LINE : [text(provider.accountIdentity ?? provider.credential, 'muted', 11)]]
             : []),
           ...(providerKeyMask

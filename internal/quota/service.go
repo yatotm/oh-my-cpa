@@ -83,16 +83,19 @@ var AllowedURLPrefixes = []string{
 	AntigravitySubscriptionURL,
 	"https://cli-chat-proxy.grok.com/v1/user",
 	XaiSettingsURL,
+	GoogleUltraUsageURL,
 }
 
 // IsAllowedQuotaURL verifies that a target URL is in the strict quota allowlist.
 //
 // An entry ending in "/" names a family and matches by prefix; any other entry names
 // one endpoint and must end at a path boundary, so ".../usages" cannot admit
-// ".../usages-extra". A query or fragment is always allowed, because endpoints such
-// as the Codex subscription read are scoped by query parameter. Traversal segments
-// are refused outright: a request is normalized before it is sent, so "allowed/../other"
-// would otherwise walk an allowed prefix onto a different endpoint.
+// ".../usages-extra". Queries and fragments are generally allowed (for example, the
+// Codex subscription read is scoped by query parameter), except for
+// `generativelanguage.googleapis.com`, which must match `GoogleUltraUsageURL`
+// verbatim with no query or fragment. Traversal segments are refused outright: a
+// request is normalized before it is sent, so "allowed/../other" would otherwise
+// walk an allowed prefix onto a different endpoint.
 func IsAllowedQuotaURL(targetURL string) bool {
 	trimmed := strings.TrimSpace(targetURL)
 	parsed, err := url.Parse(trimmed)
@@ -103,6 +106,12 @@ func IsAllowedQuotaURL(targetURL string) bool {
 		if segment == ".." || segment == "." {
 			return false
 		}
+	}
+	// Restrict generativelanguage.googleapis.com strictly to the account-level
+	// :getUsagePerUserQuota read so generation endpoints or query-carried secrets
+	// on the same host are never admitted.
+	if strings.EqualFold(parsed.Host, "generativelanguage.googleapis.com") {
+		return trimmed == GoogleUltraUsageURL
 	}
 	for _, prefix := range AllowedURLPrefixes {
 		if !strings.HasPrefix(trimmed, prefix) {
@@ -129,6 +138,7 @@ type CPAClient interface {
 	AuthFiles(ctx context.Context) (management.AuthFilesResponse, error)
 	Plugins(ctx context.Context) ([]management.PluginItem, error)
 	FetchPluginQuota(ctx context.Context, pluginID, authIndex string) (json.RawMessage, error)
+	ConfigView(ctx context.Context) (map[string]any, management.ResponseMeta, error)
 }
 
 // DefaultClaudeResetGrantsDelay spaces the supplementary Claude reset-grants
@@ -204,6 +214,8 @@ func DetectProvider(fileType, provider string) string {
 		return "meta"
 	case strings.Contains(t, "devin") || strings.Contains(p, "devin"):
 		return "devin"
+	case t == "google-ultra" || p == "google-ultra" || t == "google_ultra" || p == "google_ultra" || t == "google-ai-ultra" || p == "google-ai-ultra":
+		return "google-ultra"
 	default:
 		if t != "" {
 			return t
@@ -260,7 +272,7 @@ func CapabilitiesForProvider(provider string) QuotaCapabilities {
 			ResetCreditSupported:   false,
 			AutoPauseSupported:     true,
 		}
-	case "antigravity":
+	case "antigravity", "google-ultra":
 		return QuotaCapabilities{
 			RefreshSupported:       true,
 			ClearCooldownSupported: true,
@@ -545,6 +557,15 @@ func (s *Service) RefreshCredentialQuotaWith(ctx context.Context, file managemen
 
 		case "devin":
 			plan, windows, err := s.fetchDevinQuota(ctx, file, nowMS)
+			if err != nil {
+				fetchErr = err
+			} else {
+				result.Plan = plan
+				result.Windows = windows
+			}
+
+		case "google-ultra":
+			plan, windows, err := s.fetchGoogleUltraQuota(ctx, file, nowMS)
 			if err != nil {
 				fetchErr = err
 			} else {
