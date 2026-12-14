@@ -68,6 +68,18 @@ func probeEndpointForFamily(family, baseURL, model string) (probeSpec, error) {
 		case strings.Contains(name, "embedding"):
 			target = strings.TrimSuffix(apiRoot, "/embeddings") + "/embeddings"
 			body = map[string]any{"model": model, "input": []string{"Hi"}}
+		case strings.Contains(name, "decision") || strings.Contains(name, "systemone"):
+			target = strings.TrimSuffix(apiRoot, "/systemone") + "/systemone"
+			body = map[string]any{
+				"model": model,
+				"state": "Hi",
+				"questions": map[string]any{
+					"ok": map[string]any{
+						"type":         "noul",
+						"instructions": "Is this a connection test?",
+					},
+				},
+			}
 		case strings.Contains(name, "rerank"):
 			target = strings.TrimSuffix(apiRoot, "/rerank") + "/rerank"
 			body = map[string]any{"model": model, "query": "Hi", "documents": []string{"Hi"}, "top_n": 1}

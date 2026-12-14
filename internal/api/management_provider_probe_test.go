@@ -249,6 +249,39 @@ func TestProbeMakersZhuqueTextModels(t *testing.T) {
 	}
 }
 
+func TestProbeDecisionModels(t *testing.T) {
+	for _, tc := range []struct {
+		model, base, target string
+	}{
+		{"decision-model", "https://llm-ez6pp3kf0n8kagqj.cn-beijing.maas.aliyuncs.com/compatible-mode/v1", "https://llm-ez6pp3kf0n8kagqj.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/systemone"},
+		{"decision-model", "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions", "https://dashscope.aliyuncs.com/compatible-mode/v1/systemone"},
+		{"bailian/systemone-v1", "https://dashscope.aliyuncs.com/compatible-mode/v1/systemone", "https://dashscope.aliyuncs.com/compatible-mode/v1/systemone"},
+	} {
+		t.Run(tc.model+tc.base, func(t *testing.T) {
+			spec, err := probeEndpointForFamily(openAICompatibilityFamily, tc.base, tc.model)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if spec.target != tc.target {
+				t.Fatalf("target=%s want=%s", spec.target, tc.target)
+			}
+			questions, ok := spec.body["questions"].(map[string]any)
+			if !ok || spec.body["model"] != tc.model || spec.body["state"] != "Hi" || spec.body["messages"] != nil || len(questions) != 1 {
+				t.Fatalf("unexpected decision probe body: %#v", spec.body)
+			}
+			okQ, ok := questions["ok"].(map[string]any)
+			if !ok || okQ["type"] != "noul" {
+				t.Fatalf("unexpected decision probe question: %#v", questions)
+			}
+			header := http.Header{}
+			spec.apply(header, "dashscope-key")
+			if header.Get("Authorization") != "Bearer dashscope-key" {
+				t.Fatal("probe authentication changed")
+			}
+		})
+	}
+}
+
 func TestProbeProviderRefusesBadRequests(t *testing.T) {
 	useProviderDNS(t, map[string][]net.IP{"example.test.": {net.ParseIP("93.184.216.34")}})
 	fixture := newProviderTestFixture(t)
