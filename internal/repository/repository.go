@@ -83,6 +83,13 @@ func (r *Repository) SQL() *sql.DB {
 	return r.db.SQL
 }
 
+func (r *Repository) readSQL() *sql.DB {
+	if r == nil || r.db == nil {
+		return nil
+	}
+	return r.db.UsageReadSQL()
+}
+
 // OptimizeQueryPlanner refreshes SQLite's planner statistics under the
 // repository's bounded analysis_limit. See (*DB).OptimizeQueryPlanner.
 func (r *Repository) OptimizeQueryPlanner(ctx context.Context, includeUnanalyzed bool) error {

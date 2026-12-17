@@ -784,7 +784,9 @@ func TestListUsageEventsCacheCoherence(t *testing.T) {
 	}
 
 	// Raw SQL transactions must keep activeMutWriters > 0 until COMMIT/ROLLBACK so
-	// reads executed inside an uncommitted raw transaction never poison caches.
+	// reads never observe or cache uncommitted writes. On file-backed WAL databases,
+	// GetUsageFacets runs on UsageReadSQL() and stays isolated at the committed snapshot;
+	// on in-memory databases (which share db.SQL), activeMutWriters > 0 prevents caching.
 	const (
 		facetFromMS = int64(1700000000000)
 		facetToMS   = int64(1700000030000)
@@ -799,9 +801,12 @@ func TestListUsageEventsCacheCoherence(t *testing.T) {
 	if _, err := repo.SQL().Exec(`UPDATE usage_events SET model = 'uncommitted-model'`); err != nil {
 		t.Fatal(err)
 	}
+	if midSnap, _ := repo.mutationSnap(); midSnap.activeWriters <= 0 {
+		t.Fatalf("expected activeWriters > 0 during raw tx, got %+v", midSnap)
+	}
 	inTxFacets, err := repo.GetUsageFacets(ctx, "default", facetFromMS, facetToMS)
-	if err != nil || len(inTxFacets.Models) != 1 || inTxFacets.Models[0].Value != "uncommitted-model" {
-		t.Fatalf("in-tx facets unexpected: %+v err=%v", inTxFacets.Models, err)
+	if err != nil || len(inTxFacets.Models) != 1 || inTxFacets.Models[0].Value != "gpt-5" {
+		t.Fatalf("in-tx file WAL facets leaked uncommitted write: %+v err=%v", inTxFacets.Models, err)
 	}
 	if _, err := repo.SQL().Exec(`ROLLBACK`); err != nil {
 		t.Fatal(err)
@@ -809,6 +814,41 @@ func TestListUsageEventsCacheCoherence(t *testing.T) {
 	afterRollbackFacets, err := repo.GetUsageFacets(ctx, "default", facetFromMS, facetToMS)
 	if err != nil || len(afterRollbackFacets.Models) != 1 || afterRollbackFacets.Models[0].Value != "gpt-5" {
 		t.Fatalf("rolled-back raw tx poisoned facet cache: %+v err=%v", afterRollbackFacets.Models, err)
+	}
+
+	// Verify the same uncommitted raw-tx guard when readSQL() shares db.SQL (in-memory DB).
+	memDB, err := Open(ctx, "file:in_tx_facet_guard?mode=memory&cache=shared")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer memDB.Close()
+	if _, err := memDB.SQL.Exec(`INSERT INTO cpa_instances
+		(id, name, base_url, usage_addr, management_key_ciphertext, management_key_nonce, status, created_at, updated_at)
+		VALUES ('default','Default','http://localhost','localhost',x'00',x'00','ok',0,0)`); err != nil {
+		t.Fatal(err)
+	}
+	memRepo := New(memDB)
+	if _, err := memRepo.InsertUsageEvents(ctx, []usage.Event{
+		{InstanceID: "default", EventKey: "mem-1", Model: "gpt-5", TimestampMS: facetFromMS + 1000, Generate: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := memRepo.SQL().Exec(`BEGIN`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := memRepo.SQL().Exec(`UPDATE usage_events SET model = 'uncommitted-model'`); err != nil {
+		t.Fatal(err)
+	}
+	memInTxFacets, err := memRepo.GetUsageFacets(ctx, "default", facetFromMS, facetToMS)
+	if err != nil || len(memInTxFacets.Models) != 1 || memInTxFacets.Models[0].Value != "uncommitted-model" {
+		t.Fatalf("in-memory in-tx facets unexpected: %+v err=%v", memInTxFacets.Models, err)
+	}
+	if _, err := memRepo.SQL().Exec(`ROLLBACK`); err != nil {
+		t.Fatal(err)
+	}
+	memAfterRollback, err := memRepo.GetUsageFacets(ctx, "default", facetFromMS, facetToMS)
+	if err != nil || len(memAfterRollback.Models) != 1 || memAfterRollback.Models[0].Value != "gpt-5" {
+		t.Fatalf("in-memory rolled-back raw tx poisoned facet cache: %+v err=%v", memAfterRollback.Models, err)
 	}
 
 	// Raw SAVEPOINT / ROLLBACK TO / RELEASE must likewise never cache rolled-back writes.

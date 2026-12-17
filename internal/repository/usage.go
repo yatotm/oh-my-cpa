@@ -391,7 +391,7 @@ func (r *Repository) StatsUsagePipeline(ctx context.Context) (UsagePipelineStats
 	// Standalone COUNT(*) uses SQLite's page-level OP_Count counter rather than
 	// stepping every row, and endpoint seeks read the first/last B-tree entry in O(1).
 	var firstMS, lastMS int64
-	err := r.SQL().QueryRowContext(ctx, `
+	err := r.readSQL().QueryRowContext(ctx, `
 		SELECT (SELECT COUNT(*) FROM usage_events),
 		       COALESCE((SELECT timestamp_ms FROM usage_events ORDER BY timestamp_ms ASC LIMIT 1), 0),
 		       COALESCE((SELECT timestamp_ms FROM usage_events ORDER BY timestamp_ms DESC LIMIT 1), 0)`).Scan(&stats.Events, &firstMS, &lastMS)
@@ -404,10 +404,10 @@ func (r *Repository) StatsUsagePipeline(ctx context.Context) (UsagePipelineStats
 		stats.FirstEventMS = &firstMS
 		stats.LastEventMS = &lastMS
 	}
-	if err := r.SQL().QueryRowContext(ctx, `SELECT COUNT(*) FROM error_events`).Scan(&stats.ErrorEvents); err != nil {
+	if err := r.readSQL().QueryRowContext(ctx, `SELECT COUNT(*) FROM error_events`).Scan(&stats.ErrorEvents); err != nil {
 		return stats, fmt.Errorf("read error event stats: %w", err)
 	}
-	if err := r.SQL().QueryRowContext(ctx, `
+	if err := r.readSQL().QueryRowContext(ctx, `
 		SELECT
 			(SELECT COUNT(*) FROM usage_inboxes WHERE status = '`+InboxPending+`'),
 			(SELECT COUNT(*) FROM usage_inboxes WHERE status = '`+InboxProcessed+`'),

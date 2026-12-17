@@ -109,11 +109,13 @@ func TestFailureCodeMigrationPreservesExistingEvidence(t *testing.T) {
 	}
 	after := schemaObjects()
 	// 065 reshapes usage_cost_no_reprice, 067 adds idx_usage_events_instance_client_time,
-	// and 071 adds idx_usage_events_instance_auth_completed; each has its own dedicated migration test below.
+	// 071 adds idx_usage_events_instance_auth_completed, and 083 adds idx_usage_events_facets_cover;
+	// each has its own dedicated migration test below.
 	delete(before, "usage_cost_no_reprice")
 	delete(after, "usage_cost_no_reprice")
 	delete(after, "idx_usage_events_instance_client_time")
 	delete(after, "idx_usage_events_instance_auth_completed")
+	delete(after, "idx_usage_events_facets_cover")
 	if !reflect.DeepEqual(before, after) {
 		t.Fatalf("usage-event indexes or triggers changed: before=%v after=%v", before, after)
 	}
@@ -2516,5 +2518,119 @@ func TestMigration075BackfillsPeakTPSMilliAndClearsStaleLocalGrain(t *testing.T)
 	var localPeak int64
 	if err := db.SQL.QueryRowContext(ctx, `SELECT peak_tps_milli FROM usage_facts_local_daily WHERE day_wall_ms = ?`, dayStart).Scan(&localPeak); err != nil || localPeak != 500_000 {
 		t.Fatalf("rebuilt usage_facts_local_daily.peak_tps_milli = %d (err=%v), want 500000", localPeak, err)
+	}
+}
+
+func TestMigration083FacetsCoveringIndex(t *testing.T) {
+	ctx := context.Background()
+	cipher, err := crypto.New("01234567890123456789012345678901")
+	if err != nil {
+		t.Fatal(err)
+	}
+	directory := t.TempDir()
+	db, err := Open(ctx, filepath.Join(directory, "facets-cover-upgrade.db"), withMigrationsUntil(82),
+		WithMigrationBackup(cipher, filepath.Join(directory, "backups"), 3))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	if _, err := db.SQL.ExecContext(ctx, `INSERT INTO cpa_instances
+		(id, name, base_url, usage_addr, management_key_ciphertext, management_key_nonce, status, created_at, updated_at)
+		VALUES ('default', 'Default', 'http://127.0.0.1:8317', '', x'00', x'00', 'ok', 0, 0)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.SQL.ExecContext(ctx, `
+		WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM seq WHERE n < 2000)
+		INSERT INTO usage_events
+			(instance_id, event_key, api_group_key, api_key_mask, provider, model, model_alias,
+			 auth_index, source, executor_type, auth_type, reasoning_effort, service_tier,
+			 response_service_tier, effective_service_tier, timestamp_ms, created_at_ms)
+		SELECT
+			'default', 'ev-' || n, 'hmac:k' || (n % 5), 'sk-****' || (n % 5),
+			'provider-' || (n % 3), 'model-' || (n % 7), CASE WHEN n % 4 = 0 THEN NULL ELSE 'alias-' || (n % 4) END,
+			'auth-' || (n % 6), 'source-' || (n % 4), 'openai', 'oauth',
+			CASE WHEN n % 2 = 0 THEN 'high' ELSE '' END, 'default', 'default', 'default',
+			1795708800000 + n * 60000, 1795708800000 + n * 60000
+		FROM seq`); err != nil {
+		t.Fatal(err)
+	}
+
+	db.migrateUntil = 0
+	if err := db.Migrate(ctx); err != nil {
+		t.Fatalf("Migrate(082->083) failed: %v", err)
+	}
+
+	var indexName string
+	if err := db.SQL.QueryRowContext(ctx, `
+		SELECT name FROM sqlite_schema
+		WHERE type = 'index' AND tbl_name = 'usage_events' AND name = 'idx_usage_events_facets_cover'`).Scan(&indexName); err != nil {
+		t.Fatalf("idx_usage_events_facets_cover missing after migration 083: %v", err)
+	}
+
+	queries := []struct {
+		name string
+		sql  string
+	}{
+		{
+			name: "with-day-buckets",
+			sql: `EXPLAIN QUERY PLAN
+				SELECT id, timestamp_ms, model, provider, api_group_key, auth_index, source, executor_type,
+				       COALESCE(model_alias, ''), auth_type, reasoning_effort, service_tier,
+				       response_service_tier, effective_service_tier, api_key_mask
+				FROM usage_events WHERE instance_id = ? AND timestamp_ms BETWEEN ? AND ?`,
+		},
+		{
+			name: "sliver-only",
+			sql: `EXPLAIN QUERY PLAN
+				SELECT model, provider, api_group_key, auth_index, source, executor_type,
+				       COALESCE(model_alias, ''), auth_type, reasoning_effort, service_tier,
+				       response_service_tier, effective_service_tier, api_key_mask
+				FROM usage_events WHERE instance_id = ? AND timestamp_ms BETWEEN ? AND ?`,
+		},
+	}
+
+	checkPlans := func(stage string) {
+		t.Helper()
+		for _, q := range queries {
+			rows, err := db.UsageReadSQL().QueryContext(ctx, q.sql, "default", 1795708800000, 1796000000000)
+			if err != nil {
+				t.Fatalf("%s/%s explain: %v", stage, q.name, err)
+			}
+			var details []string
+			for rows.Next() {
+				var id, parent, notused int
+				var detail string
+				if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+					rows.Close()
+					t.Fatal(err)
+				}
+				details = append(details, detail)
+			}
+			rows.Close()
+			joined := strings.Join(details, " | ")
+			if !strings.Contains(joined, "COVERING INDEX idx_usage_events_facets_cover") {
+				t.Fatalf("%s/%s did not use covering index: %s", stage, q.name, joined)
+			}
+		}
+	}
+
+	checkPlans("post-migrate")
+	if _, err := db.SQL.ExecContext(ctx, `ANALYZE`); err != nil {
+		t.Fatal(err)
+	}
+	checkPlans("post-analyze")
+
+	repo := New(db)
+	want, err := readFacetsIndividually(repo, ctx, "default", 1795708800000, 1796000000000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := repo.GetUsageFacets(ctx, "default", 1795708800000, 1796000000000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("facets after migration 083 mismatch\ngot:  %+v\nwant: %+v", got, want)
 	}
 }

@@ -22,7 +22,7 @@ const (
 	facetExactCacheLimit           = 32
 	facetMaxCachedDaysPerInstance  = 120
 	facetMaxDistinctPerDayDim      = 2000
-	facetMaxIncrementalCatchupRows = 5000
+	facetMaxIncrementalCatchupRows = 50000
 	usageEventPageCacheLimit       = 64
 )
 
@@ -54,6 +54,24 @@ type facetExactKey struct {
 	instanceID string
 	fromMS     int64
 	toMS       int64
+}
+
+type facetInFlightKey struct {
+	instanceID string
+	fromMS     int64
+	toMS       int64
+	dirtySeq   uint64
+}
+
+type facetInFlightCall struct {
+	done              chan struct{}
+	refs              int
+	finished          bool
+	cancel            context.CancelFunc
+	facets            UsageFacets
+	hasExactAppendSeq bool
+	exactAppendSeq    uint64
+	err               error
 }
 
 type facetExactEntry struct {
@@ -101,8 +119,9 @@ type usageReadCache struct {
 	maxEventID    int64
 	eventSpans    map[string][2]int64
 
-	facetExact map[facetExactKey]facetExactEntry
-	facetDays  map[string]*facetInstanceIndex
+	facetExact    map[facetExactKey]facetExactEntry
+	facetDays     map[string]*facetInstanceIndex
+	facetInFlight map[facetInFlightKey]*facetInFlightCall
 
 	eventPages   map[string]cachedEventPageEntry
 	slidingPages map[string]cachedSlidingPageEntry
@@ -116,6 +135,7 @@ func newUsageReadCache() *usageReadCache {
 		eventSpans:       make(map[string][2]int64),
 		facetExact:       make(map[facetExactKey]facetExactEntry),
 		facetDays:        make(map[string]*facetInstanceIndex),
+		facetInFlight:    make(map[facetInFlightKey]*facetInFlightCall),
 		eventPages:       make(map[string]cachedEventPageEntry),
 		slidingPages:     make(map[string]cachedSlidingPageEntry),
 	}
@@ -208,7 +228,7 @@ func (r *Repository) discoveredResourceClaimsForInstance(ctx context.Context, in
 		cache.mu.Unlock()
 	}
 
-	rows, err := r.SQL().QueryContext(ctx, `
+	rows, err := r.readSQL().QueryContext(ctx, `
 		SELECT cpa_auth_index, MIN(id), COALESCE(MIN(cpa_resource_name), '')
 		FROM discovered_resources
 		WHERE instance_id = ? AND cpa_auth_index IS NOT NULL AND cpa_auth_index <> ''
@@ -267,7 +287,7 @@ func (r *Repository) clientKeyAliasesSnapshot(ctx context.Context, instanceID st
 		cache.mu.Unlock()
 	}
 
-	rows, err := r.SQL().QueryContext(ctx, `
+	rows, err := r.readSQL().QueryContext(ctx, `
 		SELECT key_fingerprint, alias, version, created_at_ms, updated_at_ms
 		FROM client_key_aliases
 		WHERE instance_id = ?`, instanceID)
@@ -324,7 +344,7 @@ func (r *Repository) cachedMaxUsageEventID(ctx context.Context) (int64, error) {
 	}
 
 	var maxID int64
-	if err := r.SQL().QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM usage_events`).Scan(&maxID); err != nil {
+	if err := r.readSQL().QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM usage_events`).Scan(&maxID); err != nil {
 		return 0, fmt.Errorf("read usage event head id: %w", err)
 	}
 	if hasGate {
@@ -362,7 +382,7 @@ func (r *Repository) cachedUsageEventSpan(ctx context.Context, instanceID string
 		cache.mu.Unlock()
 	}
 
-	err = r.SQL().QueryRowContext(ctx, `
+	err = r.readSQL().QueryRowContext(ctx, `
 		SELECT COALESCE((SELECT timestamp_ms FROM usage_events WHERE instance_id = ? ORDER BY timestamp_ms ASC LIMIT 1), 0),
 		       COALESCE((SELECT timestamp_ms FROM usage_events WHERE instance_id = ? ORDER BY timestamp_ms DESC LIMIT 1), 0)`,
 		instanceID, instanceID).Scan(&firstMS, &lastMS)
@@ -601,7 +621,7 @@ func (r *Repository) scanFacetsRange(
 	fromMS, toMS int64,
 	totals *facetDimCounts,
 	dayBuckets map[int64]*facetDayBucket,
-	firstDay, lastDay int64,
+	firstDay, lastDay, maxDayID int64,
 ) error {
 	if fromMS > toMS {
 		return nil
@@ -609,7 +629,7 @@ func (r *Repository) scanFacetsRange(
 	var query string
 	if dayBuckets != nil {
 		query = `
-			SELECT timestamp_ms, model, provider, api_group_key, auth_index, source, executor_type,
+			SELECT id, timestamp_ms, model, provider, api_group_key, auth_index, source, executor_type,
 			       COALESCE(model_alias, ''), auth_type, reasoning_effort, service_tier,
 			       response_service_tier, effective_service_tier, api_key_mask
 			FROM usage_events WHERE instance_id = ? AND timestamp_ms BETWEEN ? AND ?`
@@ -620,20 +640,20 @@ func (r *Repository) scanFacetsRange(
 			       response_service_tier, effective_service_tier, api_key_mask
 			FROM usage_events WHERE instance_id = ? AND timestamp_ms BETWEEN ? AND ?`
 	}
-	rows, err := r.SQL().QueryContext(ctx, query, instanceID, fromMS, toMS)
+	rows, err := r.readSQL().QueryContext(ctx, query, instanceID, fromMS, toMS)
 	if err != nil {
 		return fmt.Errorf("read usage facets: %w", err)
 	}
 	defer rows.Close()
 
-	var tsMS int64
+	var id, tsMS int64
 	var model, provider, apiGroupKey, authIndex, source, executor string
 	var alias, authType, effort, requestedTier, responseTier, effectiveTier, mask string
 	var tiers tierResolverCache
 
 	for rows.Next() {
 		if dayBuckets != nil {
-			if err := rows.Scan(&tsMS, &model, &provider, &apiGroupKey, &authIndex, &source, &executor,
+			if err := rows.Scan(&id, &tsMS, &model, &provider, &apiGroupKey, &authIndex, &source, &executor,
 				&alias, &authType, &effort, &requestedTier, &responseTier, &effectiveTier, &mask); err != nil {
 				return fmt.Errorf("scan usage facets: %w", err)
 			}
@@ -649,7 +669,7 @@ func (r *Repository) scanFacetsRange(
 			alias, authType, effort, requestedTier, resolvedTier,
 		}
 		addFacetValues(totals, &values, mask)
-		if dayBuckets != nil {
+		if dayBuckets != nil && id <= maxDayID {
 			day := floorDivDay(tsMS)
 			if day >= firstDay && day <= lastDay {
 				bucket := dayBuckets[day]
@@ -681,7 +701,7 @@ func (r *Repository) catchUpFacetDayIndex(
 	watermarkID int64,
 	targetAppendSeq uint64,
 ) bool {
-	rows, err := r.SQL().QueryContext(ctx, `
+	rows, err := r.readSQL().QueryContext(ctx, `
 		SELECT id, timestamp_ms, model, provider, api_group_key, auth_index, source, executor_type,
 		       COALESCE(model_alias, ''), auth_type, reasoning_effort, service_tier,
 		       response_service_tier, effective_service_tier, api_key_mask
@@ -828,107 +848,235 @@ func (r *Repository) getUsageFacetsCached(ctx context.Context, instanceID string
 	if hasWholeDays {
 		wholeDayCount = lastDay - firstDay + 1
 	}
-	canUseDayIndex := hasGate && snapBefore.activeWriters == 0 && hasWholeDays && wholeDayCount <= facetMaxCachedDaysPerInstance
+	dayIndexEligible := hasGate && hasWholeDays && wholeDayCount <= facetMaxCachedDaysPerInstance
 
-	if canUseDayIndex {
-		// Check whether an instance day-index exists and needs incremental append catch-up.
-		cache.mu.Lock()
-		idx := cache.facetDays[instanceID]
-		var needCatchup bool
-		var catchupWatermark int64
-		var catchupOldAppendSeq uint64
-		if idx != nil && idx.dirtySeq == snapBefore.usageDirtySeq && len(idx.days) > 0 && idx.appendSeq != snapBefore.usageAppendSeq {
-			needCatchup = true
-			catchupWatermark = idx.watermarkID
-			catchupOldAppendSeq = idx.appendSeq
+	if dayIndexEligible && snapBefore.activeWriters == 0 {
+		facets, ok, err := r.tryUsageFacetsFromDayIndex(ctx, instanceID, fromMS, toMS, firstDay, lastDay, exactKey, snapBefore)
+		if err != nil {
+			return emptyUsageFacets(), err
 		}
-		cache.mu.Unlock()
-
-		if needCatchup {
-			r.catchUpFacetDayIndex(ctx, instanceID, snapBefore.usageDirtySeq, catchupOldAppendSeq, catchupWatermark, snapBefore.usageAppendSeq)
-		}
-
-		// Try assembling the whole UTC days from the cached day index.
-		var merged facetDimCounts
-		assembledFromIndex := false
-		cache.mu.Lock()
-		idx = cache.facetDays[instanceID]
-		if idx != nil && idx.dirtySeq == snapBefore.usageDirtySeq && idx.appendSeq == snapBefore.usageAppendSeq {
-			allCovered := true
-			for d := firstDay; d <= lastDay; d++ {
-				bucket, ok := idx.days[d]
-				if !ok || bucket.overflowed {
-					allCovered = false
-					break
-				}
-			}
-			if allCovered {
-				merged = newFacetDimCounts()
-				for d := firstDay; d <= lastDay; d++ {
-					mergeFacetDimCounts(&merged, &idx.days[d].counts)
-				}
-				assembledFromIndex = true
-			}
-		}
-		cache.mu.Unlock()
-
-		if assembledFromIndex {
-			leftEnd := firstDay*DayBucketMS - 1
-			rightStart := (lastDay + 1) * DayBucketMS
-			if fromMS <= leftEnd {
-				if err := r.scanFacetsRange(ctx, instanceID, fromMS, leftEnd, &merged, nil, 0, 0); err != nil {
-					return emptyUsageFacets(), err
-				}
-			}
-			if rightStart <= toMS {
-				if err := r.scanFacetsRange(ctx, instanceID, rightStart, toMS, &merged, nil, 0, 0); err != nil {
-					return emptyUsageFacets(), err
-				}
-			}
-			snapAfter, _ := r.mutationSnap()
-			if snapAfter.activeWriters == 0 &&
-				snapAfter.usageDirtySeq == snapBefore.usageDirtySeq &&
-				snapAfter.usageAppendSeq == snapBefore.usageAppendSeq {
-				facets := finalizeFacetCounts(&merged)
-				r.storeExactFacetCache(exactKey, facets, snapAfter)
-				return facets, nil
-			}
-			// A concurrent write landed during the sliver scan; fall through to a fresh full scan.
+		if ok {
+			return facets, nil
 		}
 	}
 
-	// Single-pass full scan, optionally populating the per-instance day-bucket index.
-	snapScanBefore, _ := r.mutationSnap()
-	populateDays := hasGate && snapScanBefore.activeWriters == 0 && hasWholeDays && wholeDayCount <= facetMaxCachedDaysPerInstance
-	var dayBuckets map[int64]*facetDayBucket
-	var maxID int64
-	if populateDays {
-		if err := r.SQL().QueryRowContext(ctx,
-			`SELECT COALESCE(MAX(id), 0) FROM usage_events WHERE instance_id = ?`, instanceID).Scan(&maxID); err == nil {
-			dayBuckets = make(map[int64]*facetDayBucket, int(wholeDayCount))
-		} else {
-			populateDays = false
+	// Deduplicate concurrent cold scans for the same window so browser retries
+	// or multiple open tabs share one scan without saturating reader connections.
+	runFullScan := func(scanCtx context.Context) (UsageFacets, bool, uint64, error) {
+		snapScanBefore, _ := r.mutationSnap()
+		populateDays := dayIndexEligible && snapScanBefore.activeWriters == 0
+		var dayBuckets map[int64]*facetDayBucket
+		var maxID int64
+		if populateDays {
+			if err := r.readSQL().QueryRowContext(scanCtx,
+				`SELECT COALESCE(MAX(id), 0) FROM usage_events WHERE instance_id = ?`, instanceID).Scan(&maxID); err == nil {
+				dayBuckets = make(map[int64]*facetDayBucket, int(wholeDayCount))
+			} else {
+				populateDays = false
+			}
 		}
+
+		totals := newFacetDimCounts()
+		if err := r.scanFacetsRange(scanCtx, instanceID, fromMS, toMS, &totals, dayBuckets, firstDay, lastDay, maxID); err != nil {
+			return emptyUsageFacets(), false, 0, err
+		}
+		facets := finalizeFacetCounts(&totals)
+
+		hasExact := false
+		var exactAppendSeq uint64
+		if hasGate {
+			snapScanAfter, _ := r.mutationSnap()
+			if snapScanBefore.activeWriters == 0 && snapScanAfter.activeWriters == 0 &&
+				snapScanBefore.usageDirtySeq == snapScanAfter.usageDirtySeq {
+				if snapScanBefore.usageAppendSeq == snapScanAfter.usageAppendSeq {
+					r.storeExactFacetCache(exactKey, facets, snapScanAfter)
+					hasExact = true
+					exactAppendSeq = snapScanAfter.usageAppendSeq
+				}
+				if populateDays {
+					// Rows with id <= maxID are immutable across append-only writes; store at
+					// snapScanBefore so live appends during the scan do not discard the day index.
+					r.storeFacetDayBuckets(instanceID, firstDay, lastDay, dayBuckets, maxID, snapScanBefore)
+				}
+			}
+		}
+		return facets, hasExact, exactAppendSeq, nil
 	}
 
-	totals := newFacetDimCounts()
-	if err := r.scanFacetsRange(ctx, instanceID, fromMS, toMS, &totals, dayBuckets, firstDay, lastDay); err != nil {
+	if cache == nil || !hasGate {
+		facets, _, _, err := runFullScan(ctx)
+		return facets, err
+	}
+	inFlightKey := facetInFlightKey{
+		instanceID: instanceID,
+		fromMS:     fromMS,
+		toMS:       toMS,
+		dirtySeq:   snapBefore.usageDirtySeq,
+	}
+	facets, isLeader, hasExact, exactAppendSeq, err := r.runFacetScanDeduped(ctx, inFlightKey, runFullScan)
+	if err != nil {
 		return emptyUsageFacets(), err
 	}
-	facets := finalizeFacetCounts(&totals)
-
-	if hasGate {
-		snapScanAfter, _ := r.mutationSnap()
-		if snapScanBefore.activeWriters == 0 && snapScanAfter.activeWriters == 0 &&
-			snapScanBefore.usageDirtySeq == snapScanAfter.usageDirtySeq &&
-			snapScanBefore.usageAppendSeq == snapScanAfter.usageAppendSeq {
-			r.storeExactFacetCache(exactKey, facets, snapScanAfter)
-			if populateDays {
-				r.storeFacetDayBuckets(instanceID, firstDay, lastDay, dayBuckets, maxID, snapScanAfter)
-			}
+	if isLeader || (snapBefore.activeWriters == 0 && hasExact && exactAppendSeq == snapBefore.usageAppendSeq) {
+		return facets, nil
+	}
+	// A follower arrived after an append the leader may not have seen. Try assembling
+	// from the freshly populated day index (fast incremental catch-up) before rescanning.
+	if snapNow, ok := r.mutationSnap(); ok && dayIndexEligible && snapNow.activeWriters == 0 {
+		if caught, hit, err := r.tryUsageFacetsFromDayIndex(ctx, instanceID, fromMS, toMS, firstDay, lastDay, exactKey, snapNow); err != nil {
+			return emptyUsageFacets(), err
+		} else if hit {
+			return caught, nil
 		}
 	}
-	return facets, nil
+	fresh, _, _, err := runFullScan(ctx)
+	return fresh, err
+}
+
+func (r *Repository) tryUsageFacetsFromDayIndex(
+	ctx context.Context,
+	instanceID string,
+	fromMS, toMS int64,
+	firstDay, lastDay int64,
+	exactKey facetExactKey,
+	snapBefore mutationSnapshot,
+) (UsageFacets, bool, error) {
+	cache := r.readCache()
+	if cache == nil {
+		return emptyUsageFacets(), false, nil
+	}
+	cache.mu.Lock()
+	idx := cache.facetDays[instanceID]
+	var needCatchup bool
+	var catchupWatermark int64
+	var catchupOldAppendSeq uint64
+	if idx != nil && idx.dirtySeq == snapBefore.usageDirtySeq && len(idx.days) > 0 && idx.appendSeq != snapBefore.usageAppendSeq {
+		needCatchup = true
+		catchupWatermark = idx.watermarkID
+		catchupOldAppendSeq = idx.appendSeq
+	}
+	cache.mu.Unlock()
+
+	if needCatchup {
+		r.catchUpFacetDayIndex(ctx, instanceID, snapBefore.usageDirtySeq, catchupOldAppendSeq, catchupWatermark, snapBefore.usageAppendSeq)
+	}
+
+	var merged facetDimCounts
+	assembledFromIndex := false
+	cache.mu.Lock()
+	idx = cache.facetDays[instanceID]
+	if idx != nil && idx.dirtySeq == snapBefore.usageDirtySeq && idx.appendSeq == snapBefore.usageAppendSeq {
+		allCovered := true
+		for d := firstDay; d <= lastDay; d++ {
+			bucket, ok := idx.days[d]
+			if !ok || bucket.overflowed {
+				allCovered = false
+				break
+			}
+		}
+		if allCovered {
+			merged = newFacetDimCounts()
+			for d := firstDay; d <= lastDay; d++ {
+				mergeFacetDimCounts(&merged, &idx.days[d].counts)
+			}
+			assembledFromIndex = true
+		}
+	}
+	cache.mu.Unlock()
+
+	if !assembledFromIndex {
+		return emptyUsageFacets(), false, nil
+	}
+	leftEnd := firstDay*DayBucketMS - 1
+	rightStart := (lastDay + 1) * DayBucketMS
+	if fromMS <= leftEnd {
+		if err := r.scanFacetsRange(ctx, instanceID, fromMS, leftEnd, &merged, nil, 0, 0, 0); err != nil {
+			return emptyUsageFacets(), false, err
+		}
+	}
+	if rightStart <= toMS {
+		if err := r.scanFacetsRange(ctx, instanceID, rightStart, toMS, &merged, nil, 0, 0, 0); err != nil {
+			return emptyUsageFacets(), false, err
+		}
+	}
+	snapAfter, _ := r.mutationSnap()
+	if snapAfter.activeWriters == 0 &&
+		snapAfter.usageDirtySeq == snapBefore.usageDirtySeq &&
+		snapAfter.usageAppendSeq == snapBefore.usageAppendSeq {
+		facets := finalizeFacetCounts(&merged)
+		r.storeExactFacetCache(exactKey, facets, snapAfter)
+		return facets, true, nil
+	}
+	// A concurrent write landed during the sliver scan; caller falls back to a fresh scan.
+	return emptyUsageFacets(), false, nil
+}
+
+func (r *Repository) runFacetScanDeduped(
+	ctx context.Context,
+	key facetInFlightKey,
+	fn func(context.Context) (UsageFacets, bool, uint64, error),
+) (UsageFacets, bool, bool, uint64, error) {
+	cache := r.readCache()
+	cache.mu.Lock()
+	if existing, ok := cache.facetInFlight[key]; ok {
+		existing.refs++
+		cache.mu.Unlock()
+		facets, hasExact, exactAppendSeq, err := waitFacetInFlight(ctx, cache, key, existing)
+		return facets, false, hasExact, exactAppendSeq, err
+	}
+	scanCtx, scanCancel := context.WithCancel(context.Background())
+	call := &facetInFlightCall{
+		done:   make(chan struct{}),
+		refs:   1,
+		cancel: scanCancel,
+	}
+	cache.facetInFlight[key] = call
+	cache.mu.Unlock()
+
+	go func() {
+		facets, hasExact, exactAppendSeq, err := fn(scanCtx)
+		call.facets = facets
+		call.hasExactAppendSeq = hasExact
+		call.exactAppendSeq = exactAppendSeq
+		call.err = err
+		cache.mu.Lock()
+		call.finished = true
+		if cache.facetInFlight[key] == call {
+			delete(cache.facetInFlight, key)
+		}
+		cache.mu.Unlock()
+		close(call.done)
+		scanCancel()
+	}()
+	facets, hasExact, exactAppendSeq, err := waitFacetInFlight(ctx, cache, key, call)
+	return facets, true, hasExact, exactAppendSeq, err
+}
+
+func waitFacetInFlight(
+	ctx context.Context,
+	cache *usageReadCache,
+	key facetInFlightKey,
+	call *facetInFlightCall,
+) (UsageFacets, bool, uint64, error) {
+	select {
+	case <-call.done:
+		if call.err != nil {
+			return emptyUsageFacets(), false, 0, call.err
+		}
+		return cloneUsageFacets(call.facets), call.hasExactAppendSeq, call.exactAppendSeq, nil
+	case <-ctx.Done():
+		cache.mu.Lock()
+		call.refs--
+		shouldCancel := call.refs == 0 && !call.finished
+		if shouldCancel && cache.facetInFlight[key] == call {
+			delete(cache.facetInFlight, key)
+		}
+		cache.mu.Unlock()
+		if shouldCancel {
+			call.cancel()
+		}
+		return emptyUsageFacets(), false, 0, ctx.Err()
+	}
 }
 
 func (r *Repository) storeExactFacetCache(key facetExactKey, facets UsageFacets, snap mutationSnapshot) {
@@ -962,6 +1110,9 @@ func (r *Repository) storeFacetDayBuckets(
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
 	idx := cache.facetDays[instanceID]
+	if idx != nil && idx.dirtySeq == snap.usageDirtySeq && idx.watermarkID > maxID {
+		return
+	}
 	if idx == nil || idx.dirtySeq != snap.usageDirtySeq || idx.appendSeq != snap.usageAppendSeq || idx.watermarkID != maxID {
 		idx = &facetInstanceIndex{
 			dirtySeq:    snap.usageDirtySeq,

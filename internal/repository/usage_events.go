@@ -310,7 +310,7 @@ func (r *Repository) countUsageEventsIngestedAfter(ctx context.Context, filter U
 	}
 	query := `SELECT COUNT(1) FROM ` + from + ` WHERE ` + strings.Join(where, " AND ")
 	var count int64
-	if err := r.SQL().QueryRowContext(ctx, query, args...).Scan(&count); err != nil {
+	if err := r.readSQL().QueryRowContext(ctx, query, args...).Scan(&count); err != nil {
 		return 0, fmt.Errorf("count usage events ingested since id: %w", err)
 	}
 	return count, nil
@@ -463,7 +463,7 @@ func (r *Repository) queryUsageEventRows(ctx context.Context, query string, args
 }
 
 func (r *Repository) queryUsageEventRowsCap(ctx context.Context, initCap int, query string, args ...any) ([]UsageEventRow, error) {
-	rows, err := r.SQL().QueryContext(ctx, query, args...)
+	rows, err := r.readSQL().QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("list usage events: %w", err)
 	}
@@ -619,7 +619,7 @@ func (r *Repository) GetUsageEvent(ctx context.Context, id int64) (UsageEventRow
 	var costUSD sql.NullFloat64
 	var accounting, structuredUsage sql.NullString
 	var storedClientAgent string
-	err := r.SQL().QueryRowContext(ctx, `
+	err := r.readSQL().QueryRowContext(ctx, `
 		SELECT e.id, e.instance_id, e.event_key, e.request_id, e.timestamp_ms,
 		       e.provider, e.endpoint, e.executor_type, e.auth_type, e.auth_index,
 		       e.api_group_key, e.api_group_label, e.api_key_mask, e.source, e.model, e.model_alias, e.reasoning_effort,
@@ -686,7 +686,7 @@ func (r *Repository) CorrelatedErrorEvents(ctx context.Context, authIndex string
 	if windowMS <= 0 {
 		windowMS = 2 * 60 * 1000
 	}
-	rows, err := r.SQL().QueryContext(ctx, `
+	rows, err := r.readSQL().QueryContext(ctx, `
 		SELECT id, instance_id, event_key, provider, model, auth_index, status_code, code,
 		       body, retryable, auth_status, auth_disabled, auth_unavailable, quota_exceeded,
 		       quota_reason, next_retry_after_ms, next_recover_at_ms, backoff_level, timestamp_ms
@@ -813,7 +813,7 @@ func (r *Repository) ClientKeyUsage(ctx context.Context, instanceID string, from
 	if instanceID == "" {
 		return result, nil
 	}
-	rows, err := r.SQL().QueryContext(ctx, `
+	rows, err := r.readSQL().QueryContext(ctx, `
 		SELECT api_group_key,
 		       COUNT(1),
 		       COALESCE(SUM(failed), 0),
@@ -861,7 +861,7 @@ func (r *Repository) ClientKeyUsageWithBuckets(ctx context.Context, instanceID s
 	if instanceID == "" {
 		return result, nil
 	}
-	rows, err := r.SQL().QueryContext(ctx, `
+	rows, err := r.readSQL().QueryContext(ctx, `
 		SELECT api_group_key,
 		       (timestamp_ms / ?) * ? AS start_ms,
 		       COUNT(1),
@@ -1291,7 +1291,7 @@ func (r *Repository) resolveEventCursor(ctx context.Context, instanceID string, 
 		return cursor, nil
 	}
 	var timestampMS int64
-	err := r.SQL().QueryRowContext(ctx,
+	err := r.readSQL().QueryRowContext(ctx,
 		`SELECT timestamp_ms FROM usage_events WHERE instance_id = ? AND id = ?`,
 		instanceID, cursor.ID).Scan(&timestampMS)
 	if errors.Is(err, sql.ErrNoRows) {
