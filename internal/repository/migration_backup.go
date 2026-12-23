@@ -23,6 +23,7 @@ import (
 )
 
 const migrationBackupMagic = "oh-my-cpa/sqlite-backup-v2\n"
+const DefaultMigrationBackupRetention = 1
 
 func (db *DB) createMigrationBackup(ctx context.Context, migrationVersion int) error {
 	if db == nil || db.SQL == nil || db.cipher == nil {
@@ -367,7 +368,7 @@ func writePrivateFile(path string, data []byte) error {
 
 func retainBackups(directory string, retention int) error {
 	if retention <= 0 {
-		retention = 5
+		retention = DefaultMigrationBackupRetention
 	}
 	entries, err := os.ReadDir(directory)
 	if err != nil {

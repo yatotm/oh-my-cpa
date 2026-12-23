@@ -179,7 +179,7 @@ func newApp(ctx context.Context, cfg config.Config, logger *slog.Logger) (*App, 
 		}
 	}
 	db, err := repository.Open(ctx, cfg.DatabasePath,
-		repository.WithMigrationBackup(cipher, filepath.Join(dataDir, "backups"), 5),
+		repository.WithMigrationBackup(cipher, filepath.Join(dataDir, "backups"), repository.DefaultMigrationBackupRetention),
 		repository.WithSQLiteTuning(repository.SQLiteTuning{
 			CacheSizeMB: cfg.SQLite.CacheSizeMB,
 			MmapSizeMB:  cfg.SQLite.MmapSizeMB,

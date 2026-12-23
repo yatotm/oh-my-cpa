@@ -29,7 +29,7 @@ func TestMigrationBackupRecoversInterruptedAttempt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	database, err := Open(ctx, filepath.Join(directory, "source.db"), WithMigrationBackup(cipher, backupDir, 2))
+	database, err := Open(ctx, filepath.Join(directory, "source.db"), WithMigrationBackup(cipher, backupDir, 0))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -41,11 +41,12 @@ func TestMigrationBackupRecoversInterruptedAttempt(t *testing.T) {
 	if err != nil || len(files) != 1 {
 		t.Fatalf("backups = %v, err = %v", files, err)
 	}
-	content, err := os.ReadFile(files[0])
+	previous := files[0]
+	content, err := os.ReadFile(previous)
 	if err != nil {
 		t.Fatal(err)
 	}
-	digest, err := os.ReadFile(files[0] + ".sha256")
+	digest, err := os.ReadFile(previous + ".sha256")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,13 +90,11 @@ func TestMigrationBackupRecoversInterruptedAttempt(t *testing.T) {
 			t.Fatalf("expected disk refusal, got %v", err)
 		}
 		files, err := filepath.Glob(filepath.Join(backupDir, "*.db.enc"))
-		if err != nil || len(files) != 2 {
-			t.Fatalf("retry retained %d backups, want 2: %v", len(files), err)
+		if err != nil || len(files) != 1 || files[0] != previous {
+			t.Fatalf("retry backups = %v, want only %s, err = %v", files, previous, err)
 		}
-		for _, path := range files {
-			if err := RestoreBackupSmoke(ctx, path, cipher); err != nil {
-				t.Fatalf("retained recovery point: %v", err)
-			}
+		if err := RestoreBackupSmoke(ctx, previous, cipher); err != nil {
+			t.Fatalf("retained recovery point: %v", err)
 		}
 		for _, workspace := range workspaces {
 			if _, err := os.Stat(filepath.Join(backupDir, workspace)); !os.IsNotExist(err) {
@@ -106,22 +105,27 @@ func TestMigrationBackupRecoversInterruptedAttempt(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(backupDir, "unrelated", "partial.db")); err != nil {
 		t.Fatalf("unrelated file changed: %v", err)
 	}
+	stamp := time.Unix(100, 0)
+	if err := os.Chtimes(previous, stamp, stamp); err != nil {
+		t.Fatal(err)
+	}
 	database.backup.FreeSpace = func(string) (uint64, error) { return 1 << 40, nil }
-	if err := database.createMigrationBackup(ctx, 57); err != nil {
+	if err := database.createMigrationBackup(ctx, 58); err != nil {
 		t.Fatal(err)
 	}
 	files, err = filepath.Glob(filepath.Join(backupDir, "*.db.enc"))
-	if err != nil || len(files) != 2 {
+	if err != nil || len(files) != 1 || !strings.HasSuffix(files[0], "-before-migration-58.db.enc") {
 		t.Fatalf("successful retry backups = %v, err = %v", files, err)
 	}
-	for _, path := range files {
-		if err := RestoreBackupSmoke(ctx, path, cipher); err != nil {
-			t.Fatal(err)
-		}
-		info, err := os.Stat(path)
-		if err != nil || info.Mode().Perm() != 0o600 {
-			t.Fatalf("backup permissions: %v, %v", info, err)
-		}
+	if _, err := os.Stat(previous + ".sha256"); !os.IsNotExist(err) {
+		t.Fatalf("old backup digest was not removed: %v", err)
+	}
+	if err := RestoreBackupSmoke(ctx, files[0], cipher); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(files[0])
+	if err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("backup permissions: %v, %v", info, err)
 	}
 }
 
