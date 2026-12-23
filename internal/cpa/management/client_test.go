@@ -8,7 +8,10 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -17,15 +20,15 @@ func TestClientUsesManagementAuthorizationAndDecodesResponses(t *testing.T) {
 	t.Parallel()
 	const key = "management-secret"
 	server := newV8Server(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		if request.URL.Path != "/v0/management/codex-api-key" {
+		if request.URL.Path != "/v8/management/config/api-keys/codex" {
 			t.Fatalf("request path = %q", request.URL.Path)
 		}
 		if got := request.Header.Get("Authorization"); got != "Bearer "+key {
 			t.Fatalf("authorization = %q", got)
 		}
 		writer.Header().Set("Content-Type", "application/json")
-		writer.Header().Set("X-CLIProxyAPI-Version", "7.1.2")
-		_, _ = writer.Write([]byte(`{"codex-api-key":[{"api-key":"secret","auth-index":"a1","base-url":"https://api.example.test"}]}`))
+		writer.Header().Set("X-CLIProxyAPI-Version", "8.1.29")
+		_, _ = writer.Write([]byte(`[{"name":"codex-1","base-url":"https://api.example.test","keys":[{"api-key":"secret","auth_index":"a1"}]}]`))
 	}))
 	defer server.Close()
 
@@ -33,7 +36,7 @@ func TestClientUsesManagementAuthorizationAndDecodesResponses(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	entries, err := client.ConfigAPIKeys(context.Background(), ConfigFamilyCodex)
+	entries, err := client.EditableConfigAPIKeys(context.Background(), ConfigFamilyCodex)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -160,9 +163,12 @@ func TestClientAuthFileMutationsUseFixedEndpoints(t *testing.T) {
 	var seen []observation
 	server := newV8Server(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		// A status change can make CPA save the configuration file, so the client
-		// first reads whether it is still a legacy one.
-		if request.URL.Path == "/v0/management/config.yaml" {
-			_, _ = writer.Write([]byte("config-version: 8\n"))
+		// first reads the exact stored bytes via ?raw=true to check whether it is
+		// still a legacy file and capture a backup.
+		if request.URL.Path == "/v8/management/config.yaml" && request.URL.Query().Get("raw") == "true" {
+			const rawYAML = "config-version: 8\n"
+			writer.Header().Set("ETag", storedConfigVersion(rawYAML))
+			_, _ = writer.Write([]byte(rawYAML))
 			return
 		}
 		body, _ := io.ReadAll(request.Body)
@@ -344,16 +350,17 @@ func TestListAllConfiguredModels(t *testing.T) {
 			_, _ = w.Write([]byte(`{}`))
 		case "/v8/management/credentials":
 			_, _ = w.Write([]byte(`{"files":[{"models":[{"id":"claude-3-7-sonnet"}]}]}`))
-		case "/v0/management/codex-api-key":
-			_, _ = w.Write([]byte(`{"codex-api-key":[{"models":[{"name":"gpt-5","alias":"gpt-5-alias"}]},{"excluded-models":["*"],"models":[{"name":"disabled-codex"}]}]}`))
-		case "/v0/management/openai-compatibility":
-			_, _ = w.Write([]byte(`{"openai-compatibility":[{"models":[{"name":"deepseek-chat"}]},{"disabled":true,"models":[{"name":"disabled-openai"}]}]}`))
-		case "/v0/management/claude-api-key":
-			_, _ = w.Write([]byte(`{"claude-api-key":[{"models":[{"name":"claude-3-5-sonnet"}]},{"excluded-models":["*"],"models":[{"name":"disabled-claude"}]}]}`))
-		case "/v0/management/gemini-api-key":
-			_, _ = w.Write([]byte(`{"gemini-api-key":[{"models":[{"name":"gemini-2.5-flash"}]},{"excluded-models":["*"],"models":[{"name":"disabled-gemini"}]}]}`))
+		case "/v8/management/config/api-keys/codex":
+			_, _ = w.Write([]byte(`[{"name":"codex-1","base-url":"https://codex.example.test/v1","keys":[{"api-key":"ck1","models":[{"name":"gpt-5","alias":"gpt-5-alias"}]},{"api-key":"ck2","excluded-models":["*"],"models":[{"name":"disabled-codex"}]}]}]`))
+		case "/v8/management/config/api-keys/openai-compatibility":
+			_, _ = w.Write([]byte(`[{"name":"oai-1","base-url":"https://oai.example.test/v1","models":[{"name":"deepseek-chat"}]},{"name":"oai-2","base-url":"https://oai2.example.test/v1","disabled":true,"models":[{"name":"disabled-openai"}]}]`))
+		case "/v8/management/config/api-keys/claude":
+			_, _ = w.Write([]byte(`[{"name":"claude-1","keys":[{"api-key":"ak1","models":[{"name":"claude-3-5-sonnet"}]},{"api-key":"ak2","excluded-models":["*"],"models":[{"name":"disabled-claude"}]}]}]`))
+		case "/v8/management/config/api-keys/gemini":
+			_, _ = w.Write([]byte(`[{"name":"gemini-1","keys":[{"api-key":"gk1","models":[{"name":"gemini-2.5-flash"}]},{"api-key":"gk2","excluded-models":["*"],"models":[{"name":"disabled-gemini"}]}]}]`))
 		default:
-			http.NotFound(w, r)
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":"not_found"}`))
 		}
 	}))
 	defer server.Close()
@@ -419,6 +426,10 @@ func TestConfiguredModelCatalogKeepsItsFailuresTypeable(t *testing.T) {
 			if request.URL.Path == "/v8/management/credentials" {
 				writer.WriteHeader(status)
 				_, _ = writer.Write([]byte(`{"error":"cannot list auth files"}`))
+				return
+			}
+			if strings.HasPrefix(request.URL.Path, "/v8/management/config/api-keys/") {
+				_, _ = writer.Write([]byte(`[]`))
 				return
 			}
 			_, _ = writer.Write([]byte(`{}`))
@@ -498,10 +509,95 @@ func TestPricingEndpointHostDoesNotCarryCredentials(t *testing.T) {
 
 func TestConfiguredModelRoutesRetainPrefixesAndAliases(t *testing.T) {
 	t.Parallel()
-	routes := configuredModelRoutes([]ModelAlias{{Name: " gpt-5 ", Alias: " fast "}, {Name: "claude-sonnet"}, {Alias: "invalid"}}, "team")
-	if len(routes) != 2 || routes[0].UpstreamModel != "gpt-5" || routes[0].CallPoint != "team/fast" || routes[1].CallPoint != "team/claude-sonnet" {
-		t.Fatalf("routes = %#v", routes)
+	for _, rawPrefix := range []string{"team", "/team/", " /team/ ", "team/"} {
+		routes := configuredModelRoutes([]ModelAlias{{Name: " gpt-5 ", Alias: " fast "}, {Name: "claude-sonnet"}, {Alias: "invalid"}}, rawPrefix)
+		if len(routes) != 2 || routes[0].UpstreamModel != "gpt-5" || routes[0].CallPoint != "team/fast" || routes[1].CallPoint != "team/claude-sonnet" {
+			t.Fatalf("prefix %q -> routes = %#v", rawPrefix, routes)
+		}
 	}
+	unprefixed := configuredModelRoutes([]ModelAlias{{Name: "gpt-5"}}, "  /  ")
+	if len(unprefixed) != 1 || unprefixed[0].CallPoint != "gpt-5" {
+		t.Fatalf("blank/slash prefix -> routes = %#v", unprefixed)
+	}
+}
+
+func TestListConfiguredModelSnapshotNormalizesRoutePrefixAndFailsOnMissingFamilyRoute(t *testing.T) {
+	t.Parallel()
+	t.Run("normalizes_route_prefix_without_mutating_stored_prefix", func(t *testing.T) {
+		server := newV8Server(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/v8/management/config/oauth/model-alias":
+				_, _ = w.Write([]byte(`{}`))
+			case "/v8/management/credentials":
+				_, _ = w.Write([]byte(`{"files":[]}`))
+			case "/v8/management/config/api-keys/claude":
+				_, _ = w.Write([]byte(`[{"name":"claude-1","prefix":" /team/ ","keys":[{"api-key":"ak1","models":[{"name":"claude-sonnet"}]}]}]`))
+			case "/v8/management/config/api-keys/openai-compatibility":
+				_, _ = w.Write([]byte(`[{"name":"relay","base-url":"https://relay.test/v1","prefix":"/edge/","models":[{"name":"deepseek-chat"}],"keys":[{"api-key":"ok1"}]}]`))
+			default:
+				if strings.HasPrefix(r.URL.Path, "/v8/management/config/api-keys/") {
+					w.WriteHeader(http.StatusNotFound)
+					_, _ = w.Write([]byte(`{"error":"not_found"}`))
+					return
+				}
+				_, _ = w.Write([]byte(`{}`))
+			}
+		}))
+		t.Cleanup(server.Close)
+
+		client, err := NewClient(server.URL, "key", time.Second, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		snapshot, err := client.ListConfiguredModelSnapshot(context.Background())
+		if err != nil {
+			t.Fatalf("ListConfiguredModelSnapshot failed: %v", err)
+		}
+		byID := map[string]ConfiguredModelProvider{}
+		for _, p := range snapshot.Providers {
+			byID[p.ID] = p
+		}
+		if p := byID["claude-0"]; p.Prefix != " /team/ " || len(p.Routes) != 1 || p.Routes[0].CallPoint != "team/claude-sonnet" {
+			t.Fatalf("claude provider = %+v, want stored Prefix preserved and CallPoint team/claude-sonnet", p)
+		}
+		if p := byID["openai-compat-0"]; p.Prefix != "/edge/" || len(p.Routes) != 1 || p.Routes[0].CallPoint != "edge/deepseek-chat" {
+			t.Fatalf("openai-compat provider = %+v, want stored Prefix preserved and CallPoint edge/deepseek-chat", p)
+		}
+	})
+
+	t.Run("plain_404_on_v8_family_route_fails_snapshot_instead_of_empty", func(t *testing.T) {
+		server := newV8Server(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/v8/management/config/oauth/model-alias":
+				_, _ = w.Write([]byte(`{}`))
+			case "/v8/management/credentials":
+				_, _ = w.Write([]byte(`{"files":[]}`))
+			case "/v8/management/config/api-keys/claude":
+				// Plain 404 (not CPA's {"error":"not_found"} unset-path marker).
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte(`{"error":"route missing"}`))
+			default:
+				if strings.HasPrefix(r.URL.Path, "/v8/management/config/api-keys/") {
+					_, _ = w.Write([]byte(`[]`))
+					return
+				}
+				_, _ = w.Write([]byte(`{}`))
+			}
+		}))
+		t.Cleanup(server.Close)
+
+		client, err := NewClient(server.URL, "key", time.Second, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := client.ListConfiguredModelSnapshot(context.Background()); err == nil {
+			t.Fatal("expected plain 404 family route failure to fail ListConfiguredModelSnapshot")
+		} else if !strings.Contains(err.Error(), "claude") {
+			t.Fatalf("expected error to name claude family, got %v", err)
+		}
+	})
 }
 
 func TestServerIDReadsEndpointNormalizesAndFallsBackToHeader(t *testing.T) {
@@ -695,5 +791,233 @@ func TestReleaseSessionAffinityClientContract(t *testing.T) {
 		if !IsMissingCapability(err) || errors.Is(err, ErrSessionAffinityCredentialNotFound) {
 			t.Fatalf("%s: err = %v, want IsMissingCapability=true", tc.name, err)
 		}
+	}
+}
+
+func TestAuthFilesCoalescesInFlightPerGatewayAndKeyAndInvalidatesOnMutations(t *testing.T) {
+	t.Parallel()
+	const validKey = "secret-v1"
+	const otherKey = "secret-v2"
+
+	var (
+		mu             sync.Mutex
+		disabled       bool
+		blockFirstRead = true
+		firstEntered   = make(chan struct{})
+		releaseFirst   = make(chan struct{})
+		enterOnce      sync.Once
+		validReads     atomic.Int64
+		otherReads     atomic.Int64
+	)
+
+	server := newV8Server(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-CPA-Version", "8.1.33")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v8/management/credentials":
+			auth := r.Header.Get("Authorization")
+			if auth == "Bearer "+otherKey {
+				otherReads.Add(1)
+				_, _ = w.Write([]byte(`{"files":[{"name":"other.json","auth_index":"idx-other","provider":"codex"}]}`))
+				return
+			}
+			if auth != "Bearer "+validKey {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			validReads.Add(1)
+			mu.Lock()
+			shouldBlock := blockFirstRead
+			if shouldBlock {
+				blockFirstRead = false
+			}
+			mu.Unlock()
+			if shouldBlock {
+				enterOnce.Do(func() { close(firstEntered) })
+				select {
+				case <-releaseFirst:
+				case <-r.Context().Done():
+					return
+				}
+			}
+			mu.Lock()
+			isDisabled := disabled
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"files": []map[string]any{{
+					"name":       "codex-1.json",
+					"auth_index": "idx-1",
+					"provider":   "codex",
+					"disabled":   isDisabled,
+				}},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v8/management/routing/cooldown/reset":
+			mu.Lock()
+			disabled = true
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(server.Close)
+	var releaseOnce sync.Once
+	unblockFirst := func() { releaseOnce.Do(func() { close(releaseFirst) }) }
+	t.Cleanup(unblockFirst)
+
+	store := newCredentialCacheStore()
+	newScopedClient := func(key string) *Client {
+		c, err := NewClient(server.URL, key, 2*time.Second, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.credCache = store
+		return c
+	}
+
+	clientA := newScopedClient(validKey)
+	clientB := newScopedClient(validKey)
+	clientOther := newScopedClient(otherKey)
+
+	// Warm v8 gate so only /credentials requests are measured below.
+	if ok, err := clientA.SupportsManagementV8(context.Background()); err != nil || !ok {
+		t.Fatalf("SupportsManagementV8 = (%t, %v)", ok, err)
+	}
+
+	// 1. Concurrent AuthFiles, AuthFilesWithMeta, and Health across separate Client
+	// instances sharing (baseURL, managementKey) coalesce into 1 upstream call.
+	cancelCtx, cancelFirst := context.WithCancel(context.Background())
+	firstErrCh := make(chan error, 1)
+	go func() {
+		_, err := clientA.AuthFiles(cancelCtx)
+		firstErrCh <- err
+	}()
+	select {
+	case <-firstEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first AuthFiles request")
+	}
+
+	var (
+		wg         sync.WaitGroup
+		respB      AuthFilesResponse
+		metaB      ResponseMeta
+		respC      AuthFilesResponse
+		healthErr  error
+		errB, errC error
+		sharedB    bool
+	)
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		respB, metaB, sharedB, errB = clientB.AuthFilesWithMetaShared(context.Background())
+	}()
+	go func() {
+		defer wg.Done()
+		respC, errC = clientA.AuthFiles(context.Background())
+	}()
+	go func() {
+		defer wg.Done()
+		healthErr = clientB.Health(context.Background())
+	}()
+
+	// Wait deterministically until all 4 waiters (first + B + C + Health) have
+	// joined the active in-flight call so later mutation/cancellation checks
+	// cannot race with goroutine scheduling under -race / CPU load.
+	flightKey := strconv.FormatUint(clientA.AuthFilesCacheGen(), 10)
+	waitDeadline := time.Now().Add(2 * time.Second)
+	for {
+		gw := clientA.credentialCache().gateway(clientA.cacheScope(), false)
+		waiters := 0
+		if gw != nil {
+			gw.authFilesFlight.mu.Lock()
+			if call := gw.authFilesFlight.calls[flightKey]; call != nil {
+				waiters = call.waiters
+			}
+			gw.authFilesFlight.mu.Unlock()
+		}
+		if waiters == 4 {
+			break
+		}
+		if time.Now().After(waitDeadline) {
+			t.Fatalf("timed out waiting for coalesced AuthFiles waiters: got %d, want 4", waiters)
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// Verify:
+	// (a) distinct management key does NOT join validKey's blocked flight.
+	otherResp, err := clientOther.AuthFiles(context.Background())
+	if err != nil || len(otherResp.Files) != 1 || otherResp.Files[0].Name != "other.json" {
+		t.Fatalf("distinct management key AuthFiles = (%+v, %v), want other.json", otherResp, err)
+	}
+	if got := otherReads.Load(); got != 1 {
+		t.Fatalf("distinct key reads = %d, want 1", got)
+	}
+
+	// (b) WithFreshAuthFiles bypasses the blocked flight and starts a new request.
+	freshResp, err := clientA.AuthFiles(WithFreshAuthFiles(context.Background()))
+	if err != nil || len(freshResp.Files) != 1 {
+		t.Fatalf("WithFreshAuthFiles = (%+v, %v)", freshResp, err)
+	}
+	if got := validReads.Load(); got != 2 {
+		t.Fatalf("validReads after WithFreshAuthFiles = %d, want 2", got)
+	}
+
+	// (c) Mutation (ResetQuota) advances authFilesGen so a post-mutation read
+	// immediately fetches fresh state without joining the pre-mutation blocked flight.
+	if err := clientA.ResetQuota(context.Background(), "idx-1"); err != nil {
+		t.Fatalf("ResetQuota failed: %v", err)
+	}
+	postMutation, err := clientB.AuthFiles(context.Background())
+	if err != nil || len(postMutation.Files) != 1 || !postMutation.Files[0].Disabled {
+		t.Fatalf("post-mutation AuthFiles returned stale state: (%+v, %v)", postMutation, err)
+	}
+	if got := validReads.Load(); got != 3 {
+		t.Fatalf("validReads after post-mutation read = %d, want 3", got)
+	}
+
+	// (d) Cancelling the first waiter does not cancel the shared flight for B/C/Health.
+	cancelFirst()
+	if err := <-firstErrCh; !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled waiter err = %v, want context.Canceled", err)
+	}
+
+	unblockFirst()
+	wg.Wait()
+	if errB != nil || errC != nil || healthErr != nil {
+		t.Fatalf("coalesced reads failed: errB=%v errC=%v healthErr=%v", errB, errC, healthErr)
+	}
+	if !sharedB {
+		t.Fatal("expected clientB to report shared=true after joining clientA's in-flight request")
+	}
+	if metaB.Header.Get("X-CPA-Version") != "8.1.33" {
+		t.Fatalf("metaB X-CPA-Version = %q, want 8.1.33", metaB.Header.Get("X-CPA-Version"))
+	}
+	if metaB.Duration <= 0 {
+		t.Fatalf("expected positive upstream Duration on coalesced ResponseMeta, got %v", metaB.Duration)
+	}
+	// Mutating respB must not corrupt respC (isolated deep clones).
+	respB.Files[0].Name = "mutated.json"
+	if respC.Files[0].Name != "codex-1.json" {
+		t.Fatalf("shared callers aliased AuthFile slice: respC.Name = %q", respC.Files[0].Name)
+	}
+	if got := validReads.Load(); got != 3 {
+		t.Fatalf("total validReads = %d, want 3 (1 coalesced burst + 1 fresh + 1 post-mutation)", got)
+	}
+
+	// (e) AuthFilesCacheGen remains strictly monotonic even across gateway-map eviction.
+	genBeforeEvict := clientA.AuthFilesCacheGen()
+	for i := range maxCredentialCacheGateways + 2 {
+		scope := gatewayCacheScope(server.URL, "evict-key-"+strconv.Itoa(i))
+		store.gateway(scope, true)
+	}
+	genAfterEvict := clientA.AuthFilesCacheGen()
+	if genAfterEvict <= genBeforeEvict {
+		t.Fatalf("AuthFilesCacheGen recycled after eviction: after=%d <= before=%d", genAfterEvict, genBeforeEvict)
+	}
+	clientA.invalidateAuthFilesCache()
+	if genAfterSecondMut := clientA.AuthFilesCacheGen(); genAfterSecondMut <= genAfterEvict {
+		t.Fatalf("AuthFilesCacheGen did not advance after post-eviction invalidation: %d <= %d", genAfterSecondMut, genAfterEvict)
 	}
 }

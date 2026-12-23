@@ -126,6 +126,8 @@ type UsageEventFilter struct {
 	APIGroupKeys []string
 	// AuthIndexes select credentials on the CPA instance.
 	AuthIndexes []string
+	// AccountIDs select operator-configured API-key account labels propagated by CPA v8.1.34+.
+	AccountIDs []string
 	// Sources are CPA's client-facing API key labels.
 	Sources              []string
 	AuthTypes            []string
@@ -207,6 +209,7 @@ type UsageEventRow struct {
 	ExecutorType    string                        `json:"executor_type"`
 	AuthType        string                        `json:"auth_type"`
 	AuthIndex       string                        `json:"auth_index"`
+	AccountID       string                        `json:"account_id,omitempty"`
 	APIGroupKey     string                        `json:"api_group_key"`
 	APIGroupLabel   string                        `json:"api_group_label"`
 	// APIKeyMask is the display-only mask of the client key. It is empty for
@@ -310,7 +313,7 @@ func (r *Repository) countUsageEventsIngestedAfter(ctx context.Context, filter U
 	}
 	query := `SELECT COUNT(1) FROM ` + from + ` WHERE ` + strings.Join(where, " AND ")
 	var count int64
-	if err := r.readSQL().QueryRowContext(ctx, query, args...).Scan(&count); err != nil {
+	if err := r.ReadSQL().QueryRowContext(ctx, query, args...).Scan(&count); err != nil {
 		return 0, fmt.Errorf("count usage events ingested since id: %w", err)
 	}
 	return count, nil
@@ -445,7 +448,7 @@ func (r *Repository) listUsageEvents(ctx context.Context, filter UsageEventFilte
 func usageEventListSelect(from string) string {
 	return `
 		SELECT e.id, e.instance_id, e.event_key, e.request_id, e.timestamp_ms,
-		       e.provider, e.endpoint, e.executor_type, e.auth_type, e.auth_index,
+		       e.provider, e.endpoint, e.executor_type, e.auth_type, e.auth_index, e.account_id,
 		       e.api_group_key, e.api_group_label, e.api_key_mask, e.source, e.model, e.model_alias, e.reasoning_effort,
 		       e.service_tier, e.effective_service_tier, e.response_service_tier, e.failed, e.generate, e.stream,
 		       e.latency_ms, e.ttft_ms, e.client_ip, e.x_forwarded_for, e.user_agent, e.client_agent,
@@ -463,7 +466,7 @@ func (r *Repository) queryUsageEventRows(ctx context.Context, query string, args
 }
 
 func (r *Repository) queryUsageEventRowsCap(ctx context.Context, initCap int, query string, args ...any) ([]UsageEventRow, error) {
-	rows, err := r.readSQL().QueryContext(ctx, query, args...)
+	rows, err := r.ReadSQL().QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("list usage events: %w", err)
 	}
@@ -482,7 +485,7 @@ func (r *Repository) queryUsageEventRowsCap(ctx context.Context, initCap int, qu
 		var storedClientAgent string
 		if errScan := rows.Scan(
 			&row.ID, &row.InstanceID, &row.EventKey, &row.RequestID, &row.TimestampMS,
-			&row.Provider, &row.Endpoint, &row.ExecutorType, &row.AuthType, &row.AuthIndex,
+			&row.Provider, &row.Endpoint, &row.ExecutorType, &row.AuthType, &row.AuthIndex, &row.AccountID,
 			&row.APIGroupKey, &row.APIGroupLabel, &row.APIKeyMask, &row.Source, &row.Model, &row.ModelAlias, &row.ReasoningEffort,
 			&row.ServiceTier, &row.EffectiveServiceTier, &row.ResponseServiceTier, &failed, &generate, &streamVal,
 			&row.LatencyMS, &row.TTFTMS, &row.ClientIP, &row.XForwardedFor, &row.UserAgent, &storedClientAgent,
@@ -619,9 +622,9 @@ func (r *Repository) GetUsageEvent(ctx context.Context, id int64) (UsageEventRow
 	var costUSD sql.NullFloat64
 	var accounting, structuredUsage sql.NullString
 	var storedClientAgent string
-	err := r.readSQL().QueryRowContext(ctx, `
+	err := r.ReadSQL().QueryRowContext(ctx, `
 		SELECT e.id, e.instance_id, e.event_key, e.request_id, e.timestamp_ms,
-		       e.provider, e.endpoint, e.executor_type, e.auth_type, e.auth_index,
+		       e.provider, e.endpoint, e.executor_type, e.auth_type, e.auth_index, e.account_id,
 		       e.api_group_key, e.api_group_label, e.api_key_mask, e.source, e.model, e.model_alias, e.reasoning_effort,
 		       e.service_tier, e.effective_service_tier, e.response_service_tier, e.failed, e.generate, e.stream,
 		       e.latency_ms, e.ttft_ms, e.client_ip, e.x_forwarded_for, e.user_agent, e.client_agent,
@@ -633,7 +636,7 @@ func (r *Repository) GetUsageEvent(ctx context.Context, id int64) (UsageEventRow
 		FROM usage_events e
 		WHERE e.id = ?`, id).Scan(
 		&row.ID, &row.InstanceID, &row.EventKey, &row.RequestID, &row.TimestampMS,
-		&row.Provider, &row.Endpoint, &row.ExecutorType, &row.AuthType, &row.AuthIndex,
+		&row.Provider, &row.Endpoint, &row.ExecutorType, &row.AuthType, &row.AuthIndex, &row.AccountID,
 		&row.APIGroupKey, &row.APIGroupLabel, &row.APIKeyMask, &row.Source, &row.Model, &row.ModelAlias, &row.ReasoningEffort,
 		&row.ServiceTier, &row.EffectiveServiceTier, &row.ResponseServiceTier, &failed, &generate, &streamVal,
 		&row.LatencyMS, &row.TTFTMS, &row.ClientIP, &row.XForwardedFor, &row.UserAgent, &storedClientAgent,
@@ -686,7 +689,7 @@ func (r *Repository) CorrelatedErrorEvents(ctx context.Context, authIndex string
 	if windowMS <= 0 {
 		windowMS = 2 * 60 * 1000
 	}
-	rows, err := r.readSQL().QueryContext(ctx, `
+	rows, err := r.ReadSQL().QueryContext(ctx, `
 		SELECT id, instance_id, event_key, provider, model, auth_index, status_code, code,
 		       body, retryable, auth_status, auth_disabled, auth_unavailable, quota_exceeded,
 		       quota_reason, next_retry_after_ms, next_recover_at_ms, backoff_level, timestamp_ms
@@ -747,6 +750,7 @@ type UsageFacets struct {
 	Providers   []UsageFacetValue `json:"providers"`
 	APIGroupKey []UsageFacetValue `json:"api_group_keys"`
 	AuthIndexes []UsageFacetValue `json:"auth_indexes"`
+	AccountIDs  []UsageFacetValue `json:"account_ids"`
 	Sources     []UsageFacetValue `json:"sources"`
 	Executors   []UsageFacetValue `json:"executors"`
 	// AuthTypes, ReasoningEfforts and ServiceTiers are closed vocabularies CPA
@@ -813,7 +817,7 @@ func (r *Repository) ClientKeyUsage(ctx context.Context, instanceID string, from
 	if instanceID == "" {
 		return result, nil
 	}
-	rows, err := r.readSQL().QueryContext(ctx, `
+	rows, err := r.ReadSQL().QueryContext(ctx, `
 		SELECT api_group_key,
 		       COUNT(1),
 		       COALESCE(SUM(failed), 0),
@@ -861,7 +865,7 @@ func (r *Repository) ClientKeyUsageWithBuckets(ctx context.Context, instanceID s
 	if instanceID == "" {
 		return result, nil
 	}
-	rows, err := r.readSQL().QueryContext(ctx, `
+	rows, err := r.ReadSQL().QueryContext(ctx, `
 		SELECT api_group_key,
 		       (timestamp_ms / ?) * ? AS start_ms,
 		       COUNT(1),
@@ -923,6 +927,7 @@ var usageEventSearchColumns = []string{
 	"e.api_group_key",
 	"e.api_key_mask",
 	"e.auth_index",
+	"e.account_id",
 	"e.user_agent",
 	"e.client_agent",
 }
@@ -1057,6 +1062,7 @@ func usageEventWhere(filter UsageEventFilter) ([]string, []any, error) {
 		{`COALESCE(NULLIF(TRIM(e.provider), ''), 'unknown')`, filter.Providers},
 		{"e.api_group_key", filter.APIGroupKeys},
 		{"e.auth_index", filter.AuthIndexes},
+		{"e.account_id", filter.AccountIDs},
 		{"e.source", filter.Sources},
 		{"e.auth_type", filter.AuthTypes},
 		{"e.executor_type", filter.ExecutorTypes},
@@ -1291,7 +1297,7 @@ func (r *Repository) resolveEventCursor(ctx context.Context, instanceID string, 
 		return cursor, nil
 	}
 	var timestampMS int64
-	err := r.readSQL().QueryRowContext(ctx,
+	err := r.ReadSQL().QueryRowContext(ctx,
 		`SELECT timestamp_ms FROM usage_events WHERE instance_id = ? AND id = ?`,
 		instanceID, cursor.ID).Scan(&timestampMS)
 	if errors.Is(err, sql.ErrNoRows) {

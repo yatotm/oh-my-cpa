@@ -117,6 +117,7 @@ func (h *Handler) deleteManagementAuthFiles(writer http.ResponseWriter, request 
 	}
 	cpaResp, err := client.DeleteAuthFiles(request.Context(), unique)
 	if err != nil {
+		h.invalidateCoordinator("management-auth-files", "management-routing", "management-quota", stateScopeIdentityDirectory)
 		_ = h.recordAudit(request, "auth_file.delete", "auth_file", strings.Join(unique, ","), "failure", map[string]any{"error": err.Error()})
 		writeCPAFacadeError(writer, err)
 		return
@@ -125,10 +126,7 @@ func (h *Handler) deleteManagementAuthFiles(writer http.ResponseWriter, request 
 	confirmedDeleted, normalizedFailures, outcomeStatus := normalizeDeleteResponse(unique, cpaResp)
 
 	if len(confirmedDeleted) > 0 {
-		if h.pricing != nil {
-			h.pricing.NotifyModelsChanged()
-		}
-		h.requestModelSquareProvenanceRefresh()
+		h.notifyModelCatalogChanged()
 		h.invalidateCoordinator("management-auth-files", "management-routing", "management-quota", stateScopeIdentityDirectory)
 	}
 

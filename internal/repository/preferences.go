@@ -18,6 +18,7 @@ const (
 	// dashboard's: the two pages answer different questions over different spans.
 	PreferenceInsightsRange      = "insights_range"
 	PreferenceLogFilters         = "log_filters"
+	PreferenceServiceLogFilters  = "service_log_filters"
 	PreferenceProviderIcons      = "provider_icons"
 	PreferenceModelIcons         = "model_icons"
 	PreferenceProviderNames      = "provider_names"
@@ -37,9 +38,15 @@ const (
 	// SQLite whenever a provider create, resize, move, or delete changes positional provider
 	// IDs, so stale positional preference PUTs can be rejected under the provider write gate.
 	PreferenceProviderLayoutRevision = "omc_provider_layout_revision"
-	PreferenceUsageEventsView        = "usage_events_view"
-	PreferenceUsageEventsColumns     = "usage_events_columns"
-	PreferenceOAuthManagementView    = "oauth_management_view_v1"
+	// PreferenceSharedProviderAuthIndexes remembers native CPA runtime auth_index values
+	// observed shared across multiple visible siblings in a family. Once an auth_index has
+	// been shared, raw expected_auth_index alone cannot disambiguate a surviving sibling
+	// after another sibling is deleted or moved, even across a restart. Never on the
+	// preferences API's allowlist.
+	PreferenceSharedProviderAuthIndexes = "omc_shared_provider_auth_indexes"
+	PreferenceUsageEventsView           = "usage_events_view"
+	PreferenceUsageEventsColumns        = "usage_events_columns"
+	PreferenceOAuthManagementView       = "oauth_management_view_v1"
 
 	// PreferenceProviderOrder is the API Connections list's display order: each provider's positional
 	// id mapped to a rank, as a decimal string so it shares the names', websites' and icons' shape
@@ -176,7 +183,7 @@ const (
 	PreferenceQuotaAutoRefresh = "omc_quota_auto_refresh"
 
 	// PreferenceQuotaAutoPause stores the proactive quota threshold auto-pause policy and
-	// per-credential overrides (global and per-auth_index 5h / weekly max used percent).
+	// per-credential overrides (global and per-auth_index 5h / weekly / monthly max used percent).
 	PreferenceQuotaAutoPause = "omc_quota_auto_pause"
 
 	// PreferenceUpdateCheck is the deployment-wide scheduled update check intervals for
@@ -210,7 +217,7 @@ func (r *Repository) GetPreference(ctx context.Context, key string) (string, boo
 		return "", false, errors.New("repository is not initialized")
 	}
 	var value string
-	err := r.SQL().QueryRowContext(ctx,
+	err := r.ReadSQL().QueryRowContext(ctx,
 		`SELECT pref_value FROM ui_preferences WHERE pref_key = ?`, key).Scan(&value)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", false, nil
@@ -226,7 +233,7 @@ func (r *Repository) ListPreferences(ctx context.Context) (map[string]string, er
 	if r == nil || r.SQL() == nil {
 		return nil, errors.New("repository is not initialized")
 	}
-	rows, err := r.SQL().QueryContext(ctx, `SELECT pref_key, pref_value FROM ui_preferences`)
+	rows, err := r.ReadSQL().QueryContext(ctx, `SELECT pref_key, pref_value FROM ui_preferences`)
 	if err != nil {
 		return nil, fmt.Errorf("list preferences: %w", err)
 	}

@@ -204,7 +204,7 @@ it('edits Codex group and per-key disable_image_generation independently without
 
     // Switching away from codex via the protocol selector hides the controls and omits both overrides.
     fireEvent.click(screen.getByRole('button', { name: 'Open Codex' }));
-    fireEvent.click(await screen.findByRole('combobox', { name: 'Driver / protocol' }));
+    fireEvent.click(await screen.findByRole('combobox', { name: 'Protocol' }));
     fireEvent.click(await screen.findByRole('option', { name: /Anthropic Messages/i }));
     expect(document.getElementById('api-connection-policy-image-generation')).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
@@ -1750,5 +1750,273 @@ it('updates phone card transport description across state changes and opens edit
   } finally {
     view.unmount();
     window.matchMedia = originalMatchMedia;
+  }
+});
+
+it('keeps the DeepSeek balance dialog open when the pointer crosses price-marker, rename, and icon triggers on its way into the card', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  const now = vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2027-01-04T04:15:00Z'));
+  const mockRect = (el: HTMLElement, left: number, top: number, width: number, height: number) => {
+    vi.spyOn(el, 'getBoundingClientRect').mockReturnValue({
+      left,
+      top,
+      width,
+      height,
+      right: left + width,
+      bottom: top + height,
+      x: left,
+      y: top,
+      toJSON: () => ({}),
+    } as DOMRect);
+  };
+  const onRefreshBalance = vi.fn();
+  const row: ProviderItem = {
+    id: 'openai-compat-0',
+    family: 'openai-compatibility',
+    name: 'DeepSeek',
+    protocol: 'OpenAI Chat Completions',
+    base_url: 'https://api.deepseek.com/v1',
+    website: 'https://platform.deepseek.com',
+    disabled: false,
+    key_configured: true,
+  };
+  const balances = new Map<string, ProviderBalanceItem>([
+    ['openai-compat-0', {
+      provider_id: 'openai-compat-0',
+      official_provider: 'deepseek',
+      display_name: 'DeepSeek',
+      base_url: 'https://api.deepseek.com/v1',
+      keys: [{
+        key_index: 0,
+        key_mask: 'sk-ds••••1234',
+        status: 'ok',
+        observed_at_ms: Date.now(),
+        deepseek: {
+          is_available: true,
+          balances: [{ currency: 'CNY', total_balance: '13.04', granted_balance: '0.00', topped_up_balance: '13.04' }],
+        },
+      }],
+    }],
+  ]);
+  const client = createTestQueryClient();
+  const view = renderWithOmc(
+    <ApiConnectionTable
+      apiConnections={[row]}
+      isApiConnectionsLoading={false}
+      emptyText="Empty"
+      traffic={undefined}
+      balancesByConnectionId={balances}
+      deepSeekHolidays={[{ year: 2027, off_days: [] }]}
+      onRefreshBalance={onRefreshBalance}
+      providerIcons={{}}
+      toggleApiConnectionStatus={vi.fn()}
+      busyApiConnectionIds={new Set()}
+      deleteApiConnectionMutation={{ mutate: vi.fn(), isPending: false } as never}
+      handleOpenEdit={vi.fn()}
+      setIconPickerOpen={vi.fn()}
+      setTargetApiConnectionForIcon={vi.fn()}
+      onRename={async () => true}
+    />,
+    { client },
+  );
+  try {
+    const badge = screen.getByTestId('api-connection-balance-badge');
+    const priceMarker = screen.getByTestId('deepseek-price-marker');
+    const renameButton = screen.getByTestId('api-connection-rename');
+    const iconTile = screen.getByRole('button', { name: 'Change icon: DeepSeek' });
+    mockRect(iconTile, 72, 237, 36, 36);
+    mockRect(badge, 120, 255, 66, 20);
+    mockRect(priceMarker, 182, 233, 16, 20);
+    mockRect(renameButton, 206, 233, 20, 20);
+
+    fireEvent.pointerMove(badge, { pointerType: 'mouse', clientX: 160, clientY: 262 });
+    await act(async () => { await vi.advanceTimersByTimeAsync(350); });
+    const dialog = screen.getByRole('dialog');
+    expect(within(dialog).getByTestId('balance-key-card')).toBeTruthy();
+    mockRect(dialog, 40, 42, 288, 207); // bottom = 249, sideOffset = 6 above badge
+    dialog.dataset.side = 'top';
+    if (dialog.parentElement) dialog.parentElement.style.opacity = '';
+
+    // Cross diagonally from the balance badge toward the bottom-right refresh button over 260ms,
+    // brushing the delegated icon tile, DeepSeek price marker, and rename button in the corridor.
+    fireEvent.pointerLeave(badge, { pointerType: 'mouse', clientX: 186, clientY: 254 });
+    fireEvent.pointerMove(priceMarker, { pointerType: 'mouse', clientX: 190, clientY: 253 });
+    await act(async () => { await vi.advanceTimersByTimeAsync(90); });
+    expect(screen.getByRole('dialog')).toBe(dialog);
+    expect(screen.queryByRole('tooltip')).toBeNull();
+
+    fireEvent.pointerLeave(priceMarker, { pointerType: 'mouse', clientX: 98, clientY: 252 });
+    fireEvent.pointerMove(iconTile, { pointerType: 'mouse', clientX: 98, clientY: 252 });
+    await act(async () => { await vi.advanceTimersByTimeAsync(85); });
+    expect(screen.getByRole('dialog')).toBe(dialog);
+    expect(screen.queryByRole('tooltip')).toBeNull();
+
+    fireEvent.pointerMove(renameButton, { pointerType: 'mouse', clientX: 214, clientY: 251 });
+    await act(async () => { await vi.advanceTimersByTimeAsync(85); });
+    expect(screen.getByRole('dialog')).toBe(dialog);
+    expect(screen.queryByRole('tooltip')).toBeNull();
+
+    // Arrive in the dialog and click its footer refresh button.
+    fireEvent.pointerLeave(renameButton, { pointerType: 'mouse', clientX: 240, clientY: 240 });
+    fireEvent.pointerEnter(dialog, { pointerType: 'mouse', clientX: 240, clientY: 240 });
+    await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+    expect(screen.getByRole('dialog')).toBe(dialog);
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Check balance' }));
+    expect(onRefreshBalance).toHaveBeenCalledTimes(1);
+  } finally {
+    view.unmount();
+    now.mockRestore();
+    vi.useRealTimers();
+  }
+});
+
+it('edits provider default and per-key account-id with trimming and surfaces account-ids on the connection row', async () => {
+  const api = installOmcApi();
+  api.on('PUT', '/management/providers/openai-compat-0', () => ({ status: 'ok', family: 'openai-compatibility', id: 'openai-compat-0' }));
+
+  const compatConnection: ProviderItem = {
+    id: 'openai-compat-0',
+    family: 'openai-compatibility',
+    name: 'Org Relay',
+    upstream_name: 'org-relay',
+    protocol: 'OpenAI Chat Completions',
+    base_url: 'https://relay.test/v1',
+    account_id: 'org-default',
+    key_account_ids: ['org-default', 'org-special'],
+    disabled: false,
+    key_configured: true,
+    auth_indexes: ['oa-1', 'oa-2'],
+    membership_tokens: ['oa-1', 'oa-2'],
+    key_entries: [
+      { index: 0, api_key: 'sk-key-one', proxy_url: '', weight: 1 },
+      { index: 1, api_key: 'sk-key-two', account_id: 'org-special', proxy_url: '', weight: 1 },
+    ],
+  };
+
+  function AccountIDHarness() {
+    const t = useT();
+    const icons = useApiConnectionIconOverrides();
+    const editor = useApiConnectionManagement({ ...icons, t, toast, settleApiConnectionRow: () => {} });
+    return <>
+      <ApiConnectionTable
+        apiConnections={[compatConnection]}
+        isApiConnectionsLoading={false}
+        emptyText="empty"
+        traffic={undefined}
+        providerIcons={{}}
+        toggleApiConnectionStatus={editor.toggleApiConnectionStatus}
+        busyApiConnectionIds={editor.busyApiConnectionIds}
+        deleteApiConnectionMutation={editor.deleteApiConnectionMutation}
+        handleOpenEdit={editor.handleOpenEdit}
+        setIconPickerOpen={editor.setIconPickerOpen}
+        setTargetApiConnectionForIcon={editor.setTargetApiConnectionForIcon}
+        onRename={editor.renameApiConnection}
+      />
+      <ApiConnectionEditorDrawer {...editor} familyDisplayNames={{}} />
+    </>;
+  }
+
+  const client = createTestQueryClient();
+  client.setQueryData(['management-plugins'], { plugins: [] });
+  const view = renderWithOmc(<AccountIDHarness />, { client });
+  try {
+    // Provider table row shows the primary account-id and +1 count for multiple accounts.
+    const rowChip = screen.getByTestId('api-connection-account-id');
+    expect(rowChip.textContent).toBe('org-default+1');
+
+    // Open editor via the row Edit action.
+    fireEvent.click(screen.getByRole('button', { name: 'Edit: Org Relay' }));
+    // Collapsed key headers show inherited default for key #1 and explicit override for key #2.
+    expect(await screen.findByTestId('key-account-id-badge-0')).toHaveProperty('textContent', 'org-default');
+    expect(screen.getByTestId('key-account-id-badge-1').textContent).toBe('org-special');
+
+    // Edit provider default with surrounding whitespace.
+    const providerDefaultInput = screen.getByDisplayValue('org-default');
+    fireEvent.change(providerDefaultInput, { target: { value: '  org-next  ' } });
+
+    // Expand Key #1 and verify placeholder reflects inherited default, then set a per-key override.
+    fireEvent.click(screen.getByRole('button', { name: /^Key #1/ }));
+    const key1AccountInput = screen.getByPlaceholderText('Inherits org-next');
+    fireEvent.change(key1AccountInput, { target: { value: '  acct-k1  ' } });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(api.writes('/providers/openai-compat-0')).toHaveLength(1));
+    const body = api.writes('/providers/openai-compat-0')[0].body as Record<string, unknown>;
+    expect(body.account_id).toBe('org-next');
+    expect((body.keys as Record<string, unknown>[])[0].account_id).toBe('acct-k1');
+    // Untouched key #2 omits account_id so unrelated saves cannot overwrite concurrent updates.
+    expect((body.keys as Record<string, unknown>[])[1].account_id).toBeUndefined();
+  } finally {
+    view.unmount();
+  }
+});
+
+it('omits untouched account IDs on unrelated compatibility edits and preserves inherited account IDs on protocol moves', async () => {
+  const api = installOmcApi();
+  api.on('PUT', '/management/providers/openai-compat-0', () => ({ status: 'ok', family: 'openai-compatibility', id: 'openai-compat-0' }));
+
+  const compatConnection: ProviderItem = {
+    id: 'openai-compat-0',
+    family: 'openai-compatibility',
+    name: 'Org Relay',
+    upstream_name: 'org-relay',
+    protocol: 'OpenAI Chat Completions',
+    base_url: 'https://relay.test/v1',
+    account_id: 'org-default',
+    key_account_ids: ['org-default', 'org-special'],
+    disabled: false,
+    key_configured: true,
+    auth_indexes: ['oa-1', 'oa-2'],
+    membership_tokens: ['oa-1', 'oa-2'],
+    key_entries: [
+      { index: 0, api_key: 'sk-key-one', proxy_url: '', weight: 1 },
+      { index: 1, api_key: 'sk-key-two', account_id: 'org-special', proxy_url: '', weight: 1 },
+    ],
+  };
+
+  function Harness() {
+    const t = useT();
+    const icons = useApiConnectionIconOverrides();
+    const editor = useApiConnectionManagement({ ...icons, t, toast, settleApiConnectionRow: () => {} });
+    return <>
+      <button type="button" onClick={() => editor.handleOpenEdit(compatConnection)}>Open Edit</button>
+      <ApiConnectionEditorDrawer {...editor} familyDisplayNames={{}} />
+    </>;
+  }
+
+  const client = createTestQueryClient();
+  client.setQueryData(['management-plugins'], { plugins: [] });
+  const view = renderWithOmc(<Harness />, { client });
+  try {
+    // 1. Unrelated edit (name only) omits both provider and per-key account_id.
+    fireEvent.click(screen.getByRole('button', { name: 'Open Edit' }));
+    const nameInput = await screen.findByDisplayValue('Org Relay');
+    fireEvent.change(nameInput, { target: { value: 'Org Relay Renamed' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(api.writes('/providers/openai-compat-0')).toHaveLength(1));
+    const unrelatedBody = api.writes('/providers/openai-compat-0')[0].body as Record<string, unknown>;
+    expect('account_id' in unrelatedBody).toBe(false);
+    for (const keyItem of unrelatedBody.keys as Record<string, unknown>[]) {
+      expect('account_id' in keyItem).toBe(false);
+    }
+
+    // 2. Switching protocol compat -> claude materializes inherited default on key #1 and omits
+    // untouched account_id on save so the backend inherits the live provider default.
+    fireEvent.click(screen.getByRole('button', { name: 'Open Edit' }));
+    expect(await screen.findByDisplayValue('Org Relay')).toBeTruthy();
+    const protocolTrigger = document.querySelector<HTMLElement>('[id$="-family"]')!;
+    fireEvent.click(protocolTrigger);
+    fireEvent.click(await screen.findByRole('option', { name: /Anthropic Messages/i }));
+    // Key #1 keeps showing org-default after switching to native.
+    expect(screen.getByTestId('key-account-id-badge-0').textContent).toBe('org-default');
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(api.writes('/providers/openai-compat-0')).toHaveLength(2));
+    const moveBody = api.writes('/providers/openai-compat-0')[1].body as Record<string, unknown>;
+    expect(moveBody.family).toBe('claude');
+    expect('account_id' in moveBody).toBe(false);
+    expect('account_id' in (moveBody.keys as Record<string, unknown>[])[0]).toBe(false);
+    expect('account_id' in (moveBody.keys as Record<string, unknown>[])[1]).toBe(false);
+  } finally {
+    view.unmount();
   }
 });

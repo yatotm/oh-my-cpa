@@ -92,6 +92,7 @@ func (h *Handler) importVertexServiceAccount(writer http.ResponseWriter, request
 	}
 	result, err := client.ImportVertexCredential(request.Context(), data, location)
 	if err != nil {
+		h.invalidateCoordinator("management-auth-files", "management-routing", "management-quota")
 		detail := map[string]any{"error": "import failed"}
 		var httpErr *management.HTTPError
 		if errors.As(err, &httpErr) {
@@ -110,10 +111,7 @@ func (h *Handler) importVertexServiceAccount(writer http.ResponseWriter, request
 	// The upstream mutation has landed; an outcome-audit failure must not invite
 	// a retry that renews or replaces the credential again.
 	_ = h.recordAudit(request, "auth_file.vertex_import", "auth_file", projectID, "success", map[string]any{"name": name, "location": result.Location})
-	if h.pricing != nil {
-		h.pricing.NotifyModelsChanged()
-	}
-	h.requestModelSquareProvenanceRefresh()
+	h.notifyModelCatalogChanged()
 	h.invalidateCoordinator("management-auth-files", "management-routing", "management-quota")
 	writeJSON(writer, http.StatusOK, VertexImportDTO{
 		Status:    "ok",

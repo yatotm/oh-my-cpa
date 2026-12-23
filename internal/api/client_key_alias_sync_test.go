@@ -109,8 +109,6 @@ func TestSyncClientKeyAliasesToPlugin(t *testing.T) {
 			_, _ = w.Write([]byte(`8`))
 		case r.URL.Path == "/v8/management/config" && r.Method == http.MethodGet:
 			_ = json.NewEncoder(w).Encode(map[string]any{"access": map[string]any{"api-keys": clientKeys}})
-		case r.URL.Path == "/v0/management/api-keys" && r.Method == http.MethodGet:
-			_ = json.NewEncoder(w).Encode(map[string]any{"api-keys": clientKeys})
 		case r.URL.Path == tongyiClientKeyAliasesRoute && r.Method == http.MethodPut:
 			if return404 {
 				w.WriteHeader(http.StatusNotFound)

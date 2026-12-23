@@ -2,7 +2,9 @@ import React from 'react';
 import { createPortal } from 'react-dom';
 import { Button } from '@/shared/components/ui/button';
 import { CheckOutlined, CloseOutlined } from '../../../shared/components/icons';
+import { useIsPhoneViewport } from '../../../shared/hooks/useIsPhoneViewport';
 import { useT } from '../../../shared/i18n';
+import { ToolButton } from '../../../shared/components/common/ToolButton';
 import { ConfirmAction } from '../../../shared/components/common/ConfirmAction';
 import './config.css';
 
@@ -26,7 +28,7 @@ export interface ConfigDirtyBarProps {
   onHeightChange?: (height: number) => void;
   /** Replaces the default "unsaved changes" label, e.g. with a count. */
   label?: React.ReactNode;
-  /** The confirmation's own question; the default speaks of the configuration file. */
+  /** Only callers without a dedicated review dialog need a popover. */
   confirmTitle?: React.ReactNode;
   confirmDescription?: React.ReactNode;
   /** A control beside the label, such as a review of what will be written. */
@@ -54,6 +56,7 @@ export const ConfigDirtyBar: React.FC<ConfigDirtyBarProps> = ({
   extra,
 }) => {
   const t = useT();
+  const isPhone = useIsPhoneViewport();
   const barRef = React.useRef<HTMLDivElement>(null);
   const [isConfirmOpen, setIsConfirmOpen] = React.useState(false);
   const saveRef = React.useRef<HTMLButtonElement>(null);
@@ -79,8 +82,6 @@ export const ConfigDirtyBar: React.FC<ConfigDirtyBarProps> = ({
 
   if (!isDirty) return null;
 
-  const hasErrors = yamlError || payloadIssuesCount > 0 || Boolean(validationError);
-
   const errorReason = yamlError
     ? t('cfg.dirty_bar_yaml_error')
     : showErrorFeedback && payloadIssuesCount > 0
@@ -88,6 +89,20 @@ export const ConfigDirtyBar: React.FC<ConfigDirtyBarProps> = ({
     : showErrorFeedback && validationError
     ? validationError
     : undefined;
+
+  const saveButton = (
+    <Button
+      ref={saveRef}
+      variant="primary"
+      icon={<CheckOutlined />}
+      loading={isSaving}
+      disabled={isSaving || disabled}
+      data-tip={disabled ? disabledReason ?? t('demo.blocked') : undefined}
+      onClick={confirmTitle ? undefined : onSave}
+    >
+      {t('cfg.dirty_bar_save')}
+    </Button>
+  );
 
   const content = (
     <div
@@ -109,34 +124,27 @@ export const ConfigDirtyBar: React.FC<ConfigDirtyBarProps> = ({
           {extra}
         </div>
 
-        <div className="config-dirty-bar-actions inline-flex items-center gap-2.5">
+        <div className="config-dirty-bar-actions inline-flex items-center gap-1.5">
           {/* Discard needs no confirmation, invoking the rollback directly. */}
-          <Button
-            variant="ghost"
-            icon={<CloseOutlined />}
-            disabled={isSaving || isDiscardDisabled}
-            onClick={onDiscard}
-          >
-            {t('cfg.dirty_bar_discard')}
-          </Button>
-
-          {/* Save with invalid input highlights and expands the errors instead;
-              a valid form goes through confirmation. */}
-          {hasErrors ? (
-            <Button
-              variant="primary"
-              icon={<CheckOutlined />}
-              loading={isSaving}
-              disabled={isSaving || disabled}
-              data-tip={disabled ? disabledReason ?? t('demo.blocked') : undefined}
-              onClick={onSave}
-            >
-              {t('cfg.dirty_bar_save')}
-            </Button>
+          {isPhone ? (
+            // One line on a phone: the way out is its glyph, and the save keeps its words.
+            <ToolButton
+              variant="ghost"
+              icon={<CloseOutlined />}
+              label={t('cfg.dirty_bar_discard')}
+              disabled={isSaving || isDiscardDisabled}
+              onClick={onDiscard}
+            />
           ) : (
+            <Button variant="ghost" icon={<CloseOutlined />} disabled={isSaving || isDiscardDisabled} onClick={onDiscard}>
+              {t('cfg.dirty_bar_discard')}
+            </Button>
+          )}
+
+          {confirmTitle ? (
             <ConfirmAction
-              title={confirmTitle ?? t('cfg.source_save_confirm')}
-              description={confirmDescription ?? t('cfg.source_save_confirm_desc')}
+              title={confirmTitle}
+              description={confirmDescription}
               open={isConfirmOpen}
               onOpenChange={setIsConfirmOpen}
               onCancel={closeConfirmation}
@@ -149,18 +157,9 @@ export const ConfigDirtyBar: React.FC<ConfigDirtyBarProps> = ({
               disabled={isSaving || disabled}
               placement="topRight"
             >
-              <Button
-                variant="primary"
-                icon={<CheckOutlined />}
-                loading={isSaving}
-                disabled={isSaving || disabled}
-                data-tip={disabled ? disabledReason ?? t('demo.blocked') : undefined}
-                ref={saveRef}
-              >
-                {t('cfg.dirty_bar_save')}
-              </Button>
+              {saveButton}
             </ConfirmAction>
-          )}
+          ) : saveButton}
         </div>
       </div>
     </div>

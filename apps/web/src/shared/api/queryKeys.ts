@@ -5,7 +5,7 @@ import type { QueryKey } from '@tanstack/react-query';
  * Route/tab switches within this window render cached snapshots in 0ms without
  * blocking the UI, while SSE state_sync / sync_error events trigger immediate invalidation.
  */
-export const DEFAULT_SWR_STALE_TIME_MS = 30_000;
+export const DEFAULT_SWR_STALE_TIME_MS = 60_000;
 
 /**
  * Canonical TanStack Query keys shared across pages, optimistic mutations, and
@@ -39,6 +39,10 @@ export const QUERY_KEYS = {
   pluginStore: ['management-plugin-store'] as const,
   pluginSettings: ['management-plugin-settings'] as const,
   quota: ['management-quota'] as const,
+  /** The warmup drawer's full state, with every credential's models; its prefix also covers the summary. */
+  warmup: ['quota-warmup-settings'] as const,
+  /** The tasks, runs and next triggers OAuth Management polls, read without the model catalog. */
+  warmupSummary: ['quota-warmup-settings', 'summary'] as const,
   trendsQuota: ['trends-quota'] as const,
   rankingStatus: ['management-ranking-status'] as const,
   rankingLeaderboard: (board: string, period: string) => ['management-ranking-leaderboard', board, period] as const,
@@ -48,6 +52,8 @@ export const QUERY_KEYS = {
   rankingPreview: (day: string) => ['management-ranking-preview', day] as const,
   rankingPreviewPrefix: ['management-ranking-preview'] as const,
   overview: ['management-overview'] as const,
+  /** The advertised names and who serves them; request counts are a read of their own. */
+  modelSquare: ['model-square'] as const,
   preferences: ['preferences'] as const,
 } as const;
 
@@ -73,7 +79,7 @@ export const MUTATION_KEYS = {
  */
 const SCOPE_TO_QUERY_KEYS = new Map<string, ReadonlyArray<QueryKey>>([
   ['management-config', [QUERY_KEYS.config, QUERY_KEYS.projectedState]],
-  ['management-providers', [QUERY_KEYS.providersPrefix, QUERY_KEYS.providerBalances, QUERY_KEYS.providerBalancePrefix, QUERY_KEYS.projectedState, QUERY_KEYS.identityDirectory]],
+  ['management-providers', [QUERY_KEYS.providersPrefix, QUERY_KEYS.providerBalances, QUERY_KEYS.providerBalancePrefix, QUERY_KEYS.projectedState, QUERY_KEYS.identityDirectory, QUERY_KEYS.modelSquare]],
   ['management-providers-balances', [QUERY_KEYS.providerBalances, QUERY_KEYS.providerBalancePrefix]],
   ['management-providers-sanitized', [QUERY_KEYS.providersSanitized, QUERY_KEYS.identityDirectory]],
   ['management-identity-directory', [QUERY_KEYS.identityDirectory]],
@@ -83,8 +89,9 @@ const SCOPE_TO_QUERY_KEYS = new Map<string, ReadonlyArray<QueryKey>>([
   ['management-oauth-model-aliases', [QUERY_KEYS.oauthModelAliases, QUERY_KEYS.projectedState]],
   ['management-oauth-excluded-models', [QUERY_KEYS.oauthExcludedModels, QUERY_KEYS.projectedState]],
   ['management-oauth-request-scoped-errors', [QUERY_KEYS.oauthRequestScopedErrors, QUERY_KEYS.projectedState]],
-  ['management-auth-files', [QUERY_KEYS.authFiles, QUERY_KEYS.projectedState, QUERY_KEYS.identityDirectory]],
-  ['management-quota', [QUERY_KEYS.quota, QUERY_KEYS.trendsQuota, QUERY_KEYS.overview]],
+  ['management-auth-files', [QUERY_KEYS.authFiles, QUERY_KEYS.projectedState, QUERY_KEYS.identityDirectory, QUERY_KEYS.modelSquare, QUERY_KEYS.overview]],
+  ['management-quota', [QUERY_KEYS.quota, QUERY_KEYS.trendsQuota]],
+  ['management-warmup', [QUERY_KEYS.warmup]],
   ['management-plugins', [QUERY_KEYS.plugins, QUERY_KEYS.identityDirectory]],
 ]);
 

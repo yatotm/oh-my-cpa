@@ -93,6 +93,12 @@ const findAuthFile = (state: OmcState, name: unknown) => state.authFiles.find(en
 const BUILT_IN_ROUTES: Route[] = [
   { method: 'GET', path: '/management/auth-files', handler: (_request, state) => ({ files: state.authFiles.map(entry => entry.file) }) },
   {
+    method: 'GET', path: '/management/auth-files/models', handler: (request, state) => {
+      const entry = findAuthFile(state, request.query.get('name'));
+      return entry ? { models: entry.file.models ?? [] } : json({ error: 'auth_file_not_found' }, 404);
+    },
+  },
+  {
     method: 'GET', path: '/management/auth-files/safe-fields', handler: (request, state) => {
       const entry = findAuthFile(state, request.query.get('name'));
       return entry ? { name: entry.file.name, ...entry.fields } : json({ error: 'auth_file_not_found' }, 404);
@@ -139,6 +145,7 @@ const BUILT_IN_ROUTES: Route[] = [
   },
   { method: 'GET', path: '/management/providers', handler: (_request, state) => ({ providers: state.providers }) },
   { method: 'GET', path: '/management/providers/balances', handler: () => ({ providers: [] }) },
+  { method: 'GET', path: '/management/model-square', handler: () => ({ models: [], providers: [], routes: [], partial: [], model_info: {} }) },
   {
     method: 'GET', path: '/management/identity-directory', handler: (_request, state) => ({
       providers: state.providers,
@@ -152,6 +159,8 @@ const BUILT_IN_ROUTES: Route[] = [
     }),
   },
   { method: 'GET', path: '/management/routing/models', handler: () => ({ models: {}, unknown: [] }) },
+  // OAuth Management polls each credential's warmup; a test that is about warmup serves its own.
+  { method: 'GET', path: '/management/quota/warmup/settings', handler: () => ({ tasks: [], runs: [], next: {}, timeline: [] }) },
   {
     method: 'PUT', path: /^\/management\/providers\/[^/]+$/, handler: (request, state) => {
       const id = lastSegment(request.path);

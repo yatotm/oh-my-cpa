@@ -785,7 +785,7 @@ func TestListUsageEventsCacheCoherence(t *testing.T) {
 
 	// Raw SQL transactions must keep activeMutWriters > 0 until COMMIT/ROLLBACK so
 	// reads never observe or cache uncommitted writes. On file-backed WAL databases,
-	// GetUsageFacets runs on UsageReadSQL() and stays isolated at the committed snapshot;
+	// GetUsageFacets runs on ReadSQL() and stays isolated at the committed snapshot;
 	// on in-memory databases (which share db.SQL), activeMutWriters > 0 prevents caching.
 	const (
 		facetFromMS = int64(1700000000000)
@@ -816,7 +816,7 @@ func TestListUsageEventsCacheCoherence(t *testing.T) {
 		t.Fatalf("rolled-back raw tx poisoned facet cache: %+v err=%v", afterRollbackFacets.Models, err)
 	}
 
-	// Verify the same uncommitted raw-tx guard when readSQL() shares db.SQL (in-memory DB).
+	// Verify the same uncommitted raw-tx guard when ReadSQL() shares db.SQL (in-memory DB).
 	memDB, err := Open(ctx, "file:in_tx_facet_guard?mode=memory&cache=shared")
 	if err != nil {
 		t.Fatal(err)

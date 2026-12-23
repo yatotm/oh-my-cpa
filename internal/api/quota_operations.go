@@ -12,7 +12,7 @@ import (
 )
 
 func (h *Handler) clearQuotaCooldown(ctx context.Context, client *management.Client, authIndex string, action string, audit providerAudit) (map[string]any, error) {
-	filesResp, err := client.AuthFiles(ctx)
+	filesResp, err := client.AuthFiles(management.WithFreshAuthFiles(ctx))
 	if err != nil {
 		return nil, err
 	}
@@ -56,7 +56,7 @@ const (
 )
 
 func (h *Handler) redeemQuotaCredit(ctx context.Context, client *management.Client, authIndex string, creditID string, audit providerAudit) (map[string]any, error) {
-	filesResp, err := client.AuthFiles(ctx)
+	filesResp, err := client.AuthFiles(management.WithFreshAuthFiles(ctx))
 	if err != nil {
 		return nil, err
 	}
@@ -130,7 +130,7 @@ func (h *Handler) redeemQuotaCredit(ctx context.Context, client *management.Clie
 
 	// Only an OMC-owned pause allows an explicit post-redemption read of a disabled
 	// credential. The copy permits the quota probe without touching CPA's status.
-	prior := h.loadPriorNormalizedQuota(ctx, authIndex)
+	prior := h.loadPriorNormalizedQuota(ctx, foundFile)
 	probeFile := foundFile
 	if probeFile.Disabled && h.isActiveAutoPauseForRedemption(ctx, probeFile) {
 		probeFile.Disabled = false

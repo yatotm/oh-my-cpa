@@ -17,7 +17,7 @@ import (
 )
 
 const (
-	facetDimensionCount            = 11
+	facetDimensionCount            = 12
 	facetResultLimit               = 200
 	facetExactCacheLimit           = 32
 	facetMaxCachedDaysPerInstance  = 120
@@ -228,7 +228,7 @@ func (r *Repository) discoveredResourceClaimsForInstance(ctx context.Context, in
 		cache.mu.Unlock()
 	}
 
-	rows, err := r.readSQL().QueryContext(ctx, `
+	rows, err := r.ReadSQL().QueryContext(ctx, `
 		SELECT cpa_auth_index, MIN(id), COALESCE(MIN(cpa_resource_name), '')
 		FROM discovered_resources
 		WHERE instance_id = ? AND cpa_auth_index IS NOT NULL AND cpa_auth_index <> ''
@@ -287,7 +287,7 @@ func (r *Repository) clientKeyAliasesSnapshot(ctx context.Context, instanceID st
 		cache.mu.Unlock()
 	}
 
-	rows, err := r.readSQL().QueryContext(ctx, `
+	rows, err := r.ReadSQL().QueryContext(ctx, `
 		SELECT key_fingerprint, alias, version, created_at_ms, updated_at_ms
 		FROM client_key_aliases
 		WHERE instance_id = ?`, instanceID)
@@ -344,7 +344,7 @@ func (r *Repository) cachedMaxUsageEventID(ctx context.Context) (int64, error) {
 	}
 
 	var maxID int64
-	if err := r.readSQL().QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM usage_events`).Scan(&maxID); err != nil {
+	if err := r.ReadSQL().QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM usage_events`).Scan(&maxID); err != nil {
 		return 0, fmt.Errorf("read usage event head id: %w", err)
 	}
 	if hasGate {
@@ -382,7 +382,7 @@ func (r *Repository) cachedUsageEventSpan(ctx context.Context, instanceID string
 		cache.mu.Unlock()
 	}
 
-	err = r.readSQL().QueryRowContext(ctx, `
+	err = r.ReadSQL().QueryRowContext(ctx, `
 		SELECT COALESCE((SELECT timestamp_ms FROM usage_events WHERE instance_id = ? ORDER BY timestamp_ms ASC LIMIT 1), 0),
 		       COALESCE((SELECT timestamp_ms FROM usage_events WHERE instance_id = ? ORDER BY timestamp_ms DESC LIMIT 1), 0)`,
 		instanceID, instanceID).Scan(&firstMS, &lastMS)
@@ -418,6 +418,7 @@ func emptyUsageFacets() UsageFacets {
 		Providers:            []UsageFacetValue{},
 		APIGroupKey:          []UsageFacetValue{},
 		AuthIndexes:          []UsageFacetValue{},
+		AccountIDs:           []UsageFacetValue{},
 		Sources:              []UsageFacetValue{},
 		Executors:            []UsageFacetValue{},
 		ModelAliases:         []UsageFacetValue{},
@@ -434,6 +435,7 @@ func cloneUsageFacets(src UsageFacets) UsageFacets {
 		Providers:            cloneFacetSlice(src.Providers),
 		APIGroupKey:          cloneFacetSlice(src.APIGroupKey),
 		AuthIndexes:          cloneFacetSlice(src.AuthIndexes),
+		AccountIDs:           cloneFacetSlice(src.AccountIDs),
 		Sources:              cloneFacetSlice(src.Sources),
 		Executors:            cloneFacetSlice(src.Executors),
 		ModelAliases:         cloneFacetSlice(src.ModelAliases),
@@ -559,6 +561,7 @@ func finalizeFacetCounts(counts *facetDimCounts) UsageFacets {
 		&facets.Models, &facets.Providers, &facets.APIGroupKey, &facets.AuthIndexes,
 		&facets.Sources, &facets.Executors, &facets.ModelAliases, &facets.AuthTypes,
 		&facets.ReasoningEfforts, &facets.ServiceTiers, &facets.ResolvedServiceTiers,
+		&facets.AccountIDs,
 	}
 	for dimension, entries := range counts {
 		if len(entries) == 0 {
@@ -629,36 +632,36 @@ func (r *Repository) scanFacetsRange(
 	var query string
 	if dayBuckets != nil {
 		query = `
-			SELECT id, timestamp_ms, model, provider, api_group_key, auth_index, source, executor_type,
+			SELECT id, timestamp_ms, model, provider, api_group_key, auth_index, account_id, source, executor_type,
 			       COALESCE(model_alias, ''), auth_type, reasoning_effort, service_tier,
 			       response_service_tier, effective_service_tier, api_key_mask
 			FROM usage_events WHERE instance_id = ? AND timestamp_ms BETWEEN ? AND ?`
 	} else {
 		query = `
-			SELECT model, provider, api_group_key, auth_index, source, executor_type,
+			SELECT model, provider, api_group_key, auth_index, account_id, source, executor_type,
 			       COALESCE(model_alias, ''), auth_type, reasoning_effort, service_tier,
 			       response_service_tier, effective_service_tier, api_key_mask
 			FROM usage_events WHERE instance_id = ? AND timestamp_ms BETWEEN ? AND ?`
 	}
-	rows, err := r.readSQL().QueryContext(ctx, query, instanceID, fromMS, toMS)
+	rows, err := r.ReadSQL().QueryContext(ctx, query, instanceID, fromMS, toMS)
 	if err != nil {
 		return fmt.Errorf("read usage facets: %w", err)
 	}
 	defer rows.Close()
 
 	var id, tsMS int64
-	var model, provider, apiGroupKey, authIndex, source, executor string
+	var model, provider, apiGroupKey, authIndex, accountID, source, executor string
 	var alias, authType, effort, requestedTier, responseTier, effectiveTier, mask string
 	var tiers tierResolverCache
 
 	for rows.Next() {
 		if dayBuckets != nil {
-			if err := rows.Scan(&id, &tsMS, &model, &provider, &apiGroupKey, &authIndex, &source, &executor,
+			if err := rows.Scan(&id, &tsMS, &model, &provider, &apiGroupKey, &authIndex, &accountID, &source, &executor,
 				&alias, &authType, &effort, &requestedTier, &responseTier, &effectiveTier, &mask); err != nil {
 				return fmt.Errorf("scan usage facets: %w", err)
 			}
 		} else {
-			if err := rows.Scan(&model, &provider, &apiGroupKey, &authIndex, &source, &executor,
+			if err := rows.Scan(&model, &provider, &apiGroupKey, &authIndex, &accountID, &source, &executor,
 				&alias, &authType, &effort, &requestedTier, &responseTier, &effectiveTier, &mask); err != nil {
 				return fmt.Errorf("scan usage facets: %w", err)
 			}
@@ -666,7 +669,7 @@ func (r *Repository) scanFacetsRange(
 		resolvedTier := tiers.resolve(provider, executor, responseTier, requestedTier, effectiveTier)
 		values := [facetDimensionCount]string{
 			model, provider, apiGroupKey, authIndex, source, executor,
-			alias, authType, effort, requestedTier, resolvedTier,
+			alias, authType, effort, requestedTier, resolvedTier, accountID,
 		}
 		addFacetValues(totals, &values, mask)
 		if dayBuckets != nil && id <= maxDayID {
@@ -701,8 +704,8 @@ func (r *Repository) catchUpFacetDayIndex(
 	watermarkID int64,
 	targetAppendSeq uint64,
 ) bool {
-	rows, err := r.readSQL().QueryContext(ctx, `
-		SELECT id, timestamp_ms, model, provider, api_group_key, auth_index, source, executor_type,
+	rows, err := r.ReadSQL().QueryContext(ctx, `
+		SELECT id, timestamp_ms, model, provider, api_group_key, auth_index, account_id, source, executor_type,
 		       COALESCE(model_alias, ''), auth_type, reasoning_effort, service_tier,
 		       response_service_tier, effective_service_tier, api_key_mask
 		FROM usage_events INDEXED BY idx_usage_events_instance_id
@@ -717,12 +720,12 @@ func (r *Repository) catchUpFacetDayIndex(
 	var delta []caughtUpFacetRow
 	newWatermark := watermarkID
 	var id, tsMS int64
-	var model, provider, apiGroupKey, authIndex, source, executor string
+	var model, provider, apiGroupKey, authIndex, accountID, source, executor string
 	var alias, authType, effort, requestedTier, responseTier, effectiveTier, mask string
 	var tiers tierResolverCache
 
 	for rows.Next() {
-		if err := rows.Scan(&id, &tsMS, &model, &provider, &apiGroupKey, &authIndex, &source, &executor,
+		if err := rows.Scan(&id, &tsMS, &model, &provider, &apiGroupKey, &authIndex, &accountID, &source, &executor,
 			&alias, &authType, &effort, &requestedTier, &responseTier, &effectiveTier, &mask); err != nil {
 			return false
 		}
@@ -743,7 +746,7 @@ func (r *Repository) catchUpFacetDayIndex(
 			day: floorDivDay(tsMS),
 			values: [facetDimensionCount]string{
 				model, provider, apiGroupKey, authIndex, source, executor,
-				alias, authType, effort, requestedTier, resolvedTier,
+				alias, authType, effort, requestedTier, resolvedTier, accountID,
 			},
 			mask: mask,
 		})
@@ -868,7 +871,7 @@ func (r *Repository) getUsageFacetsCached(ctx context.Context, instanceID string
 		var dayBuckets map[int64]*facetDayBucket
 		var maxID int64
 		if populateDays {
-			if err := r.readSQL().QueryRowContext(scanCtx,
+			if err := r.ReadSQL().QueryRowContext(scanCtx,
 				`SELECT COALESCE(MAX(id), 0) FROM usage_events WHERE instance_id = ?`, instanceID).Scan(&maxID); err == nil {
 				dayBuckets = make(map[int64]*facetDayBucket, int(wholeDayCount))
 			} else {
@@ -1199,6 +1202,7 @@ func eventFilterBaseKey(filter UsageEventFilter, limit int, withPluginUsage bool
 	writeTaggedSlice(&b, "p=", filter.Providers)
 	writeTaggedSlice(&b, "ak=", filter.APIGroupKeys)
 	writeTaggedSlice(&b, "ai=", filter.AuthIndexes)
+	writeTaggedSlice(&b, "ac=", filter.AccountIDs)
 	writeTaggedSlice(&b, "sr=", filter.Sources)
 	writeTaggedSlice(&b, "at=", filter.AuthTypes)
 	writeTaggedSlice(&b, "ex=", filter.ExecutorTypes)

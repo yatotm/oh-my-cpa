@@ -192,10 +192,11 @@ export const InsightsPage: React.FC = () => {
   const cubeQueryString = cubeParams(range, requestedView.bucket, requestedView.filters.client);
   const cubeQuery = useQuery({
     queryKey: ['insights-cube', cubeQueryString],
-    queryFn: () => api.getInsightsCube(cubeQueryString),
+    queryFn: ({ signal }) => api.getInsightsCube(cubeQueryString, signal),
     enabled: isRangeReady,
+    subscribed: isPollingActive,
     placeholderData: keepPreviousData,
-    staleTime: 15_000,
+    staleTime: 60_000,
     refetchOnWindowFocus: isPollingActive,
     refetchInterval: (query) => (isPollingActive ? insightsPollInterval(query.state.data?.window) : false),
   });
@@ -227,8 +228,9 @@ export const InsightsPage: React.FC = () => {
   const areRequestFiltersReady = isRangeReady && (!(view.filters.provider?.length) || Boolean(cube));
   const rhythmQuery = useQuery({
     queryKey: ['insights-rhythm', rhythmQueryString],
-    queryFn: () => api.getInsightsRhythm(rhythmQueryString),
+    queryFn: ({ signal }) => api.getInsightsRhythm(rhythmQueryString, signal),
     enabled: areRequestFiltersReady,
+    subscribed: isPollingActive,
     placeholderData: keepPreviousData,
     staleTime: 60_000,
     refetchOnWindowFocus: isPollingActive,
@@ -245,9 +247,10 @@ export const InsightsPage: React.FC = () => {
   const allClientsCubeString = cubeParams(range, requestedView.bucket, undefined);
   const allClientsCubeQuery = useQuery({
     queryKey: ['insights-cube', allClientsCubeString],
-    queryFn: () => api.getInsightsCube(allClientsCubeString),
+    queryFn: ({ signal }) => api.getInsightsCube(allClientsCubeString, signal),
     enabled: isRangeReady && needsAllClientsCube,
-    staleTime: 15_000,
+    subscribed: isPollingActive,
+    staleTime: 60_000,
     refetchOnWindowFocus: isPollingActive,
     refetchInterval: (query) => (isPollingActive ? insightsPollInterval(query.state.data?.window) : false),
   });
@@ -262,8 +265,9 @@ export const InsightsPage: React.FC = () => {
   const areClientFiltersReady = isRangeReady && (!(view.filters.provider?.length) || Boolean(allClientsCube));
   const clientsQuery = useQuery({
     queryKey: ['insights-clients', clientsQueryString],
-    queryFn: () => api.getInsightsClients(clientsQueryString),
+    queryFn: ({ signal }) => api.getInsightsClients(clientsQueryString, signal),
     enabled: areClientFiltersReady,
+    subscribed: isPollingActive,
     placeholderData: keepPreviousData,
     staleTime: 60_000,
     refetchOnWindowFocus: isPollingActive,
@@ -278,8 +282,9 @@ export const InsightsPage: React.FC = () => {
   const drawerRhythmString = drawerFilters ? rhythmParams(range, drawerFilters, requestFilterValues(cube, drawerFilters)) : '';
   const drawerRhythmQuery = useQuery({
     queryKey: ['insights-rhythm', drawerRhythmString],
-    queryFn: () => api.getInsightsRhythm(drawerRhythmString),
+    queryFn: ({ signal }) => api.getInsightsRhythm(drawerRhythmString, signal),
     enabled: isRouteActive && isRangeReady && openEntity !== null,
+    subscribed: isPollingActive,
     staleTime: 60_000,
     retry: (count, error) => apiErrorCode(error) !== 'demo_uncaptured' && count < 2,
     meta: { silent: true },

@@ -23,6 +23,7 @@ func readFacetsIndividually(r *Repository, ctx context.Context, instanceID strin
 		Providers:            []UsageFacetValue{},
 		APIGroupKey:          []UsageFacetValue{},
 		AuthIndexes:          []UsageFacetValue{},
+		AccountIDs:           []UsageFacetValue{},
 		Sources:              []UsageFacetValue{},
 		Executors:            []UsageFacetValue{},
 		ModelAliases:         []UsageFacetValue{},
@@ -46,6 +47,7 @@ func readFacetsIndividually(r *Repository, ctx context.Context, instanceID strin
 		// in the group labels the whole group.
 		{column: "api_group_key", maskColumn: "api_key_mask", target: &facets.APIGroupKey},
 		{column: "auth_index", target: &facets.AuthIndexes},
+		{column: "account_id", target: &facets.AccountIDs},
 		{column: "source", target: &facets.Sources},
 		{column: "executor_type", target: &facets.Executors},
 		{column: "model_alias", target: &facets.ModelAliases},
@@ -99,7 +101,9 @@ func seedFacetDimensions(tb testing.TB, repo *Repository, cardinality int) {
 	_, err := repo.SQL().Exec(`UPDATE usage_events SET
  model = 'model-' || (id % ?), provider = 'provider-' || (id % 7),
  api_group_key = 'key-' || (id % ?), api_key_mask = CASE WHEN id % 3 = 0 THEN '' ELSE 'sk-****' || (id % 11) END,
- auth_index = 'auth-' || (id % ?), source = 'source-' || (id % ?),
+ auth_index = 'auth-' || (id % ?),
+ account_id = CASE WHEN id % 4 = 0 THEN '' ELSE 'acct-' || (id % 13) END,
+ source = 'source-' || (id % ?),
  executor_type = CASE WHEN id % 2 = 0 THEN '' ELSE 'executor' END,
  model_alias = 'alias-' || (id % ?), auth_type = 'type-' || (id % 3),
  reasoning_effort = CASE WHEN id % 3 = 0 THEN '' ELSE 'high' END,
@@ -291,21 +295,25 @@ func TestUsageReadPoolIsolatesReadsFromWriterPool(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer memDB.Close()
-	if memDB.UsageReadSQL() != memDB.SQL {
-		t.Fatal("in-memory database should reuse db.SQL for UsageReadSQL")
+	if memDB.ReadSQL() != memDB.SQL {
+		t.Fatal("in-memory database should reuse db.SQL for ReadSQL")
 	}
 
 	// File-backed WAL databases open a dedicated read-only pool.
 	dbPath := filepath.Join(t.TempDir(), "isolated.db")
-	db, err := Open(ctx, dbPath, WithSQLiteTuning(SQLiteTuning{CacheSizeMB: 64, MmapSizeMB: 16}))
+	db, err := Open(ctx, dbPath, WithSQLiteTuning(SQLiteTuning{CacheSizeMB: 512, MmapSizeMB: 16}))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
 
-	readPool := db.UsageReadSQL()
+	readPool := db.ReadSQL()
 	if readPool == nil || readPool == db.SQL {
-		t.Fatalf("expected dedicated file-backed UsageReadSQL pool, got %v", readPool)
+		t.Fatalf("expected dedicated file-backed ReadSQL pool, got %v", readPool)
+	}
+	var cacheSize int
+	if err := readPool.QueryRowContext(ctx, `PRAGMA cache_size`).Scan(&cacheSize); err != nil || cacheSize != -256*1024 {
+		t.Fatalf("read pool cache_size = %d (err=%v), want -262144", cacheSize, err)
 	}
 	if _, err := db.SQL.ExecContext(ctx, `INSERT INTO cpa_instances
 		(id, name, base_url, usage_addr, management_key_ciphertext, management_key_nonce, status, created_at, updated_at)
@@ -323,10 +331,10 @@ func TestUsageReadPoolIsolatesReadsFromWriterPool(t *testing.T) {
 
 	// query_only=1 and mode=ro must reject writes on the usage read pool.
 	if _, err := readPool.ExecContext(ctx, `DELETE FROM usage_events`); err == nil {
-		t.Fatal("expected UsageReadSQL to reject DELETE under query_only=1")
+		t.Fatal("expected ReadSQL to reject DELETE under query_only=1")
 	}
 
-	// Hold an active reader cursor on UsageReadSQL while writing on db.SQL.
+	// Hold an active reader cursor on ReadSQL while writing on db.SQL.
 	rows, err := readPool.QueryContext(ctx, `SELECT id, model FROM usage_events ORDER BY id ASC`)
 	if err != nil {
 		t.Fatalf("open reader cursor: %v", err)
@@ -342,7 +350,7 @@ func TestUsageReadPoolIsolatesReadsFromWriterPool(t *testing.T) {
 		{InstanceID: "default", EventKey: "concurrent-write", Model: "claude-4", Provider: "claude", TimestampMS: 1700006400300, Generate: true},
 	}); err != nil {
 		rows.Close()
-		t.Fatalf("InsertUsageEvents blocked by open UsageReadSQL cursor: %v", err)
+		t.Fatalf("InsertUsageEvents blocked by open ReadSQL cursor: %v", err)
 	}
 	if _, err := repo.RecordAuditEvent(writeCtx, AuditEvent{
 		Action:     "auth.login",
@@ -351,13 +359,13 @@ func TestUsageReadPoolIsolatesReadsFromWriterPool(t *testing.T) {
 		Result:     "success",
 	}); err != nil {
 		rows.Close()
-		t.Fatalf("RecordAuditEvent blocked by open UsageReadSQL cursor: %v", err)
+		t.Fatalf("RecordAuditEvent blocked by open ReadSQL cursor: %v", err)
 	}
 	if err := rows.Close(); err != nil {
 		t.Fatal(err)
 	}
 
-	// Subsequent reads on UsageReadSQL observe the committed writes immediately.
+	// Subsequent reads on ReadSQL observe the committed writes immediately.
 	page, err := repo.ListUsageEvents(ctx, UsageEventFilter{InstanceID: "default", Limit: 10})
 	if err != nil || len(page.Items) != 3 || page.Items[0].EventKey != "concurrent-write" {
 		t.Fatalf("ListUsageEvents after concurrent write = %+v, err=%v", page.Items, err)
@@ -579,7 +587,7 @@ func TestUsageFacetDayBucketsSurviveConcurrentAppend(t *testing.T) {
 		t.Fatalf("unexpected initial snap: %+v hasGate=%v", snapScanBefore, hasGate)
 	}
 	var maxID int64
-	if err := repo.readSQL().QueryRowContext(ctx,
+	if err := repo.ReadSQL().QueryRowContext(ctx,
 		`SELECT COALESCE(MAX(id), 0) FROM usage_events WHERE instance_id = ?`, "default").Scan(&maxID); err != nil {
 		t.Fatal(err)
 	}
@@ -587,6 +595,7 @@ func TestUsageFacetDayBucketsSurviveConcurrentAppend(t *testing.T) {
 		{
 			InstanceID:  "default",
 			EventKey:    "concurrent-append-mid-scan",
+			AccountID:   "account-concurrent",
 			APIGroupKey: "key-concurrent",
 			APIKeyMask:  "sk-****con",
 			Provider:    "provider-concurrent",

@@ -68,6 +68,8 @@ const (
 	providerKeyOverridesUnsupportedCode = "provider_key_overrides_unsupported"
 	providerMetadataUnverifiedCode      = "provider_metadata_unverified"
 	providerBalanceKeyAmbiguousCode     = "provider_balance_key_ambiguous"
+	providerHiddenDuplicateConflictCode = "provider_hidden_duplicate_conflict"
+	providerRevisionProofMissingCode    = "provider_revision_proof_missing"
 	// providerPartialCommitMessage is the stable user-facing refusal for that
 	// state, shared by the response and its regression coverage.
 	providerPartialCommitMessage = "provider configuration changed, but local metadata could not be saved; reload before retrying"
@@ -129,6 +131,11 @@ func (g *providerWriteGate) tryAcquire() bool {
 	default:
 		return false
 	}
+}
+
+// isBusy reports whether a configuration write currently holds the gate.
+func (g *providerWriteGate) isBusy() bool {
+	return g != nil && len(g.permits) > 0
 }
 
 // release exits the write window. It is safe to call only after a successful
@@ -274,6 +281,9 @@ func gatedProviderListWrite[T any](
 	}
 	if err := h.reconcilePendingConnectionRemapsLocked(ctx, families...); err != nil {
 		return err
+	}
+	if err := h.ensureSharedProviderAuthIndexesLoaded(); err != nil {
+		return newProviderWriteError(http.StatusInternalServerError, "failed to load shared provider auth index tracking")
 	}
 
 	if check, ok := ctx.Value(providerPreconditionKey{}).(func(context.Context) error); ok {

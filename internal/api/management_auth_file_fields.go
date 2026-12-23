@@ -7,13 +7,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/oh-my-cpa/oh-my-cpa/internal/cpa/management"
 	"github.com/oh-my-cpa/oh-my-cpa/internal/security"
+	"golang.org/x/net/http/httpguts"
 )
 
 // errAuthFileFieldsNotVerified reports a field write whose persisted state could not be confirmed.
@@ -32,7 +36,7 @@ var errAuthFileIdentityStale = errors.New("auth file changed; reload and try aga
 // mismatch afterwards.
 func (h *Handler) applyManagementAuthFileFields(ctx context.Context, client *management.Client, name, authIndex string, fields map[string]any) (map[string]any, error) {
 	if strings.TrimSpace(authIndex) != "" || hasVertexOpenAPIField(fields) || hasCredentialScopedPolicyField(fields) {
-		current, err := client.AuthFiles(ctx)
+		current, err := client.AuthFilesBySelector(management.WithFreshAuthFiles(ctx), name, authIndex)
 		if err != nil {
 			return nil, err
 		}
@@ -46,34 +50,63 @@ func (h *Handler) applyManagementAuthFileFields(ctx context.Context, client *man
 			return nil, err
 		}
 	}
+	var expectedBaseGen uint64
+	if h.stateCoord != nil {
+		expectedBaseGen = h.stateCoord.BaselineGen()
+	}
 	if _, err := client.PatchAuthFileFields(ctx, name, fields); err != nil {
+		h.invalidateCoordinator("management-auth-files", "management-routing", "management-quota")
 		return nil, err
 	}
-	if h.pricing != nil {
-		h.pricing.NotifyModelsChanged()
-	}
-	h.requestModelSquareProvenanceRefresh()
-	h.invalidateCoordinator("management-auth-files", "management-routing", "management-quota")
+	h.notifyModelCatalogChanged()
 	safeFields := managementAuthFileSafeFields{Name: name}
 	hasSafeReadback := managementAuthFileNeedsSafeReadback(fields)
+	var (
+		files       management.AuthFilesResponse
+		filesErr    error
+		downloadRaw []byte
+		downloadErr error
+	)
 	if hasSafeReadback {
-		var readbackErr error
-		safeFields, readbackErr = h.readManagementAuthFileSafeFields(ctx, client, name, authIndex)
-		if readbackErr != nil {
+		// Fetch targeted credential metadata and raw file JSON concurrently in
+		// one round trip instead of listing the entire credential fleet twice.
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			files, filesErr = client.AuthFilesBySelector(management.WithFreshAuthFiles(ctx), name, authIndex)
+		})
+		wg.Go(func() {
+			downloadRaw, _, downloadErr = client.DownloadAuthFile(ctx, name)
+		})
+		wg.Wait()
+		if filesErr != nil || downloadErr != nil {
+			h.invalidateCoordinator("management-auth-files", "management-routing", "management-quota")
+			return nil, errAuthFileFieldsNotVerified
+		}
+		var parseErr error
+		safeFields, parseErr = projectManagementAuthFileSafeFields(name, downloadRaw)
+		if parseErr != nil {
+			h.invalidateCoordinator("management-auth-files", "management-routing", "management-quota")
+			return nil, errAuthFileFieldsNotVerified
+		}
+	} else {
+		files, filesErr = client.AuthFilesBySelector(management.WithFreshAuthFiles(ctx), name, authIndex)
+		if filesErr != nil {
+			h.invalidateCoordinator("management-auth-files", "management-routing", "management-quota")
 			return nil, errAuthFileFieldsNotVerified
 		}
 	}
-	files, err := client.AuthFiles(ctx)
-	if err != nil {
-		return nil, errAuthFileFieldsNotVerified
-	}
 	file, ok := findManagementAuthFile(files.Files, name, authIndex)
 	if !ok {
+		h.invalidateCoordinator("management-auth-files", "management-routing", "management-quota")
 		return nil, errAuthFileFieldsNotVerified
 	}
 	if mismatch := managementAuthFileFieldMismatch(fields, file, safeFields); mismatch != "" {
+		h.invalidateCoordinator("management-auth-files", "management-routing", "management-quota")
 		return nil, fmt.Errorf("%w: CPA did not persist %s", errAuthFileFieldsNotVerified, mismatch)
 	}
+	// Patch the single updated credential into the warm StateCoordinator slice
+	// only if the baseline generation did not advance while our write was in flight.
+	h.updateCoordinatorAuthFile(file, expectedBaseGen)
 	payload := map[string]any{"status": "ok", "file": projectManagementAuthFile(file)}
 	// A zero-valued projection would tell the drawer that untouched safe fields are
 	// empty, so only a verified readback may be published.
@@ -91,7 +124,7 @@ type AuthFileFieldsPatchRequestDTO struct {
 	Weight    *int64  `json:"weight,omitempty"`
 	Prefix    *string `json:"prefix,omitempty"`
 	ProxyURL  *string `json:"proxy_url,omitempty"`
-	// Headers sets custom HTTP headers keyed by header name; sending null clears the override.
+	// Headers merges custom request headers by name. Empty values remove individual headers and null clears all.
 	Headers          map[string]string           `json:"headers,omitempty"`
 	Expired          *string                     `json:"expired,omitempty"`
 	DisableCooling   *bool                       `json:"disable_cooling,omitempty"`
@@ -117,7 +150,7 @@ type AuthFileFieldsPatchResponseDTO struct {
 }
 
 // @Summary Patch auth file metadata fields
-// @Description Update editable credential fields (priority, weight, prefix, proxy, aliases, OpenAPI overrides) and verify readback.
+// @Description Update editable credential fields and verify readback. Send null to reset priority or weight. Custom headers merge by name, with empty values removing individual headers.
 // @Tags AuthFiles
 // @Accept json
 // @Produce json
@@ -223,9 +256,14 @@ func (h *Handler) patchManagementAuthFileFields(writer http.ResponseWriter, requ
 }
 
 func managementAuthFileNeedsSafeReadback(fields map[string]any) bool {
-	for key := range fields {
+	for key, value := range fields {
 		switch key {
-		case "prefix", "proxy_url", "expired", "disable_cooling", "websockets", "http_to_websockets", "using_api", "excluded_models",
+		case "priority":
+			// Only the saved file distinguishes an explicit zero from an unset priority.
+			if intValue(value) == 0 {
+				return true
+			}
+		case "headers", "prefix", "proxy_url", "expired", "disable_cooling", "websockets", "http_to_websockets", "using_api", "excluded_models",
 			"request_retry", "request_scoped_errors", "model_aliases", "use_siwc", "openapi", "openapi_location", "openapi_models":
 			return true
 		}
@@ -256,21 +294,52 @@ func projectManagementAuthFileSafeFields(name string, data []byte) (managementAu
 		httpToWS := firstCredentialBool(source, "http_to_websockets", "http-to-websockets")
 		fields.HTTPToWebsockets = &httpToWS
 	}
-	if priority, ok := source["priority"]; ok {
-		parsed := intValue(priority)
-		fields.Priority = &parsed
+	// CPA truncates numeric priorities and ignores strings that are not integers.
+	switch value := source["priority"].(type) {
+	case json.Number:
+		if number, err := value.Float64(); err == nil {
+			fields.Priority = new(int(number))
+		}
+	case string:
+		if priority, err := strconv.Atoi(strings.TrimSpace(value)); err == nil {
+			fields.Priority = &priority
+		}
 	}
-	if weight, ok := source["weight"]; ok {
-		parsed := int64Value(weight)
-		fields.Weight = &parsed
+	// CPA treats an empty stored weight string as default (1) and leaves invalid
+	// legacy overrides out of weighted routing; never let an unreadable stored
+	// weight reject unrelated safe fields or verification readbacks.
+	switch value := source["weight"].(type) {
+	case json.Number:
+		if weight, err := value.Int64(); err == nil {
+			fields.Weight = &weight
+		}
+	case string:
+		trimmed := strings.TrimSpace(value)
+		if trimmed == "" {
+			fields.Weight = new(int64(1))
+		} else if weight, err := strconv.ParseInt(trimmed, 10, 64); err == nil {
+			fields.Weight = &weight
+		}
+	}
+	if headers, ok := source["headers"].(map[string]any); ok {
+		fields.headerValues = make(map[string]string, len(headers))
+		for name, raw := range headers {
+			name = strings.TrimSpace(name)
+			value := stringValue(raw)
+			if value == "" || len(name) > 256 || !httpguts.ValidHeaderFieldName(name) {
+				continue
+			}
+			fields.headerValues[name] = value
+		}
+		fields.HeaderNames = slices.Sorted(maps.Keys(fields.headerValues))
 	}
 	fields.Prefix = boundedText(stringValue(source["prefix"]), managementAuthFileFieldLimit)
 	fields.ProxyURL = boundedText(stringValue(source["proxy_url"]), managementAuthFileFieldLimit)
 	fields.Expired = boundedText(stringValue(source["expired"]), managementAuthFileFieldLimit)
 	fields.Note = boundedText(stringValue(source["note"]), managementAuthFileFieldLimit)
-	fields.DisableCooling = firstBool(source, "disable_cooling", "disable-cooling")
-	fields.Websockets = boolValue(source["websockets"])
-	fields.UsingAPI = firstBool(source, "using_api", "using-api")
+	fields.DisableCooling = firstCredentialBool(source, "disable_cooling", "disable-cooling")
+	fields.Websockets = firstCredentialBool(source, "websockets")
+	fields.UsingAPI = firstCredentialBool(source, "using_api", "using-api")
 	fields.ExcludedModels = projectExcludedModels(source)
 	fields.RequestRetry = projectCredentialRequestRetry(source)
 	fields.ErrorRules = projectCredentialErrorRules(source)
@@ -282,6 +351,16 @@ func projectManagementAuthFileSafeFields(name string, data []byte) (managementAu
 func managementAuthFileFieldMismatch(requested map[string]any, file management.AuthFile, safe managementAuthFileSafeFields) string {
 	for key, raw := range requested {
 		switch key {
+		case "headers":
+			if raw == nil && len(safe.headerValues) != 0 {
+				return "headers"
+			}
+			patch, _ := raw.(map[string]any)
+			for name, value := range patch {
+				if safe.headerValues[name] != stringValue(value) {
+					return "headers"
+				}
+			}
 		case "prefix":
 			if stringValue(raw) != safe.Prefix {
 				return "prefix"
@@ -335,8 +414,20 @@ func managementAuthFileFieldMismatch(requested map[string]any, file management.A
 			if intValue(raw) != file.Priority {
 				return "priority"
 			}
+			if (raw == nil) != (safe.Priority == nil) && managementAuthFileNeedsSafeReadback(requested) {
+				return "priority"
+			}
+			if safe.Priority != nil && *safe.Priority != file.Priority {
+				return "priority"
+			}
 		case "weight":
 			if raw == nil != (file.Weight == nil) || (raw != nil && int64Value(raw) != *file.Weight) {
+				return "weight"
+			}
+			if (raw == nil) != (safe.Weight == nil) && managementAuthFileNeedsSafeReadback(requested) {
+				return "weight"
+			}
+			if safe.Weight != nil && *safe.Weight != int64Value(raw) {
 				return "weight"
 			}
 		case "note":
@@ -561,8 +652,9 @@ func validateManagementAuthFileField(name string, value any) error {
 		}
 		for key, headerValue := range headers {
 			text, ok := headerValue.(string)
-			if !ok || len([]rune(key)) > 256 || len([]rune(text)) > managementAuthFileFieldLimit {
-				return errors.New("headers must contain short string keys and values")
+			if !ok || len(key) > 256 || len([]rune(text)) > managementAuthFileFieldLimit ||
+				!httpguts.ValidHeaderFieldName(key) || !httpguts.ValidHeaderFieldValue(text) {
+				return errors.New("invalid request header name or value")
 			}
 		}
 	case "openapi", "openapi_location", "openapi_models":

@@ -1,7 +1,7 @@
 import React, { useEffect, useRef } from 'react';
 import { currentFontStack } from '../../../shared/theme/fontLibrary';
-import { TEXT } from '../../../shared/theme/typography';
 import { useIsPhoneViewport } from '../../../shared/hooks/useIsPhoneViewport';
+import { useTextSize } from '../../../shared/hooks/useTextSize';
 import Editor, { loader, type OnMount } from '@monaco-editor/react';
 import * as monaco from 'monaco-editor';
 import YamlWorker from 'monaco-yaml/yaml.worker.js?worker';
@@ -288,6 +288,7 @@ export const YamlSourceEditor: React.FC<YamlSourceEditorProps> = ({
   // editor's own options: Monaco owns wrapping and gutters internally, so CSS cannot configure
   // those behaviours or turn off its minimap.
   const isNarrowEditor = useIsPhoneViewport();
+  const fontSize = useTextSize('body');
 
   // Registered in a layout effect rather than at module load: the palette in force is only known
   // once a preference has been read, and an operator's own palette has no id to pre-define. Monaco
@@ -389,12 +390,8 @@ export const YamlSourceEditor: React.FC<YamlSourceEditorProps> = ({
           // Monaco measures glyphs on a canvas, so it takes the family as a string rather than
           // through the cascade; this is the operator's monospace role as the document paints it.
           fontFamily: currentFontStack('mono'),
-          /* A phone is not a smaller desktop for a source editor. At 13px the code is below the
-             16px floor iOS zooms on, `wordWrap: 'off'` forces horizontal scrolling on a surface
-             with no keyboard to escape it, and the minimap is decoration standing in a column that
-             is already narrow. The measured budget is unchanged on a desktop pointer. */
-          fontSize: isNarrowEditor ? 16 : TEXT.body,
-          lineHeight: isNarrowEditor ? 24 : 21,
+          fontSize,
+          lineHeight: Math.round(fontSize * 1.6),
           tabSize: 2,
           insertSpaces: true,
           detectIndentation: false,
@@ -403,7 +400,6 @@ export const YamlSourceEditor: React.FC<YamlSourceEditorProps> = ({
           wordWrap: wordWrap ?? (isNarrowEditor ? 'on' : 'off'),
           wrappingIndent: isNarrowEditor ? 'none' : 'same',
           glyphMargin: false,
-          lineDecorationsWidth: isNarrowEditor ? 0 : 10,
           minimap: {
             enabled: !isNarrowEditor,
             side: 'right',
@@ -416,6 +412,7 @@ export const YamlSourceEditor: React.FC<YamlSourceEditorProps> = ({
           lineNumbers: 'on',
           lineNumbersMinChars: isNarrowEditor ? 2 : 4,
           folding: !isNarrowEditor,
+          showFoldingControls: 'always',
           renderWhitespace: 'selection',
           renderLineHighlight: 'line',
           overviewRulerLanes: isNarrowEditor ? 0 : 2,

@@ -1,6 +1,5 @@
 import type { OAuthRecoveryTarget } from '../../shared/types/oauth';
 import React from 'react';
-import { useBlocker } from 'react-router-dom';
 import { Select } from '@/shared/components/ui/select';
 import { Button } from '@/shared/components/ui/button';
 import { ButtonGroup } from '@/shared/components/ui/button-group';
@@ -27,15 +26,23 @@ import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-quer
 import { api } from '../../shared/api/client';
 import { QUERY_KEYS } from '../../shared/api/queryKeys';
 import { useT } from '../../shared/i18n';
-import { useDebouncedSearch } from '../usage/components/useDebouncedSearch';
+import { useDebouncedSearch } from '../../shared/hooks/useDebouncedSearch';
 import { useOAuthManagementViewState } from './useOAuthManagementViewState';
 import { useVisibleNow } from '../../shared/hooks/useVisibleNow';
+import { useIsRouteCommittedActive, useIsRoutePollingActive } from '../../shared/performance/routeContract';
 import { useIsPhoneViewport } from '../../shared/hooks/useIsPhoneViewport';
 import { pluginMultiPortalKeys, pluginOAuthProviderLogos, pluginOAuthProviderTitles } from '../../shared/types/pluginOAuthProviders';
 import { storeListingsByPluginId } from '../plugins/components/pluginStoreLogic';
 import { BatchActionBar } from './credentials/BatchActionBar';
 import { useCredentialRename } from './credentials/useCredentialRename';
 import { WarmupSettingsDrawer } from './credentials/CredentialWarmup';
+import {
+  credentialWarmupByRecord,
+  pinnedWarmupTasks,
+  warmupIssueKeys,
+  warmupTargetOf,
+  type WarmupCredentialTarget,
+} from './credentials/warmupStatus';
 import { oauthProviderChoices } from './oauthProviderLogic';
 import { providerDisplayName } from '../../shared/types/providerMetadata';
 import { CredentialQuotaBody } from '../quota/CredentialQuotaBody';
@@ -54,10 +61,12 @@ import {
   consumeOneShotIntent,
   filterOAuthWorkspaceRecords,
   maskedCredentialLabel,
+  pageOfRecord,
   resolveAuthorizationProviderId,
   sortOAuthWorkspaceRecords,
   DEFAULT_OAUTH_SORT,
   workspaceProviderOptions,
+  withoutListFilters,
   type OAuthWorkspaceRecord,
 } from './oauthWorkspaceLogic';
 import { healthCounts, matchesHealthLens, providerSummaries } from './fleetPresentation';
@@ -65,13 +74,15 @@ import { FleetToolbar } from './FleetHeader';
 import { ProviderStrip } from './ProviderStrip';
 import { CredentialList, type CredentialGroup } from './CredentialList';
 import { CredentialCards } from './CredentialCards';
-import type { CredentialActions, DetailSection } from './CredentialParts';
+import { credentialFacts, credentialNoticeIds, noticeNames, type CredentialActions, type CredentialFix, type DetailSection } from './credentialFacts';
 import styles from './OAuthManagementPage.module.css';
 import { CredentialMark } from '../../shared/components/LobeIcon';
 import { PageHeader } from '../../shared/components/common/PageHeader';
-import { LoadFailure, Notice, useConfirmModal, useToast } from '../../shared/components/feedback';
+import { LoadFailure, Notice, useToast } from '../../shared/components/feedback';
 import { EmptyState } from '../../shared/components/common/EmptyState';
 import { ActionMenu } from '../../shared/components/common/ActionMenu';
+import { DepartureGuard } from '../../shared/components/common/DepartureGuard';
+import { recordPager } from '../../shared/components/common/DrawerPager';
 import { Pager } from '../../shared/components/common/Pager';
 import { DeferredMount } from '../../shared/components/common/DeferredMount';
 import { createRouteLoader } from '../../shared/utils/routeLoader';
@@ -113,19 +124,20 @@ interface SelectedIdentity {
 
 export const OAuthManagementPage: React.FC = () => {
   const t = useT();
-  const modal = useConfirmModal();
   const toast = useToast();
   const queryClient = useQueryClient();
-  const { searchParams, setSearchParams, queryState, setSearch, isViewLoaded } = useOAuthManagementViewState();
   const visibleNow = useVisibleNow();
+  const isRouteActive = useIsRouteCommittedActive();
+  const isPollingActive = useIsRoutePollingActive();
   const [isConnectOpen, setIsConnectOpen] = React.useState(false);
   const isPhone = useIsPhoneViewport();
 
   const filesQuery = useQuery({
     queryKey: ['management-auth-files'],
     queryFn: () => api.getManagementAuthFiles(),
-    refetchInterval: 60_000,
-    staleTime: 10_000,
+    refetchInterval: isPollingActive ? 60_000 : false,
+    subscribed: isPollingActive,
+    staleTime: 30_000,
     placeholderData: keepPreviousData,
   });
   // The overview reads stored observations and CPA's credential list, never a provider, so polling
@@ -133,13 +145,25 @@ export const OAuthManagementPage: React.FC = () => {
   const quotaQuery = useQuery({
     queryKey: ['management-quota'],
     queryFn: api.getQuotaOverview,
-    refetchInterval: 60_000,
-    staleTime: 15_000,
+    refetchInterval: isPollingActive ? 60_000 : false,
+    subscribed: isPollingActive,
+    staleTime: 30_000,
+    placeholderData: keepPreviousData,
+  });
+  // What each credential's warmup tasks are doing. The summary reads stored state only, never CPA,
+  // and a state_sync brings a scheduled run's start and outcome without waiting for the poll.
+  const warmupQuery = useQuery({
+    queryKey: QUERY_KEYS.warmupSummary,
+    queryFn: api.getWarmupSummary,
+    refetchInterval: isPollingActive ? 60_000 : false,
+    subscribed: isPollingActive,
+    staleTime: 30_000,
     placeholderData: keepPreviousData,
   });
   const pluginsQuery = useQuery({
     queryKey: ['management-plugins'],
     queryFn: api.getPlugins,
+    subscribed: isPollingActive,
     staleTime: 30_000,
   });
   // Which plugin published a sign-in is a store fact, so the login cards read the same
@@ -179,13 +203,48 @@ export const OAuthManagementPage: React.FC = () => {
     recordsRef.current = records;
   }, [records]);
 
+  const warmupByRecord = React.useMemo(() => credentialWarmupByRecord(records, warmupQuery.data), [records, warmupQuery.data]);
+  const warmupIssues = React.useMemo(() => warmupIssueKeys(warmupByRecord), [warmupByRecord]);
+  const siwcBindings = useSIWCBindings();
+  // Recompute with the visible clock so expiring reset grants stay in sync with rendered notices.
+  const noticesByRecord = React.useMemo(() => {
+    const sources = {
+      siwcBadge: (record: OAuthWorkspaceRecord) => siwcBadgeState(record.file, siwcBindings.sessions[siwcTargetKey(record.file)]),
+      warmup: (record: OAuthWorkspaceRecord) => warmupByRecord.get(record.key),
+    };
+    return new Map(records.map((record) => [record.key, credentialNoticeIds(record, sources, visibleNow, t)]));
+  }, [records, siwcBindings.sessions, t, visibleNow, warmupByRecord]);
   const providerOptions = React.useMemo(() => workspaceProviderOptions(records, choices), [choices, records]);
+  // The section arrangement is over every provider the workspace has, not just the page on screen, so
+  // a drag moves the providers themselves and the pages are cut in that order.
+  const sectionProviders = React.useMemo(() => providersInSectionOrder(records), [records]);
+  const providerAvailability = React.useMemo(() => ({
+    availableProviders: sectionProviders,
+    files: filesQuery.data?.files,
+    isPluginsPending: pluginsQuery.isPending,
+    isQuotaPending: quotaQuery.isPending,
+  }), [filesQuery.data?.files, pluginsQuery.isPending, quotaQuery.isPending, sectionProviders]);
+  const { searchParams, setSearchParams, queryState, setSearch, isViewLoaded } = useOAuthManagementViewState(providerAvailability);
+  const scopeProvider = queryState.provider;
   // The scope is everything the provider, the search and the filters let through; the health band
   // counts it, and its lens narrows it to one verdict.
-  const scopedRecords = React.useMemo(
-    () => filterOAuthWorkspaceRecords(records, queryState.query, queryState.provider, queryState.status, queryState.quota),
-    [queryState.provider, queryState.query, queryState.quota, queryState.status, records],
+  const filteredRecords = React.useMemo(
+    () => filterOAuthWorkspaceRecords(records, queryState.query, scopeProvider, queryState.status, queryState.quota),
+    [scopeProvider, queryState.query, queryState.quota, queryState.status, records],
   );
+  const { notice } = queryState;
+  const scopedRecords = React.useMemo(
+    () => (notice === 'all' ? filteredRecords : filteredRecords.filter((record) => noticesByRecord.get(record.key)?.includes(notice))),
+    [filteredRecords, notice, noticesByRecord],
+  );
+  // Counted under every other filter in force, so each option says how many picking it would show. The
+  // one picked stays listed when it runs out.
+  const noticeOptions = React.useMemo(() => {
+    const carried = filteredRecords.filter((record) => matchesHealthLens(record, queryState.health)).flatMap((record) => noticesByRecord.get(record.key) ?? []);
+    return noticeNames(t)
+      .map((entry) => ({ ...entry, count: carried.filter((id) => id === entry.id).length }))
+      .filter((entry) => entry.count > 0 || entry.id === notice);
+  }, [filteredRecords, notice, noticesByRecord, queryState.health, t]);
   const scopeCounts = React.useMemo(() => healthCounts(scopedRecords), [scopedRecords]);
   const sortedRecords = React.useMemo(
     () => sortOAuthWorkspaceRecords(scopedRecords.filter((record) => matchesHealthLens(record, queryState.health)), queryState.sort),
@@ -194,9 +253,6 @@ export const OAuthManagementPage: React.FC = () => {
   // A page is cut from the record order, which keeps a provider's credentials together, so a page
   // groups into the same sections the next page continues.
   const credentialOrder = useCredentialOrder();
-  // The section arrangement is over every provider the workspace has, not just the page on screen, so
-  // a drag moves the providers themselves and the pages are cut in that order.
-  const sectionProviders = React.useMemo(() => providersInSectionOrder(records), [records]);
   const sectionOrder = useOAuthSectionOrder(sectionProviders);
   const isCustomOrder = queryState.sort === 'custom';
   const quotaDirection = queryState.sort === 'quota-asc' ? 'asc' : queryState.sort === 'quota-desc' ? 'desc' : undefined;
@@ -294,14 +350,34 @@ export const OAuthManagementPage: React.FC = () => {
     return () => window.cancelAnimationFrame(frame);
   }, [filesQuery.data, filesQuery.isError, pendingFocusQuota]);
 
+  const [pendingRevealKey, setPendingRevealKey] = React.useState<string>();
+  React.useEffect(() => {
+    if (!pendingRevealKey) return;
+    const frame = window.requestAnimationFrame(() => {
+      const target = document.querySelector(`[data-identity="${CSS.escape(pendingRevealKey)}"]`);
+      if (target) {
+        target.scrollIntoView({ block: 'center' });
+        setPendingRevealKey(undefined);
+      } else if (filesQuery.data && !pagedRecords.some((record) => record.key === pendingRevealKey)) {
+        setPendingRevealKey(undefined);
+      }
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [filesQuery.data, pagedRecords, pendingRevealKey]);
+
   const [completionPending, setCompletionPending] = React.useState<Record<string, CompletionPending>>({});
+  const [panelResult, setPanelResult] = React.useState<CompletionResult>();
   const preStartSnapshotRef = React.useRef<Record<string, Set<string>>>({});
   const announceCompletionRef = React.useRef<(result: CompletionResult) => void>(() => undefined);
+  const connectPanelStateRef = React.useRef({ open: isConnectOpen, providerId: connectProviderId });
+  connectPanelStateRef.current = { open: isConnectOpen, providerId: connectProviderId };
   const handleAuthorizationCompleted = React.useCallback((providerId: string, recovery?: OAuthRecoveryTarget) => {
     if (recovery) {
       void api.getManagementAuthFiles({ name: recovery.name, auth_index: recovery.auth_index }).then((result) => {
         if (result.files.length !== 1) { toast.warning(t('recovery.read_failed')); return; }
-        toast.info(t('recovery.complete'));
+        if (!connectPanelStateRef.current.open || connectPanelStateRef.current.providerId !== providerId) {
+          toast.info(t('recovery.complete'));
+        }
       }).catch(() => toast.warning(t('recovery.read_failed')));
       return;
     }
@@ -312,10 +388,10 @@ export const OAuthManagementPage: React.FC = () => {
       [providerId]: { providerId, snapshot, startedAt: Date.now() },
     }));
   }, [t, toast]);
-  const siwcBindings = useSIWCBindings();
   const [siwcRecordKey, setSIWCRecordKey] = React.useState<string>();
   const sessions = useOAuthSessions(choices, handleAuthorizationCompleted, { shouldNotifyCompletion: false });
   const rememberPreStartSnapshot = React.useCallback((providerId: string) => {
+    setPanelResult(undefined);
     preStartSnapshotRef.current[providerId] = new Set(recordsRef.current.map((record) => record.key));
   }, []);
   const startSession = React.useCallback((providerId: string, proxyUrl?: string, recovery?: OAuthRecoveryTarget) => {
@@ -339,22 +415,14 @@ export const OAuthManagementPage: React.FC = () => {
 
   // Sessions outlive the drawer, so an ordinary route departure must be an
   // explicit operator decision. The browser handles hard unloads; the router
-  // blocker covers in-app navigation without a history monkey patch.
+  // blocker mounts only while this route is active with pending auth (or an
+  // already-blocked transition awaiting resolution) so hidden hot slots never
+  // leave stale blockers registered with React Router.
   const hasPendingAuthorization = sessions.activeProviders.length > 0 || Object.values(siwcBindings.sessions).some(isSIWCPending);
-  const routeBlocker = useBlocker(({ currentLocation, nextLocation }) => (
-    hasPendingAuthorization && currentLocation.pathname !== nextLocation.pathname
-  ));
-  React.useEffect(() => {
-    if (routeBlocker.state !== 'blocked') return;
-    modal.confirm({
-      title: t('omc.leave_active_auth_title'),
-      content: t('omc.leave_active_auth_desc'),
-      okText: t('omc.leave_anyway'),
-      cancelText: t('common.cancel'),
-      onOk: () => routeBlocker.proceed(),
-      onCancel: () => routeBlocker.reset(),
-    });
-  }, [modal, routeBlocker, t]);
+  const [isBlockingDeparture, setIsBlockingDeparture] = React.useState(false);
+  React.useLayoutEffect(() => {
+    if (!isRouteActive) setIsBlockingDeparture(false);
+  }, [isRouteActive]);
   React.useEffect(() => {
     if (!hasPendingAuthorization) return;
     const warn = (event: BeforeUnloadEvent) => {
@@ -386,8 +454,6 @@ export const OAuthManagementPage: React.FC = () => {
       settled.push(providerId);
     }
     if (settled.length === 0) return;
-    // A sign-in finishing is the outcome of the operator's click in the connect panel, so it is a
-    // toast; the one it offers - show me the credential - is carried as its action.
     Object.values(nextResults).forEach((result) => announceCompletionRef.current(result));
     setCompletionPending((previous) => {
       const next = { ...previous };
@@ -440,10 +506,10 @@ export const OAuthManagementPage: React.FC = () => {
   }, [selectedIdentity, selectedRecord]);
 
   const [isWarmupSettingsOpen, setIsWarmupSettingsOpen] = React.useState(false);
+  // Reached from one credential's warmup, the settings open at that credential's tasks.
+  const [warmupTarget, setWarmupTarget] = React.useState<WarmupCredentialTarget>();
   const [isAutoPauseOpen, setIsAutoPauseOpen] = React.useState(false);
   const [isModelRulesOpen, setIsModelRulesOpen] = React.useState(false);
-  // Reached from a provider tab or one credential, the rules open at that provider.
-  const [modelRulesProvider, setModelRulesProvider] = React.useState<string>();
   const [isVertexImportOpen, setIsVertexImportOpen] = React.useState(false);
   const [isUploadOpen, setIsUploadOpen] = React.useState(false);
   const fileNames = React.useMemo(() => new Set(records.map((record) => record.fileName)), [records]);
@@ -460,12 +526,16 @@ export const OAuthManagementPage: React.FC = () => {
     void Promise.all([
       queryClient.invalidateQueries({ queryKey: ['management-auth-files'], exact: true }),
       queryClient.invalidateQueries({ queryKey: ['management-quota'], exact: true }),
+      queryClient.invalidateQueries({ queryKey: QUERY_KEYS.warmup }),
       pluginsQuery.refetch(),
     ]);
   }, [pluginsQuery, queryClient]);
 
   const fleetCounts = React.useMemo(() => healthCounts(records), [records]);
-  const railSummaries = React.useMemo(() => providerSummaries(records, sectionOrder.ordered), [records, sectionOrder.ordered]);
+  const railSummaries = React.useMemo(
+    () => providerSummaries(records, sectionOrder.ordered, warmupIssues),
+    [records, sectionOrder.ordered, warmupIssues],
+  );
   const hiddenSelectionCount = selectedRecords.filter(
     (record) => !pagedRecords.some((pageRecord) => pageRecord.key === record.key),
   ).length;
@@ -491,8 +561,8 @@ export const OAuthManagementPage: React.FC = () => {
     if (hasActiveOverlay) return;
     setConnectRecoveryTarget(undefined);
     for (const provider of Object.keys(sessions.states)) { if (!sessions.activeProviders.includes(provider)) sessions.reset(provider); }
-    const selectedProvider = queryState.provider !== 'all'
-      ? resolveAuthorizationProviderId(queryState.provider, choices)
+    const selectedProvider = scopeProvider !== 'all'
+      ? resolveAuthorizationProviderId(scopeProvider, choices)
       : undefined;
     setConnectProviderId(selectedProvider ?? '');
     setIsConnectOpen(true);
@@ -503,6 +573,47 @@ export const OAuthManagementPage: React.FC = () => {
     setDrawerSection(section);
     setSelectedIdentity({ key: record.key, name: record.fileName, authIndex: record.authIndex });
   };
+
+  // The drawer pages through everything the filters let through, in the order on screen, and the list
+  // behind it follows to the page the record is on.
+  const credentialPager = recordPager(visibleRecords.map((record) => record.key), selectedRecord?.key, (key) => {
+    const record = visibleRecords.find((entry) => entry.key === key);
+    if (!record) return;
+    setSelectedIdentity({ key: record.key, name: record.fileName, authIndex: record.authIndex });
+    const target = pageOfRecord(visibleRecords, key, pageSize);
+    if (target !== page) setSearch({ page: target === 1 ? null : target }, { replace: true });
+  });
+  const requestedCredential = searchParams.get('credential');
+  React.useEffect(() => {
+    if (!requestedCredential || !isRouteActive) return;
+    let record: OAuthWorkspaceRecord | undefined;
+    // An address still being looked up gives way to what was opened meanwhile, and to its draft.
+    if (!hasActiveOverlay) {
+      // The saved view decides which page the credential is on.
+      if (!filesQuery.data || !isViewLoaded) return;
+      record = records.find((entry) => entry.authIndex === requestedCredential && entry.hasUniqueAuthIndex);
+      // The palette may know a credential this list is only now reading.
+      if (!record && filesQuery.isFetching) return;
+      // A search typed just before would otherwise land after it and hide the credential again.
+      setResetSearchToken((value) => value + 1);
+    }
+    if (record && visibleRecords.length < records.length && !visibleRecords.includes(record)) {
+      // Hidden by a filter, it would open over a list it is not in. The filters open for this visit;
+      // the saved view keeps them.
+      setSearchParams(withoutListFilters(searchParams), { replace: true });
+      return;
+    }
+    const next = consumeOneShotIntent(searchParams);
+    if (record) {
+      const target = pageOfRecord(visibleRecords, record.key, pageSize);
+      if (target > 1) next.set('page', String(target));
+      else next.delete('page');
+    }
+    setSearchParams(next, { replace: true });
+    if (!record) return;
+    setDrawerSection('overview');
+    setSelectedIdentity({ key: record.key, name: record.fileName, authIndex: record.authIndex });
+  }, [filesQuery.data, filesQuery.isFetching, hasActiveOverlay, isRouteActive, isViewLoaded, pageSize, records, requestedCredential, searchParams, setSearchParams, visibleRecords]);
 
   const openConnectForRecord = (record: OAuthWorkspaceRecord) => {
     const providerId = record.authorizationProviderId;
@@ -526,41 +637,87 @@ export const OAuthManagementPage: React.FC = () => {
     setIsConnectOpen(true);
   };
 
-  const revealCompletedCredential = (providerId: string, result: CompletionResult) => {
-    const completedRecord = result.recordKey
-      ? records.find((record) => record.key === result.recordKey)
+  const closeConnect = React.useCallback(() => {
+    setIsConnectOpen(false);
+    setPanelResult(undefined);
+  }, []);
+
+  // Leaving the workspace must immediately close every portalled overlay and clear
+  // sensitive upload/import drafts on the committed departure so even a rapid round trip
+  // before the next animation frame cannot preserve unfinished credential dialogs.
+  React.useLayoutEffect(() => {
+    if (isRouteActive) return;
+    closeConnect();
+    setIsUploadOpen(false);
+    setIsVertexImportOpen(false);
+    setSelectedIdentity(undefined);
+    setSIWCRecordKey(undefined);
+    setIsWarmupSettingsOpen(false);
+    setIsAutoPauseOpen(false);
+    setIsModelRulesOpen(false);
+  }, [closeConnect, isRouteActive]);
+
+  const revealCompletedCredential = (providerId: string, recordKey?: string) => {
+    const completedRecord = recordKey
+      ? records.find((record) => record.key === recordKey)
       : undefined;
     const displayProvider = completedRecord?.displayProvider
       || displayProviderForAuthorization(providerId);
-    setSearch({ provider: displayProvider, page: null });
-    setIsConnectOpen(false);
-    const recordKey = result.recordKey;
     if (recordKey) {
-      window.requestAnimationFrame(() => {
-        document.querySelector(`[data-identity="${CSS.escape(recordKey)}"]`)?.scrollIntoView({ block: 'center' });
+      const providerRecords = orderBySection(
+        sortOAuthWorkspaceRecords(
+          records.filter((record) => record.displayProvider === displayProvider),
+          queryState.sort,
+        ),
+        quotaColumnSorts,
+        isCustomOrder ? credentialOrder.value : undefined,
+        sectionOrder.ordered,
+      );
+      const targetPage = pageOfRecord(providerRecords, recordKey, pageSize);
+      setResetSearchToken((value) => value + 1);
+      setSearch({
+        provider: displayProvider,
+        q: null,
+        status: null,
+        quota: null,
+        health: null,
+        notice: null,
+        page: targetPage > 1 ? targetPage : null,
       });
+      setPendingRevealKey(recordKey);
+    } else {
+      setSearch({ provider: displayProvider, page: null });
     }
+    closeConnect();
+  };
+  const revealLatestRef = React.useRef(revealCompletedCredential);
+  revealLatestRef.current = revealCompletedCredential;
+  const displayedResult = panelResult?.providerId === connectProviderId ? panelResult : undefined;
+  const completionWarning = (result?: CompletionResult) => {
+    if (result?.kind === 'ambiguous') return t('omc.oauth_success_ambiguous');
+    if (result?.kind === 'refresh-failed') return t('omc.oauth_success_refresh_failed');
+    return undefined;
   };
   const announceCompletion = (result: CompletionResult) => {
+    if (isConnectOpen && connectProviderId === result.providerId && sessions.states[result.providerId]?.status === 'success') {
+      setPanelResult(result);
+      return;
+    }
     const key = `omc-oauth-complete-${result.providerId}`;
-    const title = result.kind === 'new'
-      ? t('omc.oauth_success_new_credential')
-      : result.kind === 'ambiguous'
-        ? t('omc.oauth_success_ambiguous')
-        : t('omc.oauth_success_refresh_failed');
+    const warning = completionWarning(result);
     const actions = (
       <Button
         size="sm"
         onClick={() => {
           toast.dismiss(key);
-          revealCompletedCredential(result.providerId, result);
+          revealLatestRef.current(result.providerId, result.recordKey);
         }}
       >
         {t('omc.view_credentials')}
       </Button>
     );
-    if (result.kind === 'new') toast.success(title, { key, actions });
-    else toast.warning(title, { key, actions });
+    if (warning) toast.warning(warning, { key, actions });
+    else toast.success(t('omc.oauth_success_new_credential'), { key, actions });
   };
   // The effect that settles a sign-in runs before this render's handlers exist, and the action
   // must reveal against the records on screen when it is clicked, not when the toast opened.
@@ -578,7 +735,6 @@ export const OAuthManagementPage: React.FC = () => {
           isDemo={false}
           isRefreshing={isRefreshing}
           onRefresh={() => void actions.refreshQuotaForRecord(record)}
-          onClearCooldown={() => void actions.clearCooldown(record)}
           onRedeemCredit={(_authIndex, creditId) => actions.redeemCredit(record, creditId)}
         />
       );
@@ -587,7 +743,7 @@ export const OAuthManagementPage: React.FC = () => {
       ? t('omc.quota_missing_index')
       : record.quotaMatch === 'ambiguous-file-index' || record.quotaMatch === 'ambiguous-quota-index'
         ? t('omc.quota_ambiguous')
-        : t('omc.quota_unobserved');
+        : t('omc.fleet_no_reading');
     return (
       <Notice
         tone={record.quotaMatch === 'missing-quota' ? 'info' : 'warning'}
@@ -605,6 +761,11 @@ export const OAuthManagementPage: React.FC = () => {
   const isPending = filesQuery.isPending && !filesQuery.data;
   const groups: CredentialGroup[] = buildCredentialSections(pagedRecords, visibleRecords, sectionOrder.ordered)
     .map((section) => ({ ...section, title: providerDisplayName(section.provider, pluginTitles) }));
+  const openWarmupForRecord = (record: OAuthWorkspaceRecord) => {
+    const matched = warmupByRecord.get(record.key)?.tasks.map((item) => item.task) ?? [];
+    setWarmupTarget({ ...warmupTargetOf(record, maskedCredentialLabel(record)), pinnedTasks: pinnedWarmupTasks(matched) });
+    setIsWarmupSettingsOpen(true);
+  };
   const credentialActions: CredentialActions = {
     isBusy: (record) => actions.isRecordBusy(record),
     isFileBusy: (record) => actions.isFileBusy(record),
@@ -640,21 +801,37 @@ export const OAuthManagementPage: React.FC = () => {
       if (hasActiveOverlay) return;
       setSIWCRecordKey(record.key);
     },
-    onOpenModelRules: (record) => {
-      if (hasActiveOverlay) return;
-      setModelRulesProvider(record.displayProvider);
-      setIsModelRulesOpen(true);
+    warmup: (record) => warmupByRecord.get(record.key),
+    onManageWarmup: (record) => {
+      if (!hasActiveOverlay) openWarmupForRecord(record);
     },
+  };
+  /** A fix from the open drawer: what it can do in place it does there, the rest takes the drawer's place. */
+  const fixFromDrawer = (record: OAuthWorkspaceRecord, fix: CredentialFix) => {
+    switch (fix) {
+      case 'refresh': void actions.refreshQuotaForRecord(record); break;
+      case 'clear-cooldown': void actions.clearCooldown(record); break;
+      case 'renewal': setDrawerSection('renewal'); break;
+      case 'signin': openConnectForRecord(record); break;
+      case 'siwc':
+        setSelectedIdentity(undefined);
+        setSIWCRecordKey(record.key);
+        break;
+      case 'warmup':
+        setSelectedIdentity(undefined);
+        openWarmupForRecord(record);
+        break;
+    }
   };
 
   const selectablePage = pagedRecords.filter((record) => record.canSelectForFileBatch);
   const selectedOnPage = selectablePage.filter((record) => selectedKeySet.has(record.key)).length;
-  const scopeProvider = queryState.provider;
-  const changeScope = (provider: string) => setSearch({ provider: provider === 'all' ? null : provider, page: null });
+  const changeScope = (provider: string) => setSearch({ provider, page: null });
   const railProps = {
     summaries: railSummaries,
     total: records.length,
     attention: fleetCounts.attention,
+    warmupAttention: warmupIssues.size,
     active: scopeProvider,
     onChange: changeScope,
     onConnect: openConnect,
@@ -662,13 +839,14 @@ export const OAuthManagementPage: React.FC = () => {
     pluginTitles,
     reorder: sectionOrder.reorder,
     isOverlayBlocked: hasActiveOverlay,
+    isSelectionDisabled: !isViewLoaded,
   };
   const clearSelection = () => {
     selectionAnchor.current = null;
     setSelectedKeys([]);
     setIsSelectMode(false);
   };
-  const pageSelection = (
+  const pageSelection = isSelecting && queryState.layout === 'cards' && (
     <Checkbox
       checked={selectablePage.length > 0 && selectedOnPage === selectablePage.length}
       indeterminate={selectedOnPage > 0 && selectedOnPage < selectablePage.length}
@@ -676,7 +854,9 @@ export const OAuthManagementPage: React.FC = () => {
       onCheckedChange={(checked) => credentialActions.onSelect(selectablePage, checked)}
       aria-label={t('omc.fleet_select_page')}
       data-testid="oauth-select-page"
-    />
+    >
+      {t('af.select_page')}
+    </Checkbox>
   );
   const allRefreshCount = new Set(records.filter((record) => record.canRefreshQuota).map((record) => record.authIndex)).size;
   const viewProps = {
@@ -694,7 +874,6 @@ export const OAuthManagementPage: React.FC = () => {
       disabled={actions.isOperating}
       onClick={() => {
         if (hasActiveOverlay) return;
-        setModelRulesProvider(scopeProvider === 'all' ? undefined : scopeProvider);
         setIsModelRulesOpen(true);
       }}
       data-testid="oauth-model-rules"
@@ -703,7 +882,15 @@ export const OAuthManagementPage: React.FC = () => {
     </Button>
   );
   const warmupButton = (
-    <Button icon={<TimerResetOutlined />} onClick={() => { if (!hasActiveOverlay) setIsWarmupSettingsOpen(true); }} data-testid="oauth-warmup-settings">
+    <Button
+      icon={<TimerResetOutlined />}
+      onClick={() => {
+        if (hasActiveOverlay) return;
+        setWarmupTarget(undefined);
+        setIsWarmupSettingsOpen(true);
+      }}
+      data-testid="oauth-warmup-settings"
+    >
       {t('warmup.settings')}
     </Button>
   );
@@ -807,6 +994,9 @@ export const OAuthManagementPage: React.FC = () => {
       {quotaQuery.isError && (
         <LoadFailure className={styles['diagnostic-bar']} tone="warning" title={t('omc.quota_read_failed')} error={quotaQuery.error} onRetry={() => void quotaQuery.refetch()} />
       )}
+      {warmupQuery.isError && (
+        <LoadFailure className={styles['diagnostic-bar']} tone="warning" title={t('warmup.load_failed')} error={warmupQuery.error} onRetry={() => void warmupQuery.refetch()} />
+      )}
       {pluginsQuery.isError && (
         <LoadFailure
           className={styles['diagnostic-bar']}
@@ -820,6 +1010,7 @@ export const OAuthManagementPage: React.FC = () => {
       <div className={styles.workspace}>
         {!isPhone && <ProviderStrip {...railProps} />}
         <FleetToolbar
+          pageSelection={pageSelection}
           search={searchValue}
           onSearch={setSearchValue}
           counts={scopeCounts}
@@ -828,17 +1019,20 @@ export const OAuthManagementPage: React.FC = () => {
           onLens={(lens) => setSearch({ health: lens === 'all' ? null : lens, page: null })}
           status={queryState.status}
           quota={queryState.quota}
+          notice={notice}
+          notices={noticeOptions}
           sort={queryState.sort}
           isViewLoaded={isViewLoaded}
           onFilters={(changes) => setSearch({
             ...('status' in changes ? { status: changes.status === 'all' ? null : changes.status } : {}),
             ...('quota' in changes ? { quota: changes.quota === 'all' ? null : changes.quota } : {}),
+            ...('notice' in changes ? { notice: changes.notice === 'all' ? null : changes.notice } : {}),
             page: null,
           })}
           onSort={(sort) => setSearch({ sort: sort === DEFAULT_OAUTH_SORT ? null : sort, page: null })}
           onReset={() => {
             setResetSearchToken((value) => value + 1);
-            setSearch({ q: null, status: null, quota: null, sort: null, health: null, page: null });
+            setSearch({ q: null, status: null, quota: null, sort: null, health: null, notice: null, page: null });
           }}
           layout={queryState.layout}
           onLayout={(layout) => setSearch({ layout })}
@@ -859,7 +1053,7 @@ export const OAuthManagementPage: React.FC = () => {
 
           {isPending ? (
             <LoadingRegion>
-              {queryState.layout === 'cards' ? <CardsPlaceholder count={6} variant="entity" /> : <ListPlaceholder rows={6} isFramed />}
+              {queryState.layout === 'cards' ? <CardsPlaceholder count={6} /> : <ListPlaceholder rows={6} isFramed />}
             </LoadingRegion>
           ) : visibleRecords.length === 0 ? (
             <div className={styles.empty}>
@@ -869,7 +1063,7 @@ export const OAuthManagementPage: React.FC = () => {
             <>
               <QuotaCapacityScope isBlocked={hasActiveOverlay}>
                 {queryState.layout === 'cards'
-                  ? <CredentialCards {...viewProps} pageSelection={pageSelection} />
+                  ? <CredentialCards {...viewProps} />
                   : (
                     <CredentialList
                       {...viewProps}
@@ -927,102 +1121,118 @@ export const OAuthManagementPage: React.FC = () => {
         </div>
       )}
 
-      <DeferredMount isActive={isConnectOpen}>
-        <OAuthConnectPanel
-          open={isConnectOpen}
-          choices={choices}
-          selectedProviderId={connectProviderId || undefined}
-          recoveryTarget={connectRecoveryTarget}
-          isRecoverySupported={isRecoverySupported}
-          onSelectProvider={(providerId) => { setConnectRecoveryTarget(undefined); setConnectProviderId(providerId); }}
-          onClose={() => setIsConnectOpen(false)}
-          onViewCredentials={(providerId) => {
-            setSearch({ provider: displayProviderForAuthorization(providerId), page: null });
-            setIsConnectOpen(false);
-          }}
-          sessions={sessionController}
+      {isRouteActive && (hasPendingAuthorization || isBlockingDeparture) && (
+        <DepartureGuard
+          when={hasPendingAuthorization}
+          title={t('omc.leave_active_auth_title')}
+          description={t('omc.leave_active_auth_desc')}
+          confirmLabel={t('omc.leave_anyway')}
+          onBlockedChange={setIsBlockingDeparture}
         />
-      </DeferredMount>
+      )}
 
-      <DeferredMount isActive={isUploadOpen}>
-        <AuthJsonUploadModal
-          open={isUploadOpen}
-          existingNames={fileNames}
-          onClose={() => setIsUploadOpen(false)}
-          onChooseFiles={(files) => {
-            setIsUploadOpen(false);
-            actions.upload(files);
-          }}
-          onUploaded={actions.reloadWorkspace}
-        />
-      </DeferredMount>
+      {isRouteActive && (
+        <>
+          <DeferredMount isActive={isConnectOpen}>
+            <OAuthConnectPanel
+              open={isConnectOpen}
+              choices={choices}
+              selectedProviderId={connectProviderId || undefined}
+              recoveryTarget={connectRecoveryTarget}
+              isRecoverySupported={isRecoverySupported}
+              onSelectProvider={(providerId) => { setConnectRecoveryTarget(undefined); setConnectProviderId(providerId); }}
+              onClose={closeConnect}
+              completionWarning={completionWarning(displayedResult)}
+              onViewCredentials={(providerId) => revealCompletedCredential(providerId, displayedResult?.recordKey)}
+              sessions={sessionController}
+            />
+          </DeferredMount>
 
-      <DeferredMount isActive={isVertexImportOpen}>
-        <VertexImportModal open={isVertexImportOpen} onClose={() => setIsVertexImportOpen(false)} onImported={actions.reloadWorkspace} />
-      </DeferredMount>
+          <DeferredMount isActive={isUploadOpen}>
+            <AuthJsonUploadModal
+              open={isUploadOpen}
+              existingNames={fileNames}
+              onClose={() => setIsUploadOpen(false)}
+              onChooseFiles={(files) => {
+                setIsUploadOpen(false);
+                actions.upload(files);
+              }}
+              onUploaded={actions.reloadWorkspace}
+            />
+          </DeferredMount>
 
-      <DeferredMount isActive={Boolean(selectedRecord)}>
-        <AuthFileDetailDrawer
-          file={selectedRecord?.file ?? null}
-          open={Boolean(selectedRecord)}
-          onClose={() => setSelectedIdentity(undefined)}
-          onSaved={() => {
-            void Promise.all([
-              queryClient.invalidateQueries({ queryKey: ['management-auth-files'] }),
-              queryClient.invalidateQueries({ queryKey: QUERY_KEYS.quota }),
-              queryClient.invalidateQueries({ queryKey: QUERY_KEYS.trendsQuota }),
-              queryClient.invalidateQueries({ queryKey: ['management-overview'] }),
-            ]);
-          }}
-          onDownload={() => {
-            const latest = selectedRecord
-              ? recordsRef.current.find((record) => record.key === selectedRecord.key)
-              : undefined;
-            if (latest) actions.download(latest);
-          }}
-          onRecover={selectedRecord ? () => openConnectForRecord(selectedRecord) : undefined}
-          initialSection={drawerSection}
-          canEdit={Boolean(selectedRecord?.canEditFile)}
-          provider={selectedRecord?.displayProvider}
-          autoPauseSupported={selectedRecord?.quota?.capabilities?.auto_pause_supported}
-          pluginLogos={pluginLogos}
-          quotaContent={selectedRecord ? quotaBodyForRecord(selectedRecord) : undefined}
-        />
-      </DeferredMount>
+          <DeferredMount isActive={isVertexImportOpen}>
+            <VertexImportModal open={isVertexImportOpen} onClose={() => setIsVertexImportOpen(false)} onImported={actions.reloadWorkspace} />
+          </DeferredMount>
 
-      <DeferredMount isActive={Boolean(siwcRecord)}>
-        <SIWCDialog file={siwcRecord?.file} canEdit={Boolean(siwcRecord?.canEditFile)} bindings={siwcBindings} onClose={() => setSIWCRecordKey(undefined)} />
-      </DeferredMount>
-      <DeferredMount isActive={isWarmupSettingsOpen}>
-        <WarmupSettingsDrawer open={isWarmupSettingsOpen} onClose={() => setIsWarmupSettingsOpen(false)} />
-      </DeferredMount>
-      <DeferredMount isActive={isAutoPauseOpen}>
-        <QuotaAutoPauseDrawer
-          open={isAutoPauseOpen}
-          onClose={() => setIsAutoPauseOpen(false)}
-          records={records}
-          nowMS={visibleNow}
-          pluginLogos={pluginLogos}
-          onResumeCredential={actions.resumeOne}
-        />
-      </DeferredMount>
-      <DeferredMount isActive={isModelRulesOpen}>
-        <OAuthModelRulesDrawer
-          open={isModelRulesOpen}
-          onClose={() => setIsModelRulesOpen(false)}
-          initialProvider={modelRulesProvider}
-          onSaved={() => {
-            void Promise.all([
-              invalidateQueriesSilently(queryClient, { queryKey: ['auth-file-models'] }),
-              invalidateQueriesSilently(queryClient, { queryKey: ['model-square'] }),
-              invalidateQueriesSilently(queryClient, { queryKey: ['management-overview'] }),
-            ]);
-          }}
-          providerOptions={providerOptions.filter((provider) => provider !== 'all')}
-          pluginLogos={pluginLogos}
-          pluginTitles={pluginTitles}
-        />
-      </DeferredMount>
+          <DeferredMount isActive={Boolean(selectedRecord)}>
+            <AuthFileDetailDrawer
+              file={selectedRecord?.file ?? null}
+              pager={credentialPager}
+              record={selectedRecord?.key}
+              open={Boolean(selectedRecord)}
+              onClose={() => setSelectedIdentity(undefined)}
+              onSaved={() => {
+                void Promise.all([
+                  queryClient.invalidateQueries({ queryKey: ['management-auth-files'] }),
+                  queryClient.invalidateQueries({ queryKey: QUERY_KEYS.quota }),
+                  queryClient.invalidateQueries({ queryKey: QUERY_KEYS.trendsQuota }),
+                  queryClient.invalidateQueries({ queryKey: ['management-overview'] }),
+                ]);
+              }}
+              onDownload={() => {
+                const latest = selectedRecord
+                  ? recordsRef.current.find((record) => record.key === selectedRecord.key)
+                  : undefined;
+                if (latest) actions.download(latest);
+              }}
+              onRecover={selectedRecord ? () => openConnectForRecord(selectedRecord) : undefined}
+              initialSection={drawerSection}
+              canEdit={Boolean(selectedRecord?.canEditFile)}
+              provider={selectedRecord?.displayProvider}
+              autoPauseSupported={selectedRecord?.quota?.capabilities?.auto_pause_supported}
+              pluginLogos={pluginLogos}
+              quotaContent={selectedRecord ? quotaBodyForRecord(selectedRecord) : undefined}
+              facts={selectedRecord ? credentialFacts(selectedRecord, credentialActions, visibleNow, t) : undefined}
+              onFix={selectedRecord ? (fix) => fixFromDrawer(selectedRecord, fix) : undefined}
+            />
+          </DeferredMount>
+
+          <DeferredMount isActive={Boolean(siwcRecord)}>
+            <SIWCDialog file={siwcRecord?.file} canEdit={Boolean(siwcRecord?.canEditFile)} bindings={siwcBindings} onClose={() => setSIWCRecordKey(undefined)} />
+          </DeferredMount>
+          <DeferredMount isActive={isWarmupSettingsOpen}>
+            <WarmupSettingsDrawer open={isWarmupSettingsOpen} target={warmupTarget} onClose={() => setIsWarmupSettingsOpen(false)} />
+          </DeferredMount>
+          <DeferredMount isActive={isAutoPauseOpen}>
+            <QuotaAutoPauseDrawer
+              open={isAutoPauseOpen}
+              onClose={() => setIsAutoPauseOpen(false)}
+              records={records}
+              nowMS={visibleNow}
+              pluginLogos={pluginLogos}
+              onResumeCredential={actions.resumeOne}
+            />
+          </DeferredMount>
+          <DeferredMount isActive={isModelRulesOpen}>
+            <OAuthModelRulesDrawer
+              open={isModelRulesOpen}
+              onClose={() => setIsModelRulesOpen(false)}
+              initialProvider={scopeProvider === 'all' ? undefined : scopeProvider}
+              onSaved={() => {
+                void Promise.all([
+                  invalidateQueriesSilently(queryClient, { queryKey: ['auth-file-models'] }),
+                  invalidateQueriesSilently(queryClient, { queryKey: QUERY_KEYS.modelSquare }),
+                  invalidateQueriesSilently(queryClient, { queryKey: ['management-overview'] }),
+                ]);
+              }}
+              providerOptions={providerOptions.filter((provider) => provider !== 'all')}
+              pluginLogos={pluginLogos}
+              pluginTitles={pluginTitles}
+            />
+          </DeferredMount>
+        </>
+      )}
     </div>
   );
 };

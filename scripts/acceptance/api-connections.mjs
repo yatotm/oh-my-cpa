@@ -15,7 +15,7 @@ export async function runApiConnectionsAcceptance({ appURL, page, checkEventuall
   for (const { name, baseURL, key } of connections) {
     const kind = key ? 'keyed' : 'keyless';
     await list.getByRole('button', { name: /^(添加接入|Add API Connection)$/ }).first().click();
-    await drawer.getByRole('combobox', { name: /驱动类型 \/ 协议|Driver \/ Protocol/ }).waitFor({ state: 'visible' });
+    await drawer.getByRole('combobox', { name: /协议类型|Protocol/ }).waitFor({ state: 'visible' });
     await connectionName.fill(name);
     await drawer.getByRole('textbox', { name: /接入端点 Base URL|Endpoint Base URL/ }).fill(baseURL);
     if (key) {
@@ -36,10 +36,21 @@ export async function runApiConnectionsAcceptance({ appURL, page, checkEventuall
   }
 
   const queryAndHash = `?provider=${encodeURIComponent(keyedConnectionId)}&source=acceptance%20route#details`;
+  const canonicalURL = new URL(connectionsPath);
   for (const [entry, path] of [['canonical', connectionsPath], ['legacy', `${appURL}/ai-providers`]]) {
     await page.goto(`${path}${queryAndHash}`, { waitUntil: 'domcontentloaded' });
-    await checkEventually(`${entry} deep link keeps the query and hash on the canonical URL`,
-      () => page.url() === `${connectionsPath}${queryAndHash}`);
+    await checkEventually(`${entry} deep link keeps the query and hash on the canonical URL`, async () => {
+      const current = new URL(page.url());
+      if (current.origin !== canonicalURL.origin || current.pathname !== canonicalURL.pathname) return false;
+      if (current.hash !== '#details' || current.searchParams.get('source') !== 'acceptance route') return false;
+      if (current.searchParams.has('provider')) {
+        return page.url() === `${connectionsPath}${queryAndHash}`;
+      }
+      // Once ApiConnectionsPage loads fast enough to consume the one-shot
+      // `provider` query parameter before this poll samples `page.url()`,
+      // require the addressed drawer to be visible so a dropped param still fails.
+      return connectionName.isVisible();
+    });
     await checkEventually(`${entry} deep link opens the same connection drawer`,
       async () => await connectionName.isVisible() && (await connectionName.inputValue()) === connections[0].name);
     if (await drawer.isVisible()) {
@@ -54,7 +65,7 @@ export async function runApiConnectionsAcceptance({ appURL, page, checkEventuall
   const groupedBaseURL = 'https://responses-grouped.acceptance.test/v1';
   await page.goto(connectionsPath, { waitUntil: 'domcontentloaded' });
   await list.getByRole('button', { name: /^(添加接入|Add API Connection)$/ }).first().click();
-  await drawer.getByRole('combobox', { name: /驱动类型 \/ 协议|Driver \/ Protocol/ }).waitFor({ state: 'visible' });
+  await drawer.getByRole('combobox', { name: /协议类型|Protocol/ }).waitFor({ state: 'visible' });
   await connectionName.fill(groupedName);
   await drawer.getByRole('textbox', { name: /接入端点 Base URL|Endpoint Base URL/ }).fill(groupedBaseURL);
   await drawer.getByPlaceholder(/api key|API 密钥/i).first().fill('acceptance-multi-key-1');
@@ -76,7 +87,7 @@ export async function runApiConnectionsAcceptance({ appURL, page, checkEventuall
   // Open the saved 2-key connection and switch protocol to OpenAI Responses.
   await page.goto(`${connectionsPath}?provider=${encodeURIComponent(groupedCompatId)}`, { waitUntil: 'domcontentloaded' });
   await connectionName.waitFor({ state: 'visible' });
-  const familySelect = drawer.getByRole('combobox', { name: /驱动类型 \/ 协议|Driver \/ Protocol/ });
+  const familySelect = drawer.getByRole('combobox', { name: /协议类型|Protocol/ });
   await familySelect.click();
   await page.getByRole('option', { name: /OpenAI Responses/i }).click();
   await drawer.getByRole('button', { name: /^(保存|Save)$/ }).click();

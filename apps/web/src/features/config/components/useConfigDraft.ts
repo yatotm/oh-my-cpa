@@ -4,13 +4,17 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { parseDocument, type Document } from 'yaml';
 
 import { api, ApiError, apiErrorCode, describeError } from '../../../shared/api/client';
+import { QUERY_KEYS } from '../../../shared/api/queryKeys';
 import { GITHUB_TOKEN_QUERY_KEY } from '../../../shared/types/githubToken';
 import { useT } from '../../../shared/i18n';
 import { getFieldSemanticValue, updateFieldWithBaseline, isConfigSemanticallyEqual } from './configDirty';
 import { computeConfigChanges, rebaseDraft } from './configPatch';
+import type { ConfigFieldActions } from './ConfigFieldControl';
+import { configFieldChanges, type ConfigFieldChange } from './configFields';
+import { sourceDiff, visualDiff, type ConfigSaveReview } from './configDiff';
 import { describeConfigSaveError } from './configSaveErrors';
 import { ALL_CONFIG_FIELDS, type ConfigFieldDefinition, type ConfigSectionId } from '../../../shared/types/configSchema';
-import type { ConfigScalarsResponse } from '../../../shared/types/configManagement';
+import type { ConfigChange, ConfigScalarsResponse } from '../../../shared/types/configManagement';
 import {
   isBlockingPayloadIssue,
   validatePayloadDocument,
@@ -36,6 +40,21 @@ import {
 } from './goDuration';
 import type { YamlSourceEditorRef } from './YamlSourceEditor';
 import { useConfirmModal, useToast } from '../../../shared/components/feedback';
+
+interface ConfigSave {
+  yamlToSave: string;
+  revision: string;
+  changes?: ConfigChange[];
+}
+
+function parseDraft(yaml: string) {
+  try {
+    const doc = parseDocument(yaml);
+    return doc.errors.length === 0 ? doc : null;
+  } catch {
+    return null;
+  }
+}
 
 /**
  * The configuration draft and the transaction that saves it.
@@ -75,9 +94,12 @@ export function useConfigDraft() {
     staleTime: 60000,
   });
 
-  const [rawYaml, setRawYaml] = React.useState<string>('');
-  const [serverYaml, setServerYaml] = React.useState<string>('');
-  const [serverRevision, setServerRevision] = React.useState<string>('');
+  const initialYaml = configQuery.data?.safe_yaml ?? '';
+  const initialRevision = configQuery.data?.revision || '';
+  const [rawYaml, setRawYaml] = React.useState<string>(() => initialYaml);
+  const [serverYaml, setServerYaml] = React.useState<string>(() => initialYaml);
+  const [serverRevision, setServerRevision] = React.useState<string>(() => initialRevision);
+  const [saveReview, setSaveReview] = React.useState<ConfigSaveReview | null>(null);
   const [conflictState, setConflictState] = React.useState<{ currentRevision: string } | null>(null);
   const [stringMapDrafts, setStringMapDrafts] = React.useState<Record<string, StringMapDraftState>>({});
   const [stringMapIssues, setStringMapIssues] = React.useState<Record<string, StringMapValidationIssue>>({});
@@ -92,9 +114,17 @@ export function useConfigDraft() {
 
   const docRef = React.useRef<Document | null>(null);
   const serverDocRef = React.useRef<Document | null>(null);
-  const rawYamlRef = React.useRef('');
-  const serverYamlRef = React.useRef('');
-  const serverRevisionRef = React.useRef('');
+  const didInitDocsRef = React.useRef(false);
+  if (!didInitDocsRef.current) {
+    didInitDocsRef.current = true;
+    if (initialYaml) {
+      docRef.current = parseDraft(initialYaml);
+      serverDocRef.current = parseDraft(initialYaml);
+    }
+  }
+  const rawYamlRef = React.useRef(initialYaml);
+  const serverYamlRef = React.useRef(initialYaml);
+  const serverRevisionRef = React.useRef(initialRevision);
   const stringMapIssuesRef = React.useRef<Record<string, StringMapValidationIssue>>({});
   const patternRulesIssuesRef = React.useRef<Record<string, PatternRulesValidationIssue>>({});
   const serverIdIssuesRef = React.useRef<Record<string, ServerIdValidationIssue>>({});
@@ -108,8 +138,14 @@ export function useConfigDraft() {
   const savedReplaceInactiveTargetsRef = React.useRef<SavedInactiveReplaceTargetEntry[]>([]);
   const payloadIssuesRef = React.useRef<PayloadValidationIssue[]>([]);
   const firstFieldErrorMessageRef = React.useRef<string | undefined>(undefined);
-  /** Guards against a second save starting before isPending propagates. */
-  const saveInFlightRef = React.useRef(false);
+  /**
+   * Held by a save, and by a source read whose result replaces the draft. Neither starts while the
+   * other runs: a document read around a write may be older than it, and would put the old values
+   * back. It also stops a second save from starting before isPending propagates.
+   */
+  const isDocumentHeldRef = React.useRef(false);
+  /** Such a read is running. What is on screen is about to be replaced, so the page takes no edits. */
+  const [isReadingSource, setIsReadingSource] = React.useState(false);
 
   const setActiveSection = React.useCallback((next: React.SetStateAction<ConfigSectionId>) => {
     flushPendingPayloadRef.current?.();
@@ -372,12 +408,21 @@ export function useConfigDraft() {
 
   React.useEffect(() => {
     if (viewMode !== 'visual' || configQuery.data?.safe_yaml === undefined) return;
+    const nextRevision = configQuery.data.revision || '';
+    if (
+      configQuery.data.safe_yaml === serverYamlRef.current
+      && nextRevision === serverRevisionRef.current
+      && docRef.current !== null
+      && serverDocRef.current !== null
+    ) {
+      return;
+    }
     // A refetch or an invalidation must never overwrite a draft the operator is
     // still writing: the draft's own edits are carried over onto the document
     // that arrived, and only a draft without edits is replaced by it.
     adoptBaseline(
       configQuery.data.safe_yaml,
-      configQuery.data.revision || '',
+      nextRevision,
       serverDocRef.current,
       rawYamlRef.current !== serverYamlRef.current
         || Object.keys(stringMapIssuesRef.current).length > 0
@@ -388,7 +433,7 @@ export function useConfigDraft() {
     );
   }, [configQuery.data?.safe_yaml, configQuery.data?.revision, viewMode, adoptBaseline]);
 
-  // Mirrored into refs so the hydration effect and saveConfig can read the current
+  // Mirrored into refs so the hydration effect and save preparation can read the current
   // values without being re-created on every keystroke.
   rawYamlRef.current = rawYaml;
   serverYamlRef.current = serverYaml;
@@ -485,6 +530,50 @@ export function useConfigDraft() {
     [updateFieldsInDoc],
   );
 
+  /**
+   * revertField puts one setting back to what CPA stores and leaves every other edit alone. Text
+   * that never became a value goes with it, since it is what the setting would otherwise still show.
+   *
+   * Once a save is on its way it does nothing. The write cannot be recalled, and a replaced secret
+   * reads back as the same placeholder it had before: undone here, the draft would look clean while
+   * CPA already runs on the new one.
+   */
+  const revertField = React.useCallback((field: ConfigFieldDefinition) => {
+    if (isDocumentHeldRef.current) return;
+    setStringMapDraft(field.id, null);
+    setStringMapIssue(field.id, null);
+    setPatternRulesDraft(field.id, null);
+    setPatternRulesIssue(field.id, null);
+    setServerIdDraft(field.id, null);
+    setServerIdIssue(field.id, null);
+    setNumberDraft(field.id, null);
+    updateFieldInDoc(field, getFieldSemanticValue(serverDocRef.current, field));
+  }, [setNumberDraft, setPatternRulesDraft, setPatternRulesIssue, setServerIdDraft, setServerIdIssue, setStringMapDraft, setStringMapIssue, updateFieldInDoc]);
+
+  // One object for the life of the panel, so a row whose own setting did not move is not redrawn.
+  const fieldActions = React.useMemo<ConfigFieldActions>(() => ({
+    update: updateFieldInDoc,
+    revert: revertField,
+    setNumberDraft,
+    setStringMapDraft,
+    setStringMapIssue,
+    setPatternRulesDraft,
+    setPatternRulesIssue,
+    setServerIdDraft,
+    setServerIdIssue,
+  }), [revertField, setNumberDraft, setPatternRulesDraft, setPatternRulesIssue, setServerIdDraft, setServerIdIssue, setStringMapDraft, setStringMapIssue, updateFieldInDoc]);
+
+  // The settings a save would write. The source view edits text rather than settings, so it has none.
+  const changes = React.useMemo<ConfigFieldChange[]>(() => {
+    if (!isDirty || viewMode !== 'visual') return [];
+    const unsettled = new Set([stringMapIssues, patternRulesIssues, serverIdIssues, numberDrafts].flatMap(Object.keys));
+    if (hasPendingPayloadEdits) unsettled.add('payloadReplaceRules');
+    return configFieldChanges(docRef.current, serverDocRef.current, unsettled);
+    // rawYaml is the draft's revision: the refs are rewritten before it changes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isDirty, viewMode, rawYaml, serverYaml, stringMapIssues, patternRulesIssues, serverIdIssues, numberDrafts, hasPendingPayloadEdits]);
+  const changedFieldIds = React.useMemo<ReadonlySet<string>>(() => new Set(changes.map((change) => change.field.id)), [changes]);
+
   const getFieldValue = React.useCallback(
     (field: ConfigFieldDefinition): unknown => {
       if (!docRef.current) {
@@ -503,16 +592,15 @@ export function useConfigDraft() {
 
 
   const saveMutation = useMutation({
-    mutationFn: async ({ yamlToSave, revision }: { yamlToSave: string; revision: string }): Promise<{ yaml?: string; revision?: string }> => {
+    mutationFn: async ({ yamlToSave, revision, changes }: ConfigSave): Promise<{ yaml?: string; revision?: string }> => {
       setConflictState(null);
-      if (viewMode === 'source') {
+      if (!changes) {
         const saved = await api.updateConfigSource(yamlToSave, revision);
-        return { yaml: saved.yaml, revision: saved.revision };
+        if (saved.yaml !== undefined && saved.revision) return { yaml: saved.yaml, revision: saved.revision };
+        // The write landed but CPA could not be re-read. The next save needs the new revision, so
+        // this one asks for it once more before it lets go of the document.
+        return api.getConfigSource().catch(() => ({}));
       }
-      const draftDoc = parseDocument(yamlToSave);
-      const changes = computeConfigChanges(serverDocRef.current, draftDoc);
-      // A draft that differs only in formatting has nothing to send.
-      if (changes.length === 0) return { yaml: serverYamlRef.current, revision };
       const saved = await api.patchConfig(changes, revision);
       return { yaml: saved.safe_yaml, revision: saved.revision };
     },
@@ -540,12 +628,6 @@ export function useConfigDraft() {
         // The write landed but CPA could not be re-read, so the stored document is
         // unknown: the sent text stands in until a reload replaces it.
         didRebase = adoptBaseline(variables.yamlToSave, '', savedDraft, hasNewerDraft);
-        if (viewMode === 'source') {
-          void api.getConfigSource().then(
-            (source) => adoptBaseline(source.yaml, source.revision, serverDocRef.current, rawYamlRef.current !== serverYamlRef.current),
-            () => undefined,
-          );
-        }
       }
       if (!hasNewerDraft || viewModeRef.current === 'source') {
         payloadIssuesRef.current = [];
@@ -568,7 +650,7 @@ export function useConfigDraft() {
       void queryClient.invalidateQueries({ queryKey: ['management-system-info'] });
       void queryClient.invalidateQueries({ queryKey: GITHUB_TOKEN_QUERY_KEY });
       void queryClient.invalidateQueries({ queryKey: ['management-config-backups'] });
-      void queryClient.invalidateQueries({ queryKey: ['model-square'] });
+      void queryClient.invalidateQueries({ queryKey: QUERY_KEYS.modelSquare });
       void queryClient.invalidateQueries({ queryKey: ['auth-file-models'] });
       void queryClient.invalidateQueries({ queryKey: ['management-oauth-provider-models'] });
     },
@@ -638,15 +720,6 @@ export function useConfigDraft() {
     payloadEditorMountedRef.current = mounted;
   }, []);
 
-  const hasYamlErrorsNow = React.useCallback(() => {
-    try {
-      const parsed = parseDocument(rawYamlRef.current);
-      return Boolean(parsed.errors && parsed.errors.length > 0);
-    } catch {
-      return true;
-    }
-  }, []);
-
   const isDirtyNow = React.useCallback(
     () =>
       rawYamlRef.current !== serverYamlRef.current
@@ -658,160 +731,104 @@ export function useConfigDraft() {
     [],
   );
 
+  // The visual view's text is printed from the parsed draft on every keystroke, so it is as sound as
+  // that document and parsing it again would be most of what a keystroke costs. Only text typed in
+  // the source view has to be read to know.
   const hasYamlErrors = React.useMemo(() => {
-    try {
-      const doc = parseDocument(rawYaml);
-      return Boolean(doc.errors && doc.errors.length > 0);
-    } catch {
-      return true;
-    }
-  }, [rawYaml]);
+    const doc = docRef.current;
+    return viewMode === 'visual' && doc ? doc.errors.length > 0 : !parseDraft(rawYaml);
+  }, [rawYaml, viewMode]);
 
   const blockingPayloadIssuesCount = React.useMemo(
     () => payloadIssues.filter(isBlockingPayloadIssue).length,
     [payloadIssues],
   );
 
-  const resolveSaveConfirmDescription = React.useCallback(
-    (
-      mode: 'visual' | 'source',
-      issues: readonly PayloadValidationIssue[],
-      baselineDoc: Document | null,
-      draftDoc: Document | null,
-    ): string => {
-      if (mode === 'visual' && draftDoc) {
-        const warningCount = issues.filter((issue) => issue.severity === 'warning').length;
-        if (warningCount > 0) {
-          const touchesReplace = computeConfigChanges(baselineDoc, draftDoc).some((change) => {
-            const p = change.path;
-            return (
-              !change.remove
-              && ((p.length === 1 && p[0] === 'requests')
-                || (p.length === 2 && p[0] === 'requests' && p[1] === 'payload')
-                || (p.length >= 3 && p[0] === 'requests' && p[1] === 'payload' && p[2] === 'replace'))
-            );
-          });
-          if (touchesReplace) {
-            return t('cfg.source_save_confirm_regex_warn', { n: warningCount });
-          }
-        }
-      }
-      return t('cfg.source_save_confirm_desc');
-    },
-    [t],
-  );
-
-  const saveConfirmDescription = React.useMemo(() => {
-    void rawYaml;
-    void serverYaml;
-    return resolveSaveConfirmDescription(viewMode, payloadIssues, serverDocRef.current, docRef.current);
-  }, [payloadIssues, rawYaml, resolveSaveConfirmDescription, serverYaml, viewMode]);
-
   const hasConfigErrors = hasYamlErrors || blockingPayloadIssuesCount > 0 || hasFieldIssues;
+  const { isPending: isSaving, mutateAsync: saveConfig } = saveMutation;
 
-  /**
-   * saveConfig is the single save path for the whole page.
-   *
-   * Every entry point - the toolbar button, the bottom dirty bar and the keyboard
-   * shortcut - ends here, so validation, the mutation, the conflict handling and
-   * the baseline reset exist once. It reports validation problems itself rather
-   * than returning silently, which is what lets a caller that owns its own
-   * confirmation (a Popconfirm on the button) skip the extra global modal: the
-   * operator already confirmed, so a second prompt would be asking the same
-   * question twice.
-   */
-
-  const saveConfig = React.useCallback(() => {
+  // Flush uncommitted inputs before taking the snapshot. The dialog and the
+  // write must use the same patch and revision even if CPA refreshes in between.
+  const prepareSave = React.useCallback((): ConfigSaveReview | null => {
     flushPendingPayloadRef.current?.();
-    if (!isDirtyNow() || configQuery.isError) return Promise.resolve();
-    // isPending lags a render, so a second activation in the same tick (a double
-    // click, or Ctrl+S bubbling out of the editor) would start a second mutation
-    // against the same revision and race the first one to the conflict check.
-    if (saveInFlightRef.current || saveMutation.isPending) return Promise.resolve();
-    if (hasYamlErrorsNow()) {
+    if (!isDirtyNow() || configQuery.isError || isDocumentHeldRef.current || isSaving) return null;
+    const yamlToSave = rawYamlRef.current;
+    const draftDoc = parseDraft(yamlToSave);
+    if (!draftDoc) {
       setShowErrorFeedback(true);
       toast.error(t('cfg.dirty_bar_yaml_error'));
-      return Promise.resolve();
+      return null;
     }
-    const blockingPayloadIssues = payloadIssuesRef.current.filter(isBlockingPayloadIssue);
-    if (viewModeRef.current === 'visual' && blockingPayloadIssues.length > 0) {
+    const isVisual = viewModeRef.current === 'visual';
+    const issues = payloadIssuesRef.current;
+    const blockingCount = issues.filter(isBlockingPayloadIssue).length;
+    if (isVisual && blockingCount > 0) {
       setValidateTrigger((v) => v + 1);
       setShowErrorFeedback(true);
-      toast.warning(t('cfg.dirty_bar_payload_issues', { n: blockingPayloadIssues.length }));
-      return Promise.resolve();
+      toast.warning(t('cfg.dirty_bar_payload_issues', { n: blockingCount }));
+      return null;
     }
-    const hasLiveScalarFieldIssues = viewModeRef.current === 'visual'
+    const hasLiveScalarFieldIssues = isVisual
       && Object.keys(validateConfigScalarFields(docRef.current, numberDraftsRef.current)).length > 0;
     if (firstFieldErrorMessageRef.current || hasLiveScalarFieldIssues) {
       setShowErrorFeedback(true);
-      return Promise.resolve();
+      return null;
     }
-    saveInFlightRef.current = true;
-    // The promise is returned so a Popconfirm can hold its own loading state, and
-    // it is settled here rather than left to the caller: a keyboard handler has
-    // nobody to catch a rejection, and the mutation's onError already reports it.
-    return saveMutation
-      .mutateAsync({ yamlToSave: rawYamlRef.current, revision: serverRevisionRef.current })
-      .catch(() => undefined)
-      .finally(() => {
-        saveInFlightRef.current = false;
-      });
-  }, [
-    configQuery.isError,
-    hasYamlErrorsNow,
-    isDirtyNow,
-    saveMutation,
-    toast,
-    t,
-  ]);
 
-  const saveConfigRef = React.useRef(saveConfig);
-  saveConfigRef.current = saveConfig;
-
-  /**
-   * requestSaveConfirmation is for entry points that have no confirmation UI of
-   * their own - Ctrl+S and the editor's own save hook. It asks once and then
-   * calls the same saveConfig, so the keyboard cannot drift from the buttons.
-   */
-  const requestSaveConfirmation = React.useCallback(() => {
-    flushPendingPayloadRef.current?.();
-    if (!isDirtyNow() || saveMutation.isPending) return;
-    const hasCurrentFieldIssues =
-      Object.keys(stringMapIssuesRef.current).length > 0
-      || Object.keys(patternRulesIssuesRef.current).length > 0
-      || Object.keys(serverIdIssuesRef.current).length > 0
-      || (viewModeRef.current === 'visual' && Object.keys(validateConfigScalarFields(docRef.current, numberDraftsRef.current)).length > 0);
-    if (
-      hasYamlErrorsNow()
-      || (viewModeRef.current === 'visual' && payloadIssuesRef.current.some(isBlockingPayloadIssue))
-      || hasCurrentFieldIssues
-      || configQuery.isError
-    ) {
-      void saveConfigRef.current();
-      return;
+    const revision = serverRevisionRef.current;
+    const baseline = serverDocRef.current;
+    let changes: ConfigChange[] | undefined;
+    if (isVisual) {
+      try {
+        changes = computeConfigChanges(baseline, draftDoc);
+      } catch (err) {
+        // YAML resolves aliases in toJS(), after syntax validation has passed.
+        if (!(err instanceof ReferenceError)) throw err;
+        toast.error(t('cfg.yaml_alias_error'));
+        return null;
+      }
+      if (changes.length === 0) {
+        // A formatting-only difference can be cleared without discarding pending inputs.
+        if (yamlToSave !== serverYamlRef.current) replaceDraft(serverYamlRef.current);
+        return null;
+      }
     }
-    modal.confirm({
-      title: t('cfg.source_save_confirm'),
-      content: resolveSaveConfirmDescription(
-        viewModeRef.current,
-        payloadIssuesRef.current,
-        serverDocRef.current,
-        docRef.current,
-      ),
-      okText: t('common.confirm'),
-      cancelText: t('common.cancel'),
-      onOk: () => {
-        // Returning the promise keeps the confirm dialog open until the save
-        // settles, so a failure cannot look like it already succeeded.
-        return saveConfigRef.current();
-      },
+
+    const warningCount = issues.length - blockingCount;
+    const warnAboutReplacement = warningCount > 0 && changes?.some(({ path, remove }) => {
+      if (remove || path[0] !== 'requests') return false;
+      if (path.length === 1) return true;
+      return path[1] === 'payload' && (path.length === 2 || path[2] === 'replace');
     });
-  }, [configQuery.isError, hasYamlErrorsNow, isDirtyNow, modal, resolveSaveConfirmDescription, saveMutation.isPending, t]);
+    return {
+      diff: changes ? visualDiff(baseline, changes) : sourceDiff(serverYamlRef.current, yamlToSave),
+      description: warnAboutReplacement
+        ? t('cfg.source_save_confirm_regex_warn', { n: warningCount })
+        : t('cfg.source_save_confirm_desc'),
+      confirm: async () => {
+        if (isDocumentHeldRef.current) return;
+        isDocumentHeldRef.current = true;
+        setSaveReview(null);
+        try {
+          await saveConfig({ yamlToSave, revision, changes });
+        } catch {
+          // The mutation reports validation failures and opens the conflict dialog.
+        } finally {
+          isDocumentHeldRef.current = false;
+        }
+      },
+    };
+  }, [configQuery.isError, isDirtyNow, isSaving, replaceDraft, saveConfig, t, toast]);
+
+  const requestSaveConfirmation = React.useCallback(() => {
+    if (!saveReview) setSaveReview(prepareSave());
+  }, [prepareSave, saveReview]);
 
   React.useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
         e.preventDefault();
+        if (e.target instanceof Element && e.target.closest('[data-slot="dialog-content"], [data-slot="alert-dialog-content"]')) return;
         requestSaveConfirmation();
       }
     };
@@ -852,51 +869,65 @@ export function useConfigDraft() {
     [modal, t],
   );
 
-  const handleViewModeChange = async (targetMode: 'visual' | 'source') => {
+  /**
+   * Reads the source that is to replace the draft, or says why it could not. Reading it no longer
+   * demands the management key again: this page is already behind the authenticated session, and the
+   * backend keeps the audit and no-store boundary.
+   */
+  const readSource = React.useCallback(async () => {
+    isDocumentHeldRef.current = true;
+    setIsReadingSource(true);
+    try {
+      return await api.getConfigSource();
+    } catch (err) {
+      toast.error(t('cfg.source_load_failed', { msg: describeError(err) }));
+      return undefined;
+    } finally {
+      isDocumentHeldRef.current = false;
+      setIsReadingSource(false);
+    }
+  }, [toast, t]);
+
+  /** Resolves to whether the view changed: the operator may keep their draft, or the read may fail. */
+  const handleViewModeChange = async (targetMode: 'visual' | 'source'): Promise<boolean> => {
+    if (isDocumentHeldRef.current) return false;
     // Disposition comes first: loading the other view and only then asking would
     // either discard silently or apply a stale response over a newer draft.
-    if (!(await confirmDiscardDraft())) return;
+    if (!(await confirmDiscardDraft()) || isDocumentHeldRef.current) return false;
     if (targetMode === 'source') {
-      // Reading the raw source no longer demands the management key again: this
-      // page is already behind the authenticated session, and the backend keeps
-      // the audit and no-store boundary. A failure here is a real read failure.
-      try {
-        const src = await api.getConfigSource();
-        clearPendingPayloadState();
-        payloadIssuesRef.current = [];
-        setPayloadIssues([]);
-        setShowErrorFeedback(false);
-        setValidateTrigger(0);
-        rawYamlRef.current = src.yaml;
-        serverYamlRef.current = src.yaml;
-        serverRevisionRef.current = src.revision;
-        setRawYaml(src.yaml);
-        setServerYaml(src.yaml);
-        setServerRevision(src.revision);
-        clearStringMapState();
-        clearPatternRulesState();
-        clearServerIdState();
-        clearNumberDraftState();
-        try {
-          docRef.current = parseDocument(src.yaml);
-          serverDocRef.current = parseDocument(src.yaml);
-        } catch {
-          // A malformed document is expected here: the previous baseline stays in place.
-        }
-        setViewMode('source');
-      } catch (err) {
-        const msg = describeError(err);
-        toast.error(t('cfg.source_load_failed', { msg }));
-      }
-    } else {
+      const src = await readSource();
+      if (!src) return false;
+      clearPendingPayloadState();
       payloadIssuesRef.current = [];
       setPayloadIssues([]);
       setShowErrorFeedback(false);
       setValidateTrigger(0);
+      rawYamlRef.current = src.yaml;
+      serverYamlRef.current = src.yaml;
+      serverRevisionRef.current = src.revision;
+      setRawYaml(src.yaml);
+      setServerYaml(src.yaml);
+      setServerRevision(src.revision);
+      clearStringMapState();
+      clearPatternRulesState();
+      clearServerIdState();
+      clearNumberDraftState();
+      try {
+        docRef.current = parseDocument(src.yaml);
+        serverDocRef.current = parseDocument(src.yaml);
+      } catch {
+        // A malformed document is expected here: the previous baseline stays in place.
+      }
+      setViewMode('source');
+    } else {
+      // Nothing is left to keep: either there was no draft, or the operator just let it go. Left in
+      // place it would be carried over onto the visual view's document as an edit still to be saved.
+      handleDiscardChanges();
       setViewMode('visual');
       queryClient.removeQueries({ queryKey: ['management-config-source'] });
       void configQuery.refetch();
     }
+    return true;
   };
 
   /**
@@ -916,13 +947,9 @@ export function useConfigDraft() {
       return;
     }
     void queryClient.invalidateQueries({ queryKey: ['management-config'] });
-    try {
-      const source = await api.getConfigSource();
-      adoptBaseline(source.yaml, source.revision, null, false);
-    } catch (err) {
-      toast.error(t('cfg.source_load_failed', { msg: describeError(err) }));
-    }
-  }, [adoptBaseline, configQuery, queryClient, toast, t]);
+    const source = await readSource();
+    if (source) adoptBaseline(source.yaml, source.revision, null, false);
+  }, [adoptBaseline, configQuery, queryClient, readSource]);
 
   const reloadAfterConflict = React.useCallback(async () => {
     setConflictState(null);
@@ -933,6 +960,7 @@ export function useConfigDraft() {
     storedLayout: configQuery.data?.stored_layout,
     reloadAfterConflict,
     reloadBaseline,
+    isReadingSource,
     editorRef,
     viewMode,
     setViewMode,
@@ -956,6 +984,10 @@ export function useConfigDraft() {
     syncDocChanges,
     updateFieldInDoc,
     updateFieldsInDoc,
+    revertField,
+    fieldActions,
+    changes,
+    changedFieldIds,
     getFieldValue,
     saveMutation,
     validateTrigger,
@@ -998,8 +1030,9 @@ export function useConfigDraft() {
     firstFieldErrorMessage,
     hasYamlErrors,
     hasConfigErrors,
-    saveConfirmDescription,
-    saveConfig,
+    saveReview,
+    cancelSaveReview: () => setSaveReview(null),
+    prepareSave,
     requestSaveConfirmation,
     confirmDiscardDraft,
     handleViewModeChange,

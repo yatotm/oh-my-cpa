@@ -2556,7 +2556,7 @@ func TestMigration083FacetsCoveringIndex(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	db.migrateUntil = 0
+	db.migrateUntil = 83
 	if err := db.Migrate(ctx); err != nil {
 		t.Fatalf("Migrate(082->083) failed: %v", err)
 	}
@@ -2567,6 +2567,10 @@ func TestMigration083FacetsCoveringIndex(t *testing.T) {
 		WHERE type = 'index' AND tbl_name = 'usage_events' AND name = 'idx_usage_events_facets_cover'`).Scan(&indexName); err != nil {
 		t.Fatalf("idx_usage_events_facets_cover missing after migration 083: %v", err)
 	}
+	db.migrateUntil = 0
+	if err := db.Migrate(ctx); err != nil {
+		t.Fatalf("Migrate(083->084) failed: %v", err)
+	}
 
 	queries := []struct {
 		name string
@@ -2575,7 +2579,7 @@ func TestMigration083FacetsCoveringIndex(t *testing.T) {
 		{
 			name: "with-day-buckets",
 			sql: `EXPLAIN QUERY PLAN
-				SELECT id, timestamp_ms, model, provider, api_group_key, auth_index, source, executor_type,
+				SELECT id, timestamp_ms, model, provider, api_group_key, auth_index, account_id, source, executor_type,
 				       COALESCE(model_alias, ''), auth_type, reasoning_effort, service_tier,
 				       response_service_tier, effective_service_tier, api_key_mask
 				FROM usage_events WHERE instance_id = ? AND timestamp_ms BETWEEN ? AND ?`,
@@ -2583,7 +2587,7 @@ func TestMigration083FacetsCoveringIndex(t *testing.T) {
 		{
 			name: "sliver-only",
 			sql: `EXPLAIN QUERY PLAN
-				SELECT model, provider, api_group_key, auth_index, source, executor_type,
+				SELECT model, provider, api_group_key, auth_index, account_id, source, executor_type,
 				       COALESCE(model_alias, ''), auth_type, reasoning_effort, service_tier,
 				       response_service_tier, effective_service_tier, api_key_mask
 				FROM usage_events WHERE instance_id = ? AND timestamp_ms BETWEEN ? AND ?`,
@@ -2593,7 +2597,7 @@ func TestMigration083FacetsCoveringIndex(t *testing.T) {
 	checkPlans := func(stage string) {
 		t.Helper()
 		for _, q := range queries {
-			rows, err := db.UsageReadSQL().QueryContext(ctx, q.sql, "default", 1795708800000, 1796000000000)
+			rows, err := db.ReadSQL().QueryContext(ctx, q.sql, "default", 1795708800000, 1796000000000)
 			if err != nil {
 				t.Fatalf("%s/%s explain: %v", stage, q.name, err)
 			}
@@ -2631,6 +2635,122 @@ func TestMigration083FacetsCoveringIndex(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("facets after migration 083 mismatch\ngot:  %+v\nwant: %+v", got, want)
+		t.Fatalf("facets after migration 084 mismatch\ngot:  %+v\nwant: %+v", got, want)
+	}
+}
+
+func TestMigration084UsageEventsAccountID(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	cipher, err := crypto.New("01234567890123456789012345678901")
+	if err != nil {
+		t.Fatal(err)
+	}
+	directory := t.TempDir()
+	db, err := Open(ctx, filepath.Join(directory, "account-id-upgrade.db"), withMigrationsUntil(83),
+		WithMigrationBackup(cipher, filepath.Join(directory, "backups"), 3))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	if _, err := db.SQL.ExecContext(ctx, `INSERT INTO cpa_instances
+		(id, name, base_url, usage_addr, management_key_ciphertext, management_key_nonce, created_at, updated_at)
+		VALUES ('default', 'Default', 'http://127.0.0.1:8317', '', x'00', x'00', 0, 0)`); err != nil {
+		t.Fatal(err)
+	}
+	nowMS := time.Now().UTC().UnixMilli()
+	if _, err := db.SQL.ExecContext(ctx, `INSERT INTO usage_events
+		(instance_id, event_key, api_group_key, request_id, provider, model, auth_index, timestamp_ms, created_at_ms)
+		VALUES ('default', 'legacy-ev', '', 'req-legacy', 'codex', 'gpt-5', 'idx-1', ?, ?)`,
+		nowMS-2000, nowMS-2000); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.SQL.ExecContext(ctx, `INSERT INTO client_key_policies
+		(instance_id, key_fingerprint, allow_models_json, created_at_ms, updated_at_ms)
+		VALUES ('default', 'legacy-key', '["gpt-5"]', ?, ?)`, nowMS, nowMS); err != nil {
+		t.Fatal(err)
+	}
+
+	db.migrateUntil = 0
+	if err := db.Migrate(ctx); err != nil {
+		t.Fatalf("Migrate(083->084) failed: %v", err)
+	}
+	repo := New(db)
+
+	var models string
+	if err := db.SQL.QueryRowContext(ctx, `SELECT allow_models_json FROM client_key_policies
+		WHERE instance_id = 'default' AND key_fingerprint = 'legacy-key'`).Scan(&models); err != nil || models != `["gpt-5"]` {
+		t.Fatalf("legacy policy after 084 = %q (err=%v)", models, err)
+	}
+
+	// Historical pre-084 row defaults cleanly to empty account_id.
+	legacyPage, err := repo.ListUsageEvents(ctx, UsageEventFilter{InstanceID: "default", Limit: 10})
+	if err != nil || len(legacyPage.Items) != 1 || legacyPage.Items[0].AccountID != "" {
+		t.Fatalf("legacy row after 084 = %+v (err=%v)", legacyPage.Items, err)
+	}
+
+	// Inserting a v8.1.34+ row persists account_id across Get, List filter, Search, and Facets.
+	newID, err := repo.InsertUsageEvents(ctx, []usage.Event{{
+		InstanceID:  "default",
+		EventKey:    "acct-ev",
+		RequestID:   "req-acct",
+		Provider:    "codex",
+		Model:       "gpt-5",
+		AuthIndex:   "idx-1",
+		AccountID:   "team-billing",
+		TimestampMS: nowMS - 1000,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	detail, err := repo.GetUsageEvent(ctx, newID)
+	if err != nil || detail.AccountID != "team-billing" {
+		t.Fatalf("GetUsageEvent = %+v (err=%v)", detail, err)
+	}
+
+	// Verify page cache distinguishes unfiltered and account_id-filtered queries.
+	allPage, err := repo.ListUsageEvents(ctx, UsageEventFilter{InstanceID: "default", FromMS: nowMS - 60_000, ToMS: nowMS + 60_000, Limit: 10})
+	if err != nil || len(allPage.Items) != 2 {
+		t.Fatalf("unfiltered page = %+v (err=%v)", allPage.Items, err)
+	}
+	filteredPage, err := repo.ListUsageEvents(ctx, UsageEventFilter{InstanceID: "default", FromMS: nowMS - 60_000, ToMS: nowMS + 60_000, AccountIDs: []string{"team-billing"}, Limit: 10})
+	if err != nil || len(filteredPage.Items) != 1 || filteredPage.Items[0].RequestID != "req-acct" {
+		t.Fatalf("filtered page = %+v (err=%v)", filteredPage.Items, err)
+	}
+	searchPage, err := repo.ListUsageEvents(ctx, UsageEventFilter{InstanceID: "default", FromMS: nowMS - 60_000, ToMS: nowMS + 60_000, Search: "billing", Limit: 10})
+	if err != nil || len(searchPage.Items) != 1 || searchPage.Items[0].RequestID != "req-acct" {
+		t.Fatalf("search page = %+v (err=%v)", searchPage.Items, err)
+	}
+	facets, err := repo.GetUsageFacets(ctx, "default", nowMS-60_000, nowMS+60_000)
+	if err != nil || len(facets.AccountIDs) != 1 || facets.AccountIDs[0].Value != "team-billing" || facets.AccountIDs[0].Requests != 1 {
+		t.Fatalf("AccountIDs facet = %+v (err=%v)", facets.AccountIDs, err)
+	}
+
+	// Verify normal inbox -> decode -> CommitUsageDecoded ingestion also persists account_id.
+	raw := `{"request_id":"req-inbox-acct","provider":"claude","model":"claude-sonnet-4-5","auth_index":"idx-2","account_id":"  team-ingest  ","tokens":{"total_tokens":42}}`
+	if _, err := repo.AppendUsageInbox(ctx, "default", "http_pull", []string{raw}, time.UnixMilli(nowMS)); err != nil {
+		t.Fatal(err)
+	}
+	inbox, err := repo.ClaimUsageInboxBatch(ctx, 1)
+	if err != nil || len(inbox) != 1 {
+		t.Fatalf("ClaimUsageInboxBatch = %+v (err=%v)", inbox, err)
+	}
+	decodedEvent, err := usage.DecodeEvent(inbox[0].RawMessage, "default", time.UnixMilli(nowMS))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.CommitUsageDecoded(ctx, []UsageDecoded{{InboxID: inbox[0].ID, Event: decodedEvent}}); err != nil {
+		t.Fatalf("CommitUsageDecoded failed: %v", err)
+	}
+	ingestPage, err := repo.ListUsageEvents(ctx, UsageEventFilter{
+		InstanceID: "default",
+		FromMS:     nowMS - 60_000,
+		ToMS:       nowMS + 60_000,
+		AccountIDs: []string{"team-ingest"},
+		Limit:      10,
+	})
+	if err != nil || len(ingestPage.Items) != 1 || ingestPage.Items[0].RequestID != "req-inbox-acct" || ingestPage.Items[0].AccountID != "team-ingest" {
+		t.Fatalf("CommitUsageDecoded account_id page = %+v (err=%v)", ingestPage.Items, err)
 	}
 }

@@ -56,7 +56,7 @@ import {
 } from '../../src/shared/theme/themePreference.ts';
 import { mixOklab, mixSrgb, oklchHue, oklchLightness } from '../../src/shared/theme/colorMath.ts';
 import { RADIUS } from '../../src/shared/theme/radius.ts';
-import { TEXT } from '../../src/shared/theme/typography.ts';
+import { LARGE_TIER_QUERY, TEXT, TEXT_LARGE, type TextStep } from '../../src/shared/theme/typography.ts';
 import { OVERLAY_Z } from '../../src/shared/components/ui/overlay-z.ts';
 import { cn } from '../../src/shared/lib/utils.ts';
 
@@ -619,12 +619,37 @@ const TYPE_RULES: Record<string, RegExp> = {
 };
 const TAILWIND_OFF_SCALE = /^(?:text-(?:2xs|xs|sm|md|base|lg|xl|\d+xl|\[[\d.]+(?:px|rem)\])|font-(?:thin|extralight|light|bold|extrabold|black|\[.*\])|leading-(?:snug|loose|\d+|\[.*\])|tracking-(?:tighter|wider|widest|\[.*\]))$/;
 
-test('the stylesheet declares the type scale the theme module exports', () => {
-  const css = readSource('index.css');
-  const declared = Object.fromEntries(
+/**
+ * The stylesheet split at its large optical tier: the one block under `LARGE_TIER_QUERY`, and
+ * everything else, which is the standard tier.
+ */
+function opticalTierCss(): { standard: string; large: string } {
+  const css = readStrippedSource('index.css');
+  const query = LARGE_TIER_QUERY.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s*');
+  const blocks = extractBalancedCssBlocks(css, new RegExp(`@media\\s*${query}\\s*\\{`));
+  assert.equal(blocks.length, 1, `index.css declares the large tier in one ${LARGE_TIER_QUERY} block`);
+  const [block] = blocks;
+  return { standard: css.slice(0, block!.start) + css.slice(block!.end), large: block!.body };
+}
+
+function declaredPx(css: string, property: string): number[] {
+  return [...css.matchAll(new RegExp(`--${property}:\\s*(\\d+)px;`, 'g'))].map(([, value]) => Number(value));
+}
+
+test('the stylesheet declares the type scale the theme module exports, on both optical tiers', () => {
+  const { standard, large } = opticalTierCss();
+  const steps = (css: string) => Object.fromEntries(
     [...css.matchAll(/--text-([a-z]+):\s*(\d+)px;/g)].map(([, step, value]) => [step, Number(value)]),
   );
-  assert.deepEqual(declared, TEXT);
+  assert.deepEqual(steps(standard), TEXT);
+  assert.deepEqual(steps(large), TEXT_LARGE);
+  // The large tier raises every step a little and keeps the scale's order, so a role keeps its
+  // rank against its neighbours rather than one step catching up with the next.
+  const order = Object.keys(TEXT) as TextStep[];
+  for (const [index, step] of order.entries()) {
+    assert.ok(TEXT_LARGE[step] > TEXT[step] && TEXT_LARGE[step] / TEXT[step] <= 1.1, step);
+    if (index > 0) assert.ok(TEXT_LARGE[step] > TEXT_LARGE[order[index - 1]!], step);
+  }
 });
 
 test('class merging reads every step of the type scale as a size, never as a colour', () => {
@@ -1265,14 +1290,13 @@ test('foldable panels, Collapse variants, and payload builder do not clip edge s
   const accordionTsx = readStrippedSource('shared/components/ui/accordion.tsx');
   const collapseTsx = readStrippedSource('shared/components/common/Collapse.tsx');
   const payloadEditorTsx = readStrippedSource('features/config/components/PayloadRulesEditor.tsx');
-  const configRenderersTsx = readStrippedSource('features/config/components/configSectionRenderers.tsx');
+  const configPanelTsx = readStrippedSource('features/config/components/ConfigGroupPanel.tsx');
 
   assert.match(indexCss, /\.omc-fold-panel\[data-open\]:not\(\[data-starting-style\]\):not\(\[data-ending-style\]\)\s*\{[^}]*overflow:\s*visible\s*;/);
   assert.match(foldCss, /\.fold\[data-open\]\s*>\s*\.fold-inner\s*\{[^}]*overflow:\s*visible\s*;/);
   assert.match(foldCss, /--fold-bleed:/);
   assert.match(agentCss, /\.fold\[data-open\]\s*>\s*\.fold-inner\s*\{[^}]*overflow:\s*visible\s*;/);
   assert.match(agentCss, /--fold-bleed:/);
-  assert.match(configCss, /\.settings-tls-body\.is-open\s*>\s*\.settings-tls-inner\s*\{[^}]*overflow:\s*visible\s*;/);
   assert.match(configCss, /\.payload-collapse\s*\{[^}]*overflow:\s*visible\s*;/);
   assert.match(configCss, /\.payload-collapse\s*>\s*\[data-slot="accordion-item"\]\s*\{[^}]*overflow:\s*visible\s*;/);
 
@@ -1290,11 +1314,10 @@ test('foldable panels, Collapse variants, and payload builder do not clip edge s
   assert.match(payloadEditorTsx, /<Collapse[\s\S]*?\bvariant="cards"/);
 
   // The payload-builder wrapper does not nest inside a clipping .settings-group shell.
-  const payloadBranch = configRenderersTsx.match(/grp\.variant === 'payload-builder'[\s\S]*?return\s*\([\s\S]*?\);\s*\}/)?.[0] ?? '';
+  const payloadBranch = configPanelTsx.match(/group\.variant === 'payload-builder'[\s\S]*?return\s*\([\s\S]*?\);\s*\}/)?.[0] ?? '';
   assert.ok(payloadBranch.length > 0);
   assert.match(payloadBranch, /className="payload-builder-group"/);
   assert.equal(/settings-group(?!-head)/.test(payloadBranch), false);
-  assert.equal(/settings-group-body/.test(payloadBranch), false);
 
   // Toast item lists sit inside the toast's scrollable body on an elevated surface, so they use an
   // inset well on a recessed surface fill rather than an outset edge shadow that scroll clipping cuts off.
@@ -1309,6 +1332,92 @@ test('foldable panels, Collapse variants, and payload builder do not clip edge s
   assert.doesNotMatch(toastItemsRule, /\b--shadow-edge\b/);
 });
 
+/*
+ * Paint containment (`content-visibility: auto`, `contain: paint|strict|content`) clips all
+ * descendant painting strictly to the element's padding-box, silently slicing off the outset 1px
+ * `--shadow-edge` / `--shadow-selected` / `--shadow-focus` rings of any child card flush with its
+ * edges (the exact failure mode that repeatedly clipped `.settings-group` and
+ * `.provider-list-panel`). Every stylesheet rule activating paint containment is therefore gated
+ * behind an explicit leaf-surface allowlist and paired with the runtime `auditShadowClipping`
+ * browser check.
+ */
+const ALLOWED_PAINT_CONTAINMENT = new Set([
+  // Sidebar rail; `.app-body` carries `isolation: isolate` so the panel's leading ring paints above it.
+  'index.css :: .app-sider',
+  // Virtualized request stream viewport inside `.request-stream`; rows paint flat zebra bands.
+  'features/usage/components/RequestVirtualList.css :: .request-list',
+  // Leaf `<EntityCard>` surfaces below the initial fold; each owns its own box-shadow with 12–14px inner padding.
+  'features/oauth/CredentialCards.module.css :: .card:is(.cards *):nth-child(n + 7)',
+]);
+
+function findPaintContainmentSelectors(css: string): string[] {
+  const hits: string[] = [];
+  for (const [, selectors, body] of css.matchAll(/(?<=^|[{}])\s*([^{}@]+?)\s*\{([^{}]*)\}/g)) {
+    const hasAutoVisibility = /\bcontent-visibility\s*:\s*auto\b/.test(body ?? '');
+    const hasPaintContain = /\bcontain\s*:\s*[^;]*\b(?:paint|strict|content)\b/.test(body ?? '');
+    if (!hasAutoVisibility && !hasPaintContain) continue;
+    hits.push((selectors ?? '').trim().replace(/\s+/g, ' '));
+  }
+  return hits;
+}
+
+test('paint containment and scrollable card containers never clip descendant outset shadows', () => {
+  // Verify the CSS scanner detects every paint-containment spelling and ignores layout/style-only containment.
+  assert.deepEqual(
+    findPaintContainmentSelectors(`
+      .wrapper { content-visibility: auto; contain-intrinsic-size: auto 260px; }
+      .painted { contain: layout style paint; }
+      .strict { contain: strict; }
+      .content { contain: content; }
+      .safe-layout { contain: layout style; }
+      .safe-size { contain: layout style size; }
+      .hidden-route { content-visibility: hidden; }
+    `),
+    ['.wrapper', '.painted', '.strict', '.content'],
+  );
+
+  const unexpected: string[] = [];
+  for (const entry of getSourceEntries().filter((candidate) => candidate.isCss)) {
+    const normalizedPath = entry.relative.split(path.sep).join('/');
+    for (const selector of findPaintContainmentSelectors(strippedSource(entry))) {
+      const key = `${normalizedPath} :: ${selector}`;
+      if (!ALLOWED_PAINT_CONTAINMENT.has(key)) unexpected.push(key);
+    }
+  }
+  assert.deepEqual(
+    unexpected,
+    [],
+    `Unexpected paint containment (clips descendant outset --shadow-* rings): ${unexpected.join(', ')}`,
+  );
+
+  // Regression guards for fixed wrapper and scrollable-card shadow clipping sites.
+  const indexCss = readStrippedSource('index.css');
+  const dashboardCss = readStrippedSource('features/dashboard/components/dashboard.css');
+  const agentCss = readStrippedSource('features/agent/AgentPage.module.css');
+  const insightsCss = readStrippedSource('features/insights/insights.module.css');
+  const iconLibraryCss = readStrippedSource('shared/components/CustomIconLibrary.module.css');
+  const requestListCss = readStrippedSource('features/usage/components/RequestList.css');
+
+  assert.doesNotMatch(indexCss, /\.settings-section[^{]*\{[^}]*(?:content-visibility:\s*auto|contain:\s*[^;]*\b(?:paint|strict|content)\b)/);
+  assert.doesNotMatch(dashboardCss, /\.(?:dashboard-providers-section|heatmap-panel|credential-quota-panel)[^{]*\{[^}]*(?:content-visibility:\s*auto|contain:\s*[^;]*\b(?:paint|strict|content)\b)/);
+
+  const questionBodyRule = agentCss.match(/\.question-body\s*\{([^}]*)\}/)?.[1] ?? '';
+  assert.match(questionBodyRule, /(?:^|[;\s])--question-bleed:\s*[1-9]\d*px\s*;/);
+  assert.match(questionBodyRule, /\boverflow-y:\s*auto\s*;/);
+  assert.match(questionBodyRule, /\bpadding:\s*[^;]*var\(--question-bleed\)/);
+
+  const rankingExpandedRule = insightsCss.match(/\.ranking-list-expanded\s*\{([^}]*)\}/)?.[1] ?? '';
+  assert.match(rankingExpandedRule, /\boverflow-y:\s*auto\s*;/);
+  assert.match(rankingExpandedRule, /\bpadding:\s*[1-9]\d*px\s+[1-9]\d*px\s+[1-9]\d*px\s*;/);
+
+  const iconEditorBodyRule = iconLibraryCss.match(/\.editor-body\s*\{([^}]*)\}/)?.[1] ?? '';
+  assert.match(iconEditorBodyRule, /\boverflow-y:\s*auto\s*;/);
+  assert.match(iconEditorBodyRule, /\bpadding:\s*[1-9]\d*px\s+[1-9]\d*px\s+[1-9]\d*px\s*;/);
+
+  const requestHeaderRule = requestListCss.match(/\.request-table-header\s*\{([^}]*)\}/)?.[1] ?? '';
+  assert.match(requestHeaderRule, /\bbox-shadow:\s*inset 0 -1px 0 var\(--edge-ring\),\s*var\(--edge-drop\)\s*;/);
+});
+
 test('no retired input-wrapper slot selectors remain and alignment invariants hold', () => {
   const retiredInputWrapper: string[] = [];
   for (const entry of getSourceEntries()) {
@@ -1320,27 +1429,20 @@ test('no retired input-wrapper slot selectors remain and alignment invariants ho
   assert.deepEqual(retiredInputWrapper, []);
 
   const indexCss = readStrippedSource('index.css');
-  const configCss = readStrippedSource('features/config/components/config.css');
   const dashboardCss = readStrippedSource('features/dashboard/components/dashboard.css');
 
   assert.match(
     indexCss,
-    /\.settings-field-control\.is-string_list\s+:is\(\[data-slot="combobox-trigger"\],\s*\[data-slot="combobox-inline-tags"\]\)/,
+    /\.setting-control\s+:is\(\[data-slot="combobox-trigger"\],\s*\[data-slot="combobox-inline-tags"\]\)\s*\{[^}]*height:\s*auto;/,
   );
   assert.match(
     indexCss,
-    /\.settings-group-body\s*\+\s*\.settings-list-rows\s*\{[^}]*border-top:\s*var\(--hairline\)\s+solid\s+var\(--border-soft\);/,
-  );
-  assert.match(
-    indexCss,
-    /\.settings-toggle-row:has\(:is\(\.string-map-editor,\s*\.pattern-rules-editor,\s*\.ice-servers-editor\)\.has-rows\)\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\);/,
+    /\.setting-row:has\(:is\(\.string-map-editor,\s*\.pattern-rules-editor,\s*\.ice-servers-editor\)\.has-rows\)\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\);/,
   );
   assert.match(
     indexCss,
     /\[data-slot="panel"\]:has\(>\s*\[data-slot="panel-body"\]\s*>\s*\.empty-state:only-child\)\s*>\s*\[data-slot="panel-body"\]/,
   );
-  assert.equal(/\.settings-field-switch-header/.test(configCss), false);
-  assert.match(configCss, /\.settings-field-heading\s*\{[^}]*min-height:\s*20px;/);
   assert.match(dashboardCss, /\.model-trend-legend\s*\{\s*margin:\s*0 0 8px;/);
   assert.match(dashboardCss, /\.heatmap-head,\s*\.quota-head\s*\{\s*min-height:\s*28px;/);
   assert.match(
@@ -1992,12 +2094,15 @@ test('Combobox keeps caller layout classes on its outer control box and Switch l
       /\[role=['"]switch['"]\]:only-child/,
       `${rel} must not use [role='switch']:only-child after Base UI Switch migration`,
     );
-    assert.match(
-      css,
-      /input\[aria-hidden=['"]true['"]\],\s*input\[type=['"]hidden['"]\]/,
-      `${rel} must ignore Base UI Switch hidden inputs when detecting lone switches`,
-    );
   }
+  assert.match(
+    readFileSync(path.join(sourceRoot, 'index.css'), 'utf8'),
+    /input\[aria-hidden=['"]true['"]\],\s*input\[type=['"]hidden['"]\]/,
+    'the lone-switch row must ignore Base UI Switch hidden inputs',
+  );
+  // The phone rule that drops a control under its name stays as weak as the row's own class, or it
+  // would overrule the dialogs and panels that keep short controls beside theirs.
+  assert.doesNotMatch(readStrippedSource('index.css'), /\.setting-(?:row|control):not\(/);
 });
 
 test('ButtonGroup tolerates Base UI focus-guard and portal-owner siblings when a split trigger opens', () => {
@@ -2058,7 +2163,7 @@ test('skeleton breathing, sidebar selection highlight, and request stream avoid 
   assert.ok(selectedIdx > -1 && checkedIdx > selectedIdx, '.request-row.is-checked keeps its tint and precedence after .is-selected');
   assert.doesNotMatch(foldControlsCss, /:has\(/);
 
-  // Request Events page height subtracts both the app header and the desktop shell body inset
+  // Request Records page height subtracts both the app header and the desktop shell body inset
   // so `.app-content` has zero spurious overflow behind the virtualized list.
   assert.match(indexCss, /--app-body-inset:\s*8px;/);
   assert.match(indexCss, /\.app-shell > \.app-body\s*\{[^}]*height:\s*calc\(100% - var\(--app-body-inset\) \* 2\);/);
@@ -2071,12 +2176,150 @@ test('skeleton breathing, sidebar selection highlight, and request stream avoid 
   assert.match(appContentRule, /will-change:\s*scroll-position;/);
   assert.match(workspaceContentRule, /will-change:\s*auto;/);
 
-  const modelSquareCss = readStrippedSource('features/modelSquare/ModelSquarePage.module.css');
-  assert.doesNotMatch(modelSquareCss, /:has\(/);
-  assert.match(modelSquareCss, /\.model-row\s*\{[^}]*contain:\s*layout style;/);
-  assert.match(modelSquareCss, /\.group-list:not\(\.is-scrolling\)\s+\.model-row:hover/);
-  assert.match(modelSquareCss, /\.group-list:not\(\.is-scrolling\)\s+\.model-details:hover/);
-  assert.match(modelSquareCss, /\.is-scrolling\s+\.model-row[^{]*\{[^}]*transition:\s*none;/);
-  assert.match(modelSquareCss, /\.model-details:focus-visible::after\s*\{[^}]*outline:/);
-  assert.match(modelSquareCss, /@media\s*\(min-width:\s*641px\)\s*\{[^}]*\.maker-strip:global\(\.scroll-fade-x\)\s*\{[^}]*mask:\s*none;[^}]*animation:\s*none;/);
+  // Model Square's rows come and go under a scrolling hand: each is a layout of its own, and none
+  // answers the pointer until the scroll has settled.
+  const modelListCss = readStrippedSource('features/modelSquare/ModelList.module.css');
+  assert.doesNotMatch(modelListCss, /:has\(/);
+  assert.match(modelListCss, /\.row\s*\{[^}]*contain:\s*size layout style;/);
+  assert.doesNotMatch(modelListCss, /(?<!\.list:not\(\[data-scrolling\]\) )\.row:hover/);
+  assert.match(modelListCss, /\.list:not\(\[data-scrolling\]\) \.row:hover\s*\{/);
+});
+
+/*
+ * The page frame and its measures (docs/dev/design.md, Page frame). Every page and the top bar stand
+ * on one frame whose content runs to a measure and then centres, so a wider screen adds air around
+ * the page rather than length to its rows: a frame as wide as a 2K screen put a credential's name
+ * and its quota a screen apart. A page of another kind reads another declared measure through a
+ * modifier on `.terminal-page`; a width of its own would float it off the bar's axis.
+ */
+test('the page measures and config rails scale proportionally across both optical tiers', () => {
+  const { standard, large } = opticalTierCss();
+  for (const measure of ['page-max', 'page-form-max', 'page-wide-max', 'config-rail']) {
+    const [standardPx, ...rest] = declaredPx(standard, measure);
+    const [largePx] = declaredPx(large, measure);
+    if (measure === 'config-rail') {
+      // Narrow desktop (`<= 1100px`) shrinks `--config-rail` to 200px inside `.config-page`.
+      assert.deepEqual(rest, [200], `--${measure} is declared once on :root and once for <=1100px`);
+    } else {
+      assert.deepEqual(rest, [], `--${measure} is declared once on the standard tier`);
+    }
+    assert.ok(standardPx && largePx, `--${measure} is declared on both tiers`);
+    // The large tier grows the measure in the body step's own proportion, to the nearest 8px.
+    assert.ok(Math.abs(largePx - (standardPx * TEXT_LARGE.body) / TEXT.body) <= 8, measure);
+  }
+  // Measured in the body step, the frame is about 110 wide, room for a row of tiles or a table, the
+  // form about 70, a label and its control within one glance, and the wide measure about 135, the
+  // request list's dozen whole columns. None is the screen.
+  const ems = (measure: string) => declaredPx(standard, measure)[0]! / TEXT.body;
+  assert.ok(ems('page-max') >= 100 && ems('page-max') <= 120, `--page-max is ${ems('page-max')} body steps`);
+  assert.ok(ems('page-form-max') >= 60 && ems('page-form-max') <= 80, `--page-form-max is ${ems('page-form-max')} body steps`);
+  assert.ok(ems('page-wide-max') > ems('page-max') && ems('page-wide-max') <= 140, `--page-wide-max is ${ems('page-wide-max')} body steps`);
+
+  // Both config rails fit beside the form-measure settings column on both optical tiers.
+  const configGap = 32;
+  const standardRail = declaredPx(standard, 'config-rail')[0]!;
+  const largeRail = declaredPx(large, 'config-rail')[0]!;
+  assert.ok(standardRail * 2 + configGap * 2 + declaredPx(standard, 'page-form-max')[0]! <= declaredPx(standard, 'page-max')[0]!);
+  assert.ok(largeRail * 2 + configGap * 2 + declaredPx(large, 'page-form-max')[0]! <= declaredPx(large, 'page-max')[0]!);
+
+  const indexCss = readStrippedSource('index.css');
+  assert.match(indexCss, /\.terminal-page\.is-form\s*\{\s*--page-max:\s*var\(--page-form-max\);\s*\}/);
+  assert.match(indexCss, /\.terminal-page\.is-wide\s*\{\s*--page-max:\s*var\(--page-wide-max\);\s*\}/);
+  // A form is one column: the preference groups are never split into side-by-side columns.
+  assert.match(readSource('features/settings/OmcSettingsPage.tsx'), /className="terminal-page is-form omc-settings-page"/);
+  assert.doesNotMatch(indexCss, /omc-settings-columns/);
+
+  // Config workbench rails share one row height, resting ink parity and non-shrinking 16px icons.
+  const configCss = readStrippedSource('features/config/components/config.css');
+  const navBtnRule = configCss.match(/\.config-nav-btn\s*\{([^}]*)\}/)?.[1] ?? '';
+  assert.match(navBtnRule, /height:\s*var\(--config-nav-row\);/);
+  assert.match(navBtnRule, /color:\s*var\(--fg-2\);/);
+  assert.match(navBtnRule, /font-size:\s*var\(--text-body\);/);
+  const navIconRule = configCss.match(/\.config-nav-btn-left\s*>\s*\.omc-icon\s*\{([^}]*)\}/)?.[1] ?? '';
+  assert.match(navIconRule, /flex:\s*none;/);
+  assert.match(navIconRule, /width:\s*16px;/);
+  assert.match(navIconRule, /font-size:\s*var\(--text-title\);/);
+  const outlineTrackRule = configCss.match(/\.config-outline-track\s*\{([^}]*)\}/)?.[1] ?? '';
+  assert.match(outlineTrackRule, /--outline-row:\s*var\(--config-nav-row\);/);
+});
+
+test('every page stands on the page frame while shell top-bar chrome stays anchored full-width', () => {
+  const indexCss = readStrippedSource('index.css');
+  const frameWidth = /max-width:\s*calc\(var\(--page-max\)\s*\+\s*var\(--page-gutter\)\s*\*\s*2\)/;
+  assert.match(indexCss.match(/\.terminal-page\s*\{([^}]*)\}/)?.[1] ?? '', frameWidth);
+  assert.match(indexCss.match(/\.terminal-page\s*\{([^}]*)\}/)?.[1] ?? '', /padding:[^;]*var\(--page-gutter\)/);
+  const headerFrame = indexCss.match(/\.app-header-frame\s*\{([^}]*)\}/)?.[1] ?? '';
+  assert.match(headerFrame, /width:\s*100%;/);
+  assert.doesNotMatch(headerFrame, /max-width:/);
+  assert.match(headerFrame, /padding-inline:[^;]*var\(--page-gutter\)/);
+  assert.match(indexCss.match(/(?:^|\n)\.app-breadcrumb\s*\{([^}]*)\}/)?.[1] ?? '', /font-size:\s*var\(--text-body\);/);
+  for (const shell of ['shared/components/common/AppLayout.tsx', 'shared/components/common/ShellLoading.tsx']) {
+    assert.match(readSource(shell), /className="app-header[^"]*">\s*<div className="app-header-frame">/, shell);
+  }
+
+  // The classes a route puts beside `terminal-page` - global ones and its own module's - never
+  // declare a width of their own (a rule on the page's children, such as a reading column, may).
+  // The boundary before a selector is looked behind rather than matched, so one rule's closing
+  // brace still opens the next: a consumed brace would skip every second rule in a row.
+  const rules = (css: string) => [...css.matchAll(/(?<=^|[{}])\s*([^{}@]+?)\s*\{([^{}]*)\}/g)]
+    .map(([, selectors, body]) => ({ selectors: selectors!.split(',').map((s) => s.trim()), body: body! }));
+  // A measure is a modifier on `.terminal-page` itself, so a page's own class never redeclares
+  // `--page-max` either.
+  const widthOf = (css: string, className: string) => rules(css)
+    .filter((rule) => rule.selectors.includes(`.${className}`) && /(?:^|;)\s*(?:max-width|--page-max)\s*:/.test(rule.body))
+    .map((rule) => rule.body.trim());
+  assert.deepEqual(widthOf('.page { max-width: 1440px; }', 'page'), ['max-width: 1440px;']);
+  assert.deepEqual(widthOf('.helper { display: grid; }\n.page { max-width: 1440px; }', 'page'), ['max-width: 1440px;']);
+  assert.deepEqual(widthOf('@media (max-width: 900px) { .a { gap: 0; } .page { max-width: 1440px; } }', 'page'), ['max-width: 1440px;']);
+  assert.deepEqual(widthOf('.page { --page-max: 2240px; }', 'page'), ['--page-max: 2240px;']);
+  const allCss = getSourceEntries().filter((entry) => entry.isCss).map((entry) => strippedSource(entry)).join('\n');
+  const offenders: string[] = [];
+  let pages = 0;
+  for (const entry of getSourceEntries().filter((candidate) => candidate.isTsx)) {
+    const source = strippedSource(entry);
+    const moduleImport = /import\s+styles\s+from\s+['"]([^'"]+\.module\.css)['"]/.exec(source)?.[1];
+    for (const [attribute] of source.matchAll(/className=\{?[^\n]*?\bterminal-page(?![-\w])[^\n]*/g)) {
+      pages += 1;
+      for (const [, global] of attribute.matchAll(/(?<![\w-])([a-z][\w-]*-page)(?![-\w])/g)) {
+        if (global === 'terminal-page') continue;
+        for (const body of widthOf(allCss, global!)) offenders.push(`${entry.relative}: .${global} { ${body} }`);
+      }
+      if (!moduleImport) continue;
+      const moduleCss = stripCodeComments(readFileSync(path.resolve(path.dirname(entry.file), moduleImport), 'utf8'));
+      for (const [, dotted, bracketed] of attribute.matchAll(/styles(?:\.([\w]+)|\[\s*['"]([\w-]+)['"]\s*\])/g)) {
+        const className = dotted ?? bracketed!;
+        for (const body of widthOf(moduleCss, className)) offenders.push(`${entry.relative}: ${moduleImport} .${className} { ${body} }`);
+      }
+    }
+  }
+  assert.ok(pages >= 20, `expected every console route's page root, found ${pages}`);
+  assert.deepEqual([...new Set(offenders)], []);
+});
+
+test('ranking scroll pipeline and shared stylesheets avoid global Blink style-invalidation bombs', () => {
+  const rankingCss = readStrippedSource('features/ranking/RankingPage.module.css');
+  const rowsVirtualRule = rankingCss.match(/\.rows-virtual\s*\{([^}]*)\}/)?.[1] ?? '';
+  assert.match(rowsVirtualRule, /contain:\s*layout style size;/);
+  const virtualRowRule = rankingCss.match(/\.rows-virtual\s*>\s*\.row\s*\{([^}]*)\}/)?.[1] ?? '';
+  assert.doesNotMatch(virtualRowRule, /will-change:\s*transform/);
+  assert.match(rankingCss, /\.is-scrolling\s+\.rank\s*\{[^}]*transition:\s*none;/);
+
+  const modalCss = readStrippedSource('shared/components/common/AppModal.module.css');
+  assert.match(modalCss.match(/\.scroll\s*\{([^}]*)\}/)?.[1] ?? '', /will-change:\s*scroll-position;/);
+  assert.match(modalCss.match(/\.is-fixed\.scroll\s*\{([^}]*)\}/)?.[1] ?? '', /will-change:\s*auto;/);
+
+  // Unkeyed rightmost pseudo-classes/universal sibling selectors (`:has(...) > :first-child` or
+  // `* + *`) injected via idle route prewarming force Blink to re-evaluate rules on every DOM or
+  // text mutation across unrelated scrolling routes such as `/ranking`.
+  const badSelectors: string[] = [];
+  for (const entry of getSourceEntries().filter((candidate) => candidate.isCss)) {
+    const css = strippedSource(entry);
+    if (/:has\([^)]*\)\s*>\s*:first-child\b/.test(css)) {
+      badSelectors.push(`${entry.relative}: :has(...) > :first-child`);
+    }
+    if (/\*\s*\+\s*\*/.test(css)) {
+      badSelectors.push(`${entry.relative}: * + *`);
+    }
+  }
+  assert.deepEqual(badSelectors, []);
 });

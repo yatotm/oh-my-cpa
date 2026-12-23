@@ -47,6 +47,12 @@ func TestModelAliasWithUnmodelledFieldsPreservesThinkingExtras(t *testing.T) {
 		t.Fatalf("Unmarshal(stored) error = %v", err)
 	}
 
+	cloned := stored.clone()
+	delete(cloned.Thinking.extra, "disable-type")
+	if !stored.Thinking.HasUnmodelledFields() {
+		t.Fatal("ModelAlias.clone shared mutable thinking extras")
+	}
+
 	edited := ModelAlias{
 		Name:     "claude-sonnet-5-5",
 		Thinking: &ThinkingSupport{ZeroAllowed: true},

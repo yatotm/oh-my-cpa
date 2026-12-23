@@ -62,6 +62,7 @@ import {
 import { requestCostReading } from './components/requestCostReading';
 import { RequestTooltipLayer, type ResolvedRequestTip } from './components/RequestTooltip';
 import { useProviderBranding } from '../../shared/hooks/useProviderBranding';
+import { useIsRoutePollingActive } from '../../shared/performance/routeContract';
 import { UsageEventDrawer } from './components/UsageEventDrawer';
 import { RequestFilterDrawer } from './components/RequestFilterDrawer';
 import { RequestFilterChips } from './components/RequestFilterChips';
@@ -106,6 +107,7 @@ const CHIP_LABELS: Record<EventFilterKey, MessageKey> = {
   model_alias: 'events.filter_chip_model_alias',
   provider: 'events.filter_chip_provider',
   auth_index: 'events.filter_chip_credential',
+  account_id: 'events.filter_chip_account_id',
   auth_type: 'events.filter_chip_auth_type',
   reasoning: 'events.filter_chip_reasoning',
   service_tier: 'events.filter_chip_service_tier',
@@ -132,6 +134,7 @@ const CHIP_LABELS: Record<EventFilterKey, MessageKey> = {
 };
 
 export const UsageEventsPage: React.FC = () => {
+  const isPollingActive = useIsRoutePollingActive();
   const timeZone = useTimeZone();
   const { lang, t } = useI18n();
   const toast = useToast();
@@ -339,8 +342,9 @@ export const UsageEventsPage: React.FC = () => {
       return page;
     },
     enabled: isQueryEnabled,
+    subscribed: isPollingActive,
     placeholderData: keepPreviousData,
-    staleTime: 5_000,
+    staleTime: 60_000,
     meta: { silent: readCauseRef.current.isLiveRead },
   });
   const facetParams = usageEventParams(facetWindow);
@@ -356,9 +360,9 @@ export const UsageEventsPage: React.FC = () => {
       }
       return response;
     },
-    // The full-window facet scan must not queue ahead of the bounded page read
-    // on the server's shared SQLite connection, including when old rows are shown.
-    enabled: isQueryEnabled && !result.isPending && !result.isPlaceholderData && !result.isFetching,
+    // Runs concurrently with the bounded page read on the backend's WAL read pool.
+    enabled: isQueryEnabled,
+    subscribed: isPollingActive,
     placeholderData: keepPreviousData,
     // Facets scan the window once to count its dimensions. They change
     // only when the window moves - not on every poll - and the cache keeps the
@@ -368,6 +372,7 @@ export const UsageEventsPage: React.FC = () => {
   const refetchEvents = result.refetch;
   const lastRefreshTriggerRef = React.useRef({ queryString, refresh });
   React.useEffect(() => {
+    if (!isPollingActive) return;
     const previous = lastRefreshTriggerRef.current;
     lastRefreshTriggerRef.current = { queryString, refresh };
     if (!isQueryEnabled) return;
@@ -377,7 +382,7 @@ export const UsageEventsPage: React.FC = () => {
     }
     if (previous.refresh === refresh) return;
     void refetchEvents();
-  }, [isQueryEnabled, queryString, refresh, refetchEvents]);
+  }, [isPollingActive, isQueryEnabled, queryString, refresh, refetchEvents]);
 
   // Assigned after the read it describes, so the poll's interval always observes
   // the latest value without naming it in its dependency list.
@@ -845,7 +850,7 @@ export const UsageEventsPage: React.FC = () => {
   if (isExportOpen && !hasOpenedExport) setHasOpenedExport(true);
 
   return (
-    <div ref={pageRef} className="terminal-page usage-events-page request-events-page">
+    <div ref={pageRef} className="terminal-page is-wide usage-events-page request-events-page">
       <RequestCollapsibleHeader collapse={collapse} pageRef={pageRef}>
         <div className="request-header-content">
           <header className="terminal-page-head">

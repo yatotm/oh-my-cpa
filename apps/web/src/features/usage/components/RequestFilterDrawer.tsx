@@ -85,6 +85,7 @@ const REQUEST_FACETS: FacetSpec[] = [
 
 const ROUTING_FACETS: FacetSpec[] = [
   { key: 'auth_index', facet: 'auth_indexes', labelKey: 'events.credential_filter' },
+  { key: 'account_id', facet: 'account_ids', labelKey: 'events.account_id' },
   { key: 'source', facet: 'sources', labelKey: 'events.source' },
   { key: 'executor', facet: 'executors', labelKey: 'events.executor' },
 ];
@@ -577,7 +578,7 @@ export const RequestFilterDrawer: React.FC<RequestFilterDrawerProps> = ({
                   value: 'substituted',
                   label: (
                     <Tooltip title={t('events.served_substituted_hint')}>
-                      <span>{t('events.served_substituted')}</span>
+                      <span className="glyph-label">{t('events.served_substituted')}</span>
                     </Tooltip>
                   ),
                 },
@@ -585,7 +586,7 @@ export const RequestFilterDrawer: React.FC<RequestFilterDrawerProps> = ({
                   value: 'matched',
                   label: (
                     <Tooltip title={t('events.served_matched_hint')}>
-                      <span>{t('events.served_matched')}</span>
+                      <span className="glyph-label">{t('events.served_matched')}</span>
                     </Tooltip>
                   ),
                 },
@@ -632,7 +633,7 @@ export const RequestFilterDrawer: React.FC<RequestFilterDrawerProps> = ({
                   value: 'priced',
                   label: (
                     <Tooltip title={t('events.cost_priced_hint')}>
-                      <span>{t('events.cost_priced')}</span>
+                      <span className="glyph-label">{t('events.cost_priced')}</span>
                     </Tooltip>
                   ),
                 },
@@ -640,7 +641,7 @@ export const RequestFilterDrawer: React.FC<RequestFilterDrawerProps> = ({
                   value: 'unpriced',
                   label: (
                     <Tooltip title={t('events.cost_unpriced_hint')}>
-                      <span>{t('events.cost_unpriced_short')}</span>
+                      <span className="glyph-label">{t('events.cost_unpriced_short')}</span>
                     </Tooltip>
                   ),
                 },

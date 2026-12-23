@@ -62,13 +62,14 @@ import type {
 } from '../../shared/types/providers';
 import type { CodexResetCredit, CodexResetCreditsInfo, QuotaItem, QuotaOverviewResponse, QuotaOverviewSummary } from '../../shared/types/quota';
 import { evaluateQuotaWindows } from '../../shared/types/quotaPolicy';
-import type {
-  RoutingBoard,
-  RoutingMember,
-  RoutingModels,
-  RoutingPlanRequest,
-  RoutingResultStatus,
-  RoutingSettings,
+import {
+  isValidCooldownStatusCode,
+  type RoutingBoard,
+  type RoutingMember,
+  type RoutingModels,
+  type RoutingPlanRequest,
+  type RoutingResultStatus,
+  type RoutingSettings,
 } from '../../shared/types/routing';
 import type {
   BackupAutomation,
@@ -1026,9 +1027,13 @@ function buildProviderFromPayload(
     const resolvedKey = !entry.api_key
       ? (prev?.api_key ?? '')
       : maskKeyText(entry.api_key) || '••••';
+    const resolvedAccountID = entry.account_id !== undefined
+      ? entry.account_id.trim()
+      : (retainedPrev?.account_id ?? '');
     return {
       index: idx,
       api_key: resolvedKey,
+      ...(resolvedAccountID ? { account_id: resolvedAccountID } : {}),
       proxy_url: entry.proxy_url,
       weight: entry.weight ?? 1,
       connection_pool: entry.connection_pool ?? retainedPrev?.connection_pool ?? null,
@@ -1058,6 +1063,15 @@ function buildProviderFromPayload(
   const upstreamName = payload.family === 'openai-compatibility'
     ? (existing?.upstream_name || payload.name)
     : existing?.upstream_name;
+  const providerAccountID = payload.family === 'openai-compatibility'
+    ? (payload.account_id !== undefined ? payload.account_id.trim() : (existing?.account_id ?? ''))
+    : '';
+  const keyAccountIDs = Array.from(new Set(
+    keyEntries
+      .map((entry) => entry.account_id?.trim() || providerAccountID)
+      .filter((value): value is string => Boolean(value)),
+  ));
+  if (keyAccountIDs.length === 0 && providerAccountID) keyAccountIDs.push(providerAccountID);
   return {
     id,
     family: payload.family,
@@ -1065,6 +1079,8 @@ function buildProviderFromPayload(
     upstream_name: upstreamName,
     protocol: existing?.protocol || payload.family || 'OpenAI Compatible',
     base_url: payload.base_url ?? existing?.base_url,
+    ...(providerAccountID ? { account_id: providerAccountID } : {}),
+    ...(keyAccountIDs.length > 0 ? { key_account_ids: keyAccountIDs } : {}),
     website: payload.website !== undefined ? payload.website : existing?.website,
     prefix: payload.prefix ?? existing?.prefix,
     priority: payload.priority ?? existing?.priority ?? 0,
@@ -1163,6 +1179,33 @@ function syncScalarsFromDoc(doc: { getIn(path: string[]): unknown }, current: Co
     }
   }
   return next;
+}
+
+const COOLDOWN_STATUS_CODE_PATH = ['routing', 'cooldown', 'status-code'] as const;
+
+function touchesCooldownStatusCodePath(path: readonly string[]): boolean {
+  if (path.length === 0 || path.length > COOLDOWN_STATUS_CODE_PATH.length) return false;
+  return path.every((segment, index) => segment === COOLDOWN_STATUS_CODE_PATH[index]);
+}
+
+function syncSandboxCooldownStatusFromDoc(
+  state: DemoSandboxState,
+  doc: { getIn: (path: string[]) => unknown },
+): void {
+  const raw = doc.getIn([...COOLDOWN_STATUS_CODE_PATH]);
+  if (raw === undefined || raw === null) {
+    state.routing.settingsOverrides = {
+      ...state.routing.settingsOverrides,
+      cooldown_status_code: 0,
+    };
+    return;
+  }
+  if (typeof raw === 'number' && Number.isInteger(raw)) {
+    state.routing.settingsOverrides = {
+      ...state.routing.settingsOverrides,
+      cooldown_status_code: raw,
+    };
+  }
 }
 
 function maskSandboxGitHubToken(token: string): string {
@@ -1341,7 +1384,12 @@ function pushConfigBackup(
 
 function mergeAuthFiles(baseline: ManagementAuthFilesResponse, state: DemoSandboxState): ManagementAuthFilesResponse {
   const deleted = new Set(state.authFiles.deletedNames);
-  const all = [...baseline.files, ...state.authFiles.created];
+  // CPA's auth-file type is the credential family. Anthropic sign-ins create Claude credentials.
+  const created = state.authFiles.created.map((file) => ({
+    ...file,
+    type: file.provider === 'anthropic' ? 'claude' : file.provider,
+  }));
+  const all = [...baseline.files, ...created];
   const files = all
     .filter((f) => !deleted.has(f.name))
     .map((file) => {
@@ -1400,6 +1448,52 @@ function defaultSafeFieldsFor(file: ManagementAuthFile): ManagementAuthFileSafeF
     using_api: false,
     note: file.note,
     use_siwc: file.use_siwc,
+  };
+}
+
+// Store the same public route that the credential editor receives from the Go API.
+function maskCredentialProxy(raw: string): string {
+  const route = raw.trim();
+  if (!route || /^(direct|none)$/i.test(route)) return route;
+  const mask = '[redacted]';
+  let url: URL;
+  try {
+    url = new URL(route);
+  } catch {
+    return mask;
+  }
+  if (!url.hostname) return mask;
+  if (!url.username && !url.password) return route.split(/[?#]/, 1)[0];
+  url.username = mask;
+  url.password = '';
+  url.search = '';
+  url.hash = '';
+  return url.toString();
+}
+
+async function readDemoAuthFileFields(
+  state: DemoSandboxState,
+  search: URLSearchParams,
+  options: RequestInit,
+  fetchBaseline: FetchBaselineFn,
+): Promise<ManagementAuthFileSafeFields | Response> {
+  const name = search.get('name') ?? '';
+  const res = await fetchBaseline(`/management/auth-files/safe-fields?${search}`, options);
+  let base: ManagementAuthFileSafeFields;
+  if (res.ok) {
+    base = await res.json() as ManagementAuthFileSafeFields;
+  } else {
+    // The public demo omits credential downloads, so its safe fields come from the list.
+    const authFiles = await ensureBaseline<ManagementAuthFilesResponse>('auth-files', '/management/auth-files', fetchBaseline);
+    const file = authFiles && mergeAuthFiles(authFiles, state).files.find((entry) => entry.name === name);
+    if (!file) return res;
+    base = defaultSafeFieldsFor(file);
+  }
+  const siwc = state.authFiles.siwcOverrides[name];
+  return {
+    ...base,
+    ...state.authFiles.safeFieldsOverrides[name],
+    ...(siwc?.use_siwc !== undefined ? { use_siwc: siwc.use_siwc } : {}),
   };
 }
 
@@ -1741,6 +1835,7 @@ function mergeRoutingBoard(
 
   const settings: RoutingSettings = {
     ...baseline.settings,
+    cooldown_status_code: baseline.settings.cooldown_status_code ?? 0,
     ...(state.config.scalars
       ? {
           strategy: state.config.scalars.routing_strategy as RoutingSettings['strategy'],
@@ -2328,28 +2423,8 @@ export async function interceptDemoRequest(
     }
 
     if (pathname === '/management/auth-files/safe-fields') {
-      const name = parsedUrl.searchParams.get('name') ?? '';
-      const authFiles = await ensureBaseline<ManagementAuthFilesResponse>('auth-files', '/management/auth-files', fetchBaseline);
-      const merged = authFiles ? mergeAuthFiles(authFiles, state) : null;
-      const file = merged?.files.find((f) => f.name === name);
-      const res = await fetchBaseline(pathWithQuery, options);
-      if (res.ok) {
-        const base = (await res.json()) as ManagementAuthFileSafeFields;
-        const overlay = state.authFiles.safeFieldsOverrides[name];
-        const siwc = state.authFiles.siwcOverrides[name];
-        return jsonResponse({
-          ...base,
-          ...(overlay ?? {}),
-          ...(siwc?.use_siwc !== undefined ? { use_siwc: siwc.use_siwc } : {}),
-        });
-      }
-      if (file) {
-        return jsonResponse({
-          ...defaultSafeFieldsFor(file),
-          ...(state.authFiles.safeFieldsOverrides[name] ?? {}),
-        });
-      }
-      return res;
+      const fields = await readDemoAuthFileFields(state, parsedUrl.searchParams, options, fetchBaseline);
+      return fields instanceof Response ? fields : jsonResponse(fields);
     }
 
     if (pathname === '/management/auth-files/models') {
@@ -2420,7 +2495,6 @@ export async function interceptDemoRequest(
               state.authFiles.created.push({
                 name,
                 auth_index: `auth-${session.provider}-sbx-${idx}`,
-                type: 'oauth',
                 provider: session.provider,
                 email: `sandbox-${idx}@acme-labs.example`,
                 status: 'ready',
@@ -3476,6 +3550,9 @@ export async function interceptDemoRequest(
     syncSandboxGitHubTokenFromDoc(state, yamlDoc, safeDoc, revision);
     redactSandboxOAuthClientSecrets(yamlDoc, safeDoc);
     syncSandboxServerIdFromDoc(state, yamlDoc, safeDoc);
+    if ((body?.changes ?? []).some((change) => Array.isArray(change.path) && touchesCooldownStatusCodePath(change.path))) {
+      syncSandboxCooldownStatusFromDoc(state, yamlDoc);
+    }
     const nextYaml = yamlDoc.toString();
     const nextSafeYaml = safeDoc.toString();
     state.config.yaml = nextYaml;
@@ -3502,6 +3579,7 @@ export async function interceptDemoRequest(
     syncSandboxGitHubTokenFromDoc(state, doc, null, revision);
     redactSandboxOAuthClientSecrets(doc, null);
     syncSandboxServerIdFromDoc(state, doc, null, true);
+    syncSandboxCooldownStatusFromDoc(state, doc);
     const sanitizedYaml = doc.toString();
     state.config.yaml = sanitizedYaml;
     state.config.safeYaml = sanitizedYaml;
@@ -3592,6 +3670,7 @@ export async function interceptDemoRequest(
     syncSandboxGitHubTokenFromDoc(state, doc, null, revision);
     redactSandboxOAuthClientSecrets(doc, null);
     syncSandboxServerIdFromDoc(state, doc, null, true);
+    syncSandboxCooldownStatusFromDoc(state, doc);
     const sanitizedYaml = doc.toString();
     state.config.yaml = sanitizedYaml;
     state.config.safeYaml = sanitizedYaml;
@@ -3626,15 +3705,50 @@ export async function interceptDemoRequest(
     const body = parseJsonBody<Record<string, unknown>>(options);
     const name = typeof body?.name === 'string' ? body.name : '';
     if (!name) return errorResponse('Missing credential name', 'invalid_request', 400);
-    const prev = state.authFiles.safeFieldsOverrides[name] ?? {};
-    const fields: Record<string, unknown> = { ...prev };
+    const search = new URLSearchParams({ name });
+    if (typeof body?.auth_index === 'string') search.set('auth_index', body.auth_index);
+    const current = await readDemoAuthFileFields(state, search, { method: 'GET' }, fetchBaseline);
+    if (loadState() !== state) return errorResponse('Sandbox was reset during credential update', 'sandbox_reset', 409);
+    if (current instanceof Response) return current;
+    const fields: Record<string, unknown> = { ...state.authFiles.safeFieldsOverrides[name] };
     for (const [k, v] of Object.entries(body ?? {})) {
-      if (k !== 'name' && k !== 'auth_index') fields[k] = v;
+      if (k === 'name' || k === 'auth_index' || k === 'header_names') continue;
+      if (k !== 'headers') {
+        fields[k] = v;
+        continue;
+      }
+      if (v === null) {
+        fields.header_names = [];
+        continue;
+      }
+      if (typeof v !== 'object' || Array.isArray(v)) return errorResponse('Invalid headers', 'invalid_request', 400);
+      const names = new Set(current.header_names);
+      for (const [key, value] of Object.entries(v)) {
+        if (typeof value !== 'string') return errorResponse('Invalid header value', 'invalid_request', 400);
+        if (value.trim()) names.add(key);
+        else names.delete(key);
+      }
+      fields.header_names = [...names].sort();
+    }
+    if (typeof fields.proxy_url === 'string') fields.proxy_url = maskCredentialProxy(fields.proxy_url);
+    if (typeof body?.use_siwc === 'boolean') {
+      state.authFiles.siwcOverrides[name] = {
+        ...state.authFiles.siwcOverrides[name],
+        use_siwc: body.use_siwc,
+      };
     }
     state.authFiles.safeFieldsOverrides[name] = fields as Partial<ManagementAuthFileSafeFields>;
     recordSandboxAudit(state, 'auth_file.fields_update', 'auth_file', name);
     saveState(state);
-    return jsonResponse({ status: 'ok', fields: { name, disable_cooling: false, websockets: false, using_api: false, ...fields } });
+    const effectiveSiwc = state.authFiles.siwcOverrides[name]?.use_siwc;
+    return jsonResponse({
+      status: 'ok',
+      fields: {
+        ...current,
+        ...fields,
+        ...(effectiveSiwc !== undefined ? { use_siwc: effectiveSiwc } : {}),
+      },
+    });
   }
 
   if (pathname === '/management/auth-files/display-name' && method === 'PUT') {
@@ -3732,7 +3846,6 @@ export async function interceptDemoRequest(
           state.authFiles.created.push({
             name: fileName,
             auth_index: `auth-sandbox-${fnvHex(fileName).slice(0, 6)}`,
-            type: 'oauth',
             provider,
             status: 'ready',
             disabled: false,
@@ -3771,7 +3884,6 @@ export async function interceptDemoRequest(
       state.authFiles.created.push({
         name: fileName,
         auth_index: `auth-sandbox-${fnvHex(fileName).slice(0, 6)}`,
-        type: 'oauth',
         provider,
         email: typeof parsed.email === 'string' ? parsed.email : 'sandbox@acme-labs.example',
         status: 'ready',
@@ -3810,7 +3922,6 @@ export async function interceptDemoRequest(
     state.authFiles.created.push({
       name: fileName,
       auth_index: `auth-vertex-${fnvHex(projectId).slice(0, 6)}`,
-      type: 'vertex',
       provider: 'vertex',
       project_id: projectId,
       email,
@@ -3934,7 +4045,6 @@ export async function interceptDemoRequest(
       state.authFiles.created.push({
         name,
         auth_index: `auth-${provider}-sbx-${idx}`,
-        type: 'oauth',
         provider,
         email: `sandbox-${idx}@acme-labs.example`,
         status: 'ready',
@@ -3993,6 +4103,9 @@ export async function interceptDemoRequest(
         siwc_status: 'valid',
         siwc_expires_at: new Date(Date.now() + 14 * 86_400_000).toISOString(),
       };
+      if (state.authFiles.safeFieldsOverrides[session.name]) {
+        delete state.authFiles.safeFieldsOverrides[session.name].use_siwc;
+      }
       recordSandboxAudit(state, 'oauth.siwc_bind_sandbox', 'auth_file', session.name);
       saveState(state);
     }
@@ -4045,10 +4158,27 @@ export async function interceptDemoRequest(
     const preAuthFiles = authRes ? mergeAuthFiles(authRes, state).files : undefined;
     const currentBoard = base ? mergeRoutingBoard(base, state, preProviders, preAuthFiles) : undefined;
     if (plan.settings) {
+      if (
+        plan.settings.cooldown_status_code !== undefined
+        && !isValidCooldownStatusCode(plan.settings.cooldown_status_code)
+      ) {
+        return errorResponse('cooldown_status_code must be 0 or between 400 and 599', 'invalid_parameters', 400);
+      }
       state.routing.settingsOverrides = {
         ...state.routing.settingsOverrides,
         ...(plan.settings as Partial<RoutingSettings>),
       };
+      if (plan.settings.cooldown_status_code !== undefined) {
+        const { scalarsRes, sourceRes } = await ensureConfigState(state, fetchBaseline);
+        const { parseDocument } = await import('yaml');
+        const yamlDoc = parseDocument(sourceRes.yaml);
+        const safeDoc = parseDocument(scalarsRes.safe_yaml || sourceRes.yaml);
+        yamlDoc.setIn([...COOLDOWN_STATUS_CODE_PATH], plan.settings.cooldown_status_code);
+        safeDoc.setIn([...COOLDOWN_STATUS_CODE_PATH], plan.settings.cooldown_status_code);
+        state.config.yaml = yamlDoc.toString();
+        state.config.safeYaml = safeDoc.toString();
+        state.config.revision = nextRevision(state);
+      }
       if (state.config.scalars) {
         if (typeof plan.settings.strategy === 'string') {
           state.config.scalars.routing_strategy = plan.settings.strategy;

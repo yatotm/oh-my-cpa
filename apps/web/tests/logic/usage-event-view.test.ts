@@ -97,6 +97,8 @@ import {
 } from '../../src/features/usage/components/requestColumns.ts';
 import {
   usageEventParams,
+  isUsageFacetsResponse,
+  USAGE_FACET_KEYS,
   USAGE_RANGE_MAX,
   compareCostBounds,
   formatUsageRangeBound,
@@ -492,6 +494,31 @@ test('usage event view', () => {
     displayName: 'ru•••r@acme-prod.iam.gserviceaccount.com',
     kind: 'current_file',
   });
+  const workbuddyFiles = indexCredentialFiles([
+    {
+      name: 'workbuddy-wb42.json',
+      auth_index: 'auth-wb',
+      provider: 'workbuddy',
+      type: 'codebuddy',
+      oauth_provider: 'workbuddy',
+      email: 'wb42',
+    },
+    {
+      name: 'workbuddy-mail.json',
+      auth_index: 'auth-wb-mail',
+      provider: 'workbuddy',
+      type: 'workbuddy',
+      email: 'alice@example.com',
+    },
+  ]);
+  assert.deepEqual(
+    resolveCredential({ ...unbound, auth_index: 'auth-wb', provider: 'workbuddy' } as UsageEvent, workbuddyFiles),
+    { name: 'workbuddy-wb42.json', displayName: 'wb42', kind: 'current_file' },
+  );
+  assert.deepEqual(
+    resolveCredential({ ...unbound, auth_index: 'auth-wb-mail', provider: 'workbuddy' } as UsageEvent, workbuddyFiles),
+    { name: 'workbuddy-mail.json', displayName: 'al•••e@example.com', kind: 'current_file' },
+  );
   assert.deepEqual(resolveCredential({ ...unbound, provider: 'claude' }, files), {
     name: 'auth-1',
     kind: 'index',
@@ -1648,6 +1675,12 @@ test('usage event timing, transport, fast tier, columns, and scales', () => {
   // With the model hidden no data column is elastic, so the trailing chevron track absorbs spare
   // width and the chevron stays anchored to the right edge.
   assert.ok(buildGridTemplateColumns({}, LIST_GRID_CHROME, new Set(['model'])).endsWith('minmax(14px, 1fr)'));
+  // On the large optical tier every track is drawn at the caption step's ratio (13/12), whole
+  // pixels, after the standard-scale clamp; the model stays the remainder.
+  const largeGrid = buildGridTemplateColumns({ provider: 9999 }, LIST_GRID_CHROME, undefined, undefined, 13 / 12);
+  assert.ok(largeGrid.startsWith('22px 117px 82px 520px minmax(173px, 1fr) '), largeGrid);
+  assert.ok(largeGrid.endsWith(' 15px'));
+  assert.equal(buildGridTemplateColumns({}, SHEET_GRID_CHROME, undefined, undefined, 1), sheetGrid);
 
   // computeGridMinWidth: fixed defaults + the model's minimum + the two fixed tracks + 13 gaps + inline padding
   // 108 + 76 + 168 + 160 + 92 + 92 + 92 + 120 + 64 + 60 + 128 + 112 = 1272; selection 20 + chevron 14 = 34;
@@ -2387,4 +2420,35 @@ test('file-backed API-key plugin credentials keep isOAuth false while resolving 
     multiPortalKeys,
   );
   assert.equal(absentResource.accountIdentity, 'new@example.com');
+});
+
+test('account_id query params round-trip cleanly and facets validation requires account_ids', () => {
+  const params = new URLSearchParams('preset=24h&account_id=acct-prod&account_id=acct-staging');
+  const query = readEventQuery(params);
+  assert.deepEqual(query.filters?.account_id, ['acct-prod', 'acct-staging']);
+  const wire = usageEventParams(query);
+  assert.equal(wire.includes('account_id=acct-prod'), true);
+  assert.equal(wire.includes('account_id=acct-staging'), true);
+
+  const completeFacets = Object.fromEntries(USAGE_FACET_KEYS.map((key) => [key, []]));
+  assert.equal(isUsageFacetsResponse({ window: { from: 0, to: 1, bucket_ms: 1 }, facets: completeFacets }), true);
+  const { account_ids: _omitted, ...missingAccountIDs } = completeFacets;
+  assert.equal(isUsageFacetsResponse({ window: { from: 0, to: 1, bucket_ms: 1 }, facets: missingAccountIDs }), false);
+
+  // Supplementary Unicode code points count as 1 character each (matching Go's 256-rune limit),
+  // not 2 UTF-16 code units.
+  const supplementary129 = '😀'.repeat(129); // 258 UTF-16 code units, 129 Unicode code points
+  const supplementary257 = '😀'.repeat(257);
+  assert.deepEqual(rejectedEventParams(new URLSearchParams([['account_id', supplementary129]])), []);
+  assert.deepEqual(rejectedEventParams(new URLSearchParams([['account_id', supplementary257]])), ['account_id']);
+
+  // Regex filters validate only the pattern after the first colon against Go's 256-byte limit,
+  // trimming the complete parameter first (matching readEventQuery) while keeping leading pattern spaces.
+  assert.deepEqual(rejectedEventParams(new URLSearchParams([['regex', `model:${'a'.repeat(256)}`]])), []);
+  assert.deepEqual(rejectedEventParams(new URLSearchParams([['regex', `model:${'a'.repeat(250)}${' '.repeat(7)}`]])), []);
+  assert.deepEqual(rejectedEventParams(new URLSearchParams([['regex', ` model: ${'a'.repeat(255)} `]])), []);
+  assert.deepEqual(rejectedEventParams(new URLSearchParams([['regex', `model:${'a'.repeat(257)}`]])), ['regex']);
+  assert.deepEqual(rejectedEventParams(new URLSearchParams([['regex', `model:${'😀'.repeat(64)}`]])), []);
+  assert.deepEqual(rejectedEventParams(new URLSearchParams([['regex', `model:${'😀'.repeat(100)}`]])), ['regex']);
+  assert.deepEqual(rejectedEventParams(new URLSearchParams([['regex', 'unknown:abc']])), ['regex']);
 });

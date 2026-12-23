@@ -43,6 +43,10 @@ type Task struct {
 	Trigger   Trigger `json:"trigger"`
 	CreatedAt string  `json:"created_at"`
 	UpdatedAt string  `json:"updated_at"`
+	// Version is the monotonically advancing schedule generation stored in
+	// credential_warmup_policies.updated_at_ms, populated on repository reads
+	// to reject stale A -> B -> A retarget writes without changing JSON DTOs.
+	Version int64 `json:"-"`
 }
 
 type TaskInput struct {
@@ -137,11 +141,12 @@ type TimelineEntry struct {
 }
 
 type StateView struct {
-	Tasks    []Task             `json:"tasks"`
-	Runs     []Run              `json:"runs"`
-	Next     map[string]*string `json:"next"`
-	Timeline []TimelineEntry    `json:"timeline"`
-	Catalog  *Catalog           `json:"catalog,omitempty"`
+	Tasks      []Task             `json:"tasks"`
+	Runs       []Run              `json:"runs"`
+	LatestRuns map[string]Run     `json:"latest_runs,omitempty"`
+	Next       map[string]*string `json:"next"`
+	Timeline   []TimelineEntry    `json:"timeline"`
+	Catalog    *Catalog           `json:"catalog,omitempty"`
 }
 
 type RunResponse struct {

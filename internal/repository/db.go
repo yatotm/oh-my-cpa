@@ -119,7 +119,8 @@ func WithBackupConfig(backup BackupConfig) OpenOption {
 // DB wraps SQLite and retains the security services needed by repository
 // boundaries. SQL remains exposed for the existing analytics package API.
 type DB struct {
-	SQL *sql.DB
+	SQL     *sql.DB
+	readSQL *sql.DB
 
 	cipher    *appcrypto.Cipher
 	backup    BackupConfig
@@ -135,56 +136,6 @@ type DB struct {
 	readOnlyOnce sync.Once
 	readOnly     *sql.DB
 	readOnlyErr  error
-
-	// Dedicated WAL read-only pool for usage list/facet queries so long reads
-	// never block writes, logins, or fast list queries on db.SQL.
-	usageReadOnce sync.Once
-	usageReadPool *sql.DB
-}
-
-func formatUsageReadDSN(absolutePath string, tuning SQLiteTuning) string {
-	location := sqliteFileURI(absolutePath)
-	cacheKiB := tuning.CacheSizeMB * 1024
-	if cacheKiB <= 0 {
-		cacheKiB = DefaultSQLiteCacheSizeMB * 1024
-	}
-	if cacheKiB > 64*1024 {
-		cacheKiB = max(DefaultSQLiteCacheSizeMB*1024, cacheKiB/2)
-	}
-	dsn := fmt.Sprintf("%s?mode=ro&_pragma=busy_timeout(5000)&_pragma=query_only(1)&_pragma=cache_size(-%d)", location, cacheKiB)
-	if tuning.MmapSizeMB > 0 {
-		dsn += fmt.Sprintf("&_pragma=mmap_size(%d)", int64(tuning.MmapSizeMB)<<20)
-	}
-	return dsn
-}
-
-// UsageReadSQL returns a dedicated WAL read-only pool for file-backed databases
-// and falls back to db.SQL for in-memory databases.
-func (db *DB) UsageReadSQL() *sql.DB {
-	if db == nil {
-		return nil
-	}
-	if !isFileDatabase(db.path) {
-		return db.SQL
-	}
-	db.usageReadOnce.Do(func() {
-		absolute, err := filepath.Abs(db.path)
-		if err != nil {
-			return
-		}
-		pool, err := sql.Open("sqlite", formatUsageReadDSN(absolute, db.tuning))
-		if err != nil {
-			return
-		}
-		pool.SetMaxOpenConns(4)
-		pool.SetMaxIdleConns(2)
-		pool.SetConnMaxIdleTime(time.Minute)
-		db.usageReadPool = pool
-	})
-	if db.usageReadPool != nil {
-		return db.usageReadPool
-	}
-	return db.SQL
 }
 
 // Cipher returns the application cipher associated with this connection.
@@ -255,21 +206,37 @@ func Open(ctx context.Context, databasePath string, options ...OpenOption) (*DB,
 		database.Close()
 		return nil, err
 	}
+	if readPool, readErr := openConcurrentReadPool(databasePath, tuning); readErr == nil && readPool != nil {
+		wrapped.readSQL = readPool
+	}
 	return wrapped, nil
+}
+
+// ReadSQL returns the concurrent WAL read-only connection pool for file-backed
+// databases, falling back to the primary connection for in-memory databases.
+func (db *DB) ReadSQL() *sql.DB {
+	if db == nil {
+		return nil
+	}
+	if db.readSQL != nil {
+		return db.readSQL
+	}
+	return db.SQL
 }
 
 func (db *DB) Close() error {
 	if db == nil || db.SQL == nil {
 		return nil
 	}
-	var readOnlyErr, usageReadErr error
+	var readSQLErr error
+	if db.readSQL != nil {
+		readSQLErr = db.readSQL.Close()
+	}
+	var readOnlyErr error
 	if db.readOnly != nil {
 		readOnlyErr = db.readOnly.Close()
 	}
-	if db.usageReadPool != nil {
-		usageReadErr = db.usageReadPool.Close()
-	}
-	return errors.Join(db.SQL.Close(), readOnlyErr, usageReadErr)
+	return errors.Join(db.SQL.Close(), readSQLErr, readOnlyErr)
 }
 
 type migrationSpec struct {

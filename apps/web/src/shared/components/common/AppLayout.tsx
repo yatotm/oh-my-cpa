@@ -9,7 +9,15 @@ import {
   MenuUnfoldOutlined,
   RightOutlined,
 } from '../icons';
-import { UNSAFE_LocationContext, UNSAFE_RouteContext, useLocation, useMatches, useNavigate, useOutlet } from 'react-router-dom';
+import {
+  UNSAFE_DataRouterStateContext,
+  UNSAFE_LocationContext,
+  UNSAFE_RouteContext,
+  useLocation,
+  useMatches,
+  useNavigate,
+  useOutlet,
+} from 'react-router-dom';
 import { HeaderNav } from './HeaderNav';
 import { NARROW_VIEWPORT_QUERY } from '../../hooks/useIsNarrowViewport';
 import { useDocumentTitle } from '../../hooks/useDocumentTitle';
@@ -17,18 +25,22 @@ import { DataProgress } from './DataProgress';
 import { RouteSkeleton, SuspenseFallback, type RouteLoadingHandle } from './PageLoading';
 import { CpaUpgradeRequired } from './CpaUpgradeRequired';
 import { CpaManagementDisabled } from './CpaManagementDisabled';
-import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
+import { QueryClientContext, useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
+import { createRouteScopedQueryClient } from '../../utils/progressSources';
 import { api } from '../../api/client';
 import { BrandArtwork } from './BrandArtwork';
 import { AttentionDot, FlaggedMark } from './AttentionDot';
 import { OverlayScrollArea } from './OverlayScrollArea';
 import { useT } from '../../i18n';
+import { CommandLauncher } from '../../../features/command/CommandLauncher';
 import { PricingEditorProvider } from '../../../features/pricing/components/PricingEditorContext';
 import { useToast } from '../feedback';
 import { consoleRouteRegistry, warmRouteIntent } from '../../../routePreload';
 import {
   HOT_ACTIVITY_ROUTES,
+  PINNED_HOT_ROUTES,
   RouteActivityContext,
+  RouteCommittedActiveContext,
   RoutePollingContext,
   reconcileHotRouteSlots,
   useTransitionNavigate,
@@ -73,7 +85,12 @@ import {
  * content area's height instead of growing it.
  */
 const WORKSPACE_ROUTES = new Set(['/playground', '/agent']);
-const MOBILE_HOT_ROUTE_PINNED: ReadonlySet<string> = new Set();
+// Desktop preserves all secret-free console routes so every revisit is an instant DOM flip;
+// mobile preserves Dashboard plus 4 recent workspaces within a bounded memory envelope.
+const DESKTOP_MAX_HOT_SLOTS = HOT_ACTIVITY_ROUTES.size;
+const MOBILE_MAX_HOT_SLOTS = 5;
+const MOBILE_DRAWER_PRELOAD_ROUTES = ['/usage/events', '/oauth-management', '/insights', '/routing'] as const;
+const NAV_HOVER_INTENT_MS = 100;
 
 /** A plugin page is a frame that fills the content area and scrolls inside itself. */
 function isWorkspaceRoute(pathname: string): boolean {
@@ -139,6 +156,7 @@ interface HotRouteContextSnapshot {
 interface HotRouteSlotProps {
   readonly routeKey: string;
   readonly isActive: boolean;
+  readonly isWorkspace: boolean;
   readonly outlet: React.ReactElement;
   readonly routerSnapshot: HotRouteContextSnapshot;
 }
@@ -165,6 +183,14 @@ const HotRoutePollingBoundary = React.memo<HotRoutePollingBoundaryProps>(functio
 }) {
   const [isVisibleActive, setIsVisibleActive] = React.useState(isActive);
   const [isPollingActive, setIsPollingActive] = React.useState(isActive);
+  // Freeze React Router's DataRouterStateContext for inactive slots so hooks like `useBlocker`
+  // (RoutingPage, OAuthManagementPage) and `useMatches` never re-render hidden views on every navigation.
+  const liveDataRouterState = React.useContext(UNSAFE_DataRouterStateContext);
+  const frozenDataRouterStateRef = React.useRef(liveDataRouterState);
+  if (isActive) {
+    frozenDataRouterStateRef.current = liveDataRouterState;
+  }
+  const effectiveDataRouterState = isActive ? liveDataRouterState : frozenDataRouterStateRef.current;
 
   // Actual route visibility transitions right after the paint frame with zero debounce so leaving
   // and rapidly returning always produces a true `false -> true` edge for draft cleanup and
@@ -220,23 +246,27 @@ const HotRoutePollingBoundary = React.memo<HotRoutePollingBoundaryProps>(functio
 
   const body = React.useMemo(
     () => (
-      <UNSAFE_RouteContext.Provider value={routerSnapshot.routeContext}>
-        <UNSAFE_LocationContext.Provider value={routerSnapshot.locationContext}>
-          <React.Suspense fallback={<RouteLoading />}>
-            {outlet}
-          </React.Suspense>
-        </UNSAFE_LocationContext.Provider>
-      </UNSAFE_RouteContext.Provider>
+      <UNSAFE_DataRouterStateContext.Provider value={effectiveDataRouterState}>
+        <UNSAFE_RouteContext.Provider value={routerSnapshot.routeContext}>
+          <UNSAFE_LocationContext.Provider value={routerSnapshot.locationContext}>
+            <React.Suspense fallback={<RouteLoading />}>
+              {outlet}
+            </React.Suspense>
+          </UNSAFE_LocationContext.Provider>
+        </UNSAFE_RouteContext.Provider>
+      </UNSAFE_DataRouterStateContext.Provider>
     ),
-    [outlet, routerSnapshot],
+    [outlet, routerSnapshot, effectiveDataRouterState],
   );
 
   return (
-    <RouteActivityContext.Provider value={isVisibleActive}>
-      <RoutePollingContext.Provider value={isPollingActive}>
-        {body}
-      </RoutePollingContext.Provider>
-    </RouteActivityContext.Provider>
+    <RouteCommittedActiveContext.Provider value={isActive}>
+      <RouteActivityContext.Provider value={isVisibleActive}>
+        <RoutePollingContext.Provider value={isPollingActive}>
+          {body}
+        </RoutePollingContext.Provider>
+      </RouteActivityContext.Provider>
+    </RouteCommittedActiveContext.Provider>
   );
 });
 
@@ -254,21 +284,31 @@ const HotRoutePollingBoundary = React.memo<HotRoutePollingBoundaryProps>(functio
 const HotRouteSlot = React.memo<HotRouteSlotProps>(function HotRouteSlot({
   routeKey,
   isActive,
+  isWorkspace,
   outlet,
   routerSnapshot,
 }) {
+  const parentQueryClient = useQueryClient();
+  // Scope every query observer mounted inside this cached slot to `routeKey` with zero child
+  // re-renders so `DataProgress` immediately ignores parked off-screen routes on route switch.
+  const routeQueryClient = React.useMemo(
+    () => createRouteScopedQueryClient(parentQueryClient, routeKey),
+    [parentQueryClient, routeKey],
+  );
   return (
     <div
       data-hot-route={routeKey}
       aria-hidden={!isActive || undefined}
       inert={!SUPPORTS_CONTENT_VISIBILITY_HIDDEN && !isActive ? true : undefined}
-      className={cn('route-transition', 'route-cached-view', !isActive && 'is-inactive')}
+      className={cn('route-transition', 'route-cached-view', isWorkspace && 'workspace-route', !isActive && 'is-inactive')}
     >
-      <HotRoutePollingBoundary
-        isActive={isActive}
-        outlet={outlet}
-        routerSnapshot={routerSnapshot}
-      />
+      <QueryClientContext.Provider value={routeQueryClient}>
+        <HotRoutePollingBoundary
+          isActive={isActive}
+          outlet={outlet}
+          routerSnapshot={routerSnapshot}
+        />
+      </QueryClientContext.Provider>
     </div>
   );
 });
@@ -541,7 +581,15 @@ export const AppLayout: React.FC = () => {
   const { data: health } = useQuery({
     queryKey: ['health'],
     queryFn: api.getHealth,
-    refetchInterval: 15000,
+    // Poll every 60s when the gateway is healthy and connected, tightening to 15s
+    // automatically whenever CPA is degraded, offline, disabled, or unsupported.
+    refetchInterval: (query) => {
+      const data = query.state.data;
+      if (data?.status === 'ok' && data.cpa_connected && data.cpa_management_api === 'v8') {
+        return 60_000;
+      }
+      return 15_000;
+    },
   });
 
   const logoutMutation = useMutation({
@@ -570,6 +618,7 @@ export const AppLayout: React.FC = () => {
     queryFn: api.getPlugins,
     enabled: isCpaManageable,
     staleTime: 60_000,
+    meta: { silent: true },
   });
   const navGroups = React.useMemo(() => buildNavGroups(collectPluginPages(pluginList?.plugins)), [pluginList]);
   const navEntries = React.useMemo(() => navGroups.flatMap((group) => group.items), [navGroups]);
@@ -599,6 +648,14 @@ export const AppLayout: React.FC = () => {
   // for the target page to load. The rail answers the click at once instead: it marks the entry the
   // hand chose until the transition settles, whether it committed or was overtaken.
   const [intendedKey, setIntendedKey] = React.useState<string | null>(null);
+  const dataRouterState = React.useContext(UNSAFE_DataRouterStateContext);
+  const hasBlockedNavigation = React.useMemo(() => {
+    if (!dataRouterState?.blockers) return false;
+    for (const blocker of dataRouterState.blockers.values()) {
+      if (blocker.state === 'blocked' || blocker.state === 'proceeding') return true;
+    }
+    return false;
+  }, [dataRouterState]);
   const pendingNavRef = React.useRef<{ raf: number | null; timer: number | null } | null>(null);
   const cancelPendingNav = React.useCallback(() => {
     const pending = pendingNavRef.current;
@@ -609,9 +666,13 @@ export const AppLayout: React.FC = () => {
   }, []);
   React.useEffect(() => cancelPendingNav, [cancelPendingNav]);
   React.useEffect(() => {
-    if (!isNavigationPending && !pendingNavRef.current) setIntendedKey(null);
-  }, [isNavigationPending, location.pathname, location.search]);
+    if (!isNavigationPending && !pendingNavRef.current && !hasBlockedNavigation) {
+      setIntendedKey(null);
+    }
+  }, [intendedKey, isNavigationPending, hasBlockedNavigation, location.pathname, location.search]);
   const menuSelectedKey = intendedKey ?? selectedKey;
+
+  const hotSlotKeysRef = React.useRef<ReadonlySet<string>>(new Set());
 
   const navigateToKey = (key: string) => {
     setIsMobileNavOpen(false);
@@ -619,10 +680,33 @@ export const AppLayout: React.FC = () => {
     if (key !== currentAddress || intendedKey !== null) {
       cancelPendingNav();
       const targetPath = key.split('?')[0] || key;
+      const targetViewKey = routeViewKey(targetPath);
+      // A link to one record of a page marks that page's entry, which has no such address of its own.
+      const railKey = navEntries.some((entry) => entry.key === key) ? key : targetPath;
+      const isHotMounted = hotSlotKeysRef.current.has(targetViewKey);
+      const isChunkReady = isHotMounted || consoleRouteRegistry.isChunkLoaded(targetPath);
+      if (key === currentAddress) {
+        setIntendedKey(null);
+        return;
+      }
+      if (isHotMounted) {
+        // Already mounted in a cached HotRouteSlot: skip chunk/data prewarming and
+        // commit through `navigateTo` so `isNavigationPending` holds `intendedKey`
+        // until React Router commits either the destination or a departure blocker.
+        setIntendedKey(railKey);
+        navigateTo(key);
+        return;
+      }
       warmRouteIntent(targetPath, { queryClient, pathname: targetPath, timeZone });
-      setIntendedKey(key === currentAddress ? null : key);
+      if (isChunkReady) {
+        // Preloaded route chunk commits immediately with zero artificial frame delay.
+        setIntendedKey(railKey);
+        navigateTo(key);
+        return;
+      }
+      setIntendedKey(railKey);
       // Let the rail's urgent click frame paint and hand `.app-menu-highlight`'s transform/opacity
-      // transition to the GPU compositor before React starts mounting a heavy destination route.
+      // transition to the GPU compositor before React starts downloading a cold destination chunk.
       const pending: { raf: number | null; timer: number | null } = { raf: null, timer: null };
       pendingNavRef.current = pending;
       pending.raf = window.requestAnimationFrame(() => {
@@ -638,6 +722,16 @@ export const AppLayout: React.FC = () => {
   };
 
   const goToDashboard = () => navigateToKey('/dashboard');
+
+  // The palette's commands are rebuilt only when what they lead to changes, not on every render.
+  const latestActions = React.useRef({ navigateToKey, setIsCollapsed, isCollapsed });
+  latestActions.current = { navigateToKey, setIsCollapsed, isCollapsed };
+  const runNavigate = React.useCallback((path: string) => latestActions.current.navigateToKey(path), []);
+  const runToggleSidebar = React.useCallback(() => latestActions.current.setIsCollapsed(!latestActions.current.isCollapsed), []);
+  const refreshAll = React.useCallback(() => {
+    void queryClient.invalidateQueries();
+    toast.success(t('common.refresh'));
+  }, [queryClient, t, toast]);
 
   // Which groups are folded is the operator's, per account. Arriving on a page in a folded group -
   // by a link, the address bar or the collapsed rail's flyout - opens that group once so the rail
@@ -659,14 +753,67 @@ export const AppLayout: React.FC = () => {
   }, [foldPreference.loaded, selectedKey, visibleNavGroups, foldedGroups, setFoldedGroups]);
 
   React.useEffect(() => {
-    if (isMobile) return undefined;
-    return consoleRouteRegistry.scheduleIdlePrewarm(location.pathname);
-  }, [isMobile, location.pathname]);
+    consoleRouteRegistry.markChunkLoaded(location.pathname);
+  }, [location.pathname]);
 
-  const preloadMenuTarget = (event: React.SyntheticEvent) => {
+  React.useEffect(() => {
+    if (isMobile) return undefined;
+    return consoleRouteRegistry.scheduleIdlePrewarm(location.pathname, { queryClient, timeZone });
+  }, [isMobile, location.pathname, queryClient, timeZone]);
+
+  // On mobile, opening the navigation sheet signals imminent route choice; warm top route chunks
+  // opportunistically unless the user is on Save-Data or 2G.
+  React.useEffect(() => {
+    if (!isMobile || !isMobileNavOpen) return;
+    const nav = typeof navigator !== 'undefined'
+      ? (navigator as Navigator & { connection?: { saveData?: boolean; effectiveType?: string } })
+      : undefined;
+    if (nav?.connection?.saveData) return;
+    if (nav?.connection?.effectiveType === '2g' || nav?.connection?.effectiveType === 'slow-2g') return;
+    for (const route of MOBILE_DRAWER_PRELOAD_ROUTES) {
+      if (route !== location.pathname) void consoleRouteRegistry.preloadChunk(route);
+    }
+  }, [isMobile, isMobileNavOpen, location.pathname]);
+
+  const hoverPreloadTimerRef = React.useRef<number | null>(null);
+  const hoverPreloadPathRef = React.useRef<string | null>(null);
+  const cancelHoverPreload = React.useCallback(() => {
+    if (hoverPreloadTimerRef.current !== null) {
+      window.clearTimeout(hoverPreloadTimerRef.current);
+      hoverPreloadTimerRef.current = null;
+    }
+    hoverPreloadPathRef.current = null;
+  }, []);
+  React.useEffect(() => cancelHoverPreload, [cancelHoverPreload]);
+
+  const warmMenuPath = React.useCallback((path: string) => {
+    if (path === location.pathname) return;
+    warmRouteIntent(path, { queryClient, pathname: path, timeZone, isSpeculative: true });
+  }, [location.pathname, queryClient, timeZone]);
+
+  const preloadMenuTargetImmediate = (event: React.SyntheticEvent) => {
+    cancelHoverPreload();
     const target = event.target;
     const path = target instanceof Element ? target.closest('[data-route-path]')?.getAttribute('data-route-path') : null;
-    if (path) warmRouteIntent(path, { queryClient, pathname: path, timeZone });
+    if (path) warmMenuPath(path);
+  };
+
+  const preloadMenuTargetOnHover = (event: React.MouseEvent) => {
+    const target = event.target;
+    const path = target instanceof Element ? target.closest('[data-route-path]')?.getAttribute('data-route-path') : null;
+    if (!path || path === location.pathname) {
+      cancelHoverPreload();
+      return;
+    }
+    if (hoverPreloadPathRef.current === path && hoverPreloadTimerRef.current !== null) return;
+    cancelHoverPreload();
+    hoverPreloadPathRef.current = path;
+    hoverPreloadTimerRef.current = window.setTimeout(() => {
+      hoverPreloadTimerRef.current = null;
+      const targetPath = hoverPreloadPathRef.current;
+      hoverPreloadPathRef.current = null;
+      if (targetPath) warmMenuPath(targetPath);
+    }, NAV_HOVER_INTENT_MS);
   };
 
   const selectedGroupKey = visibleNavGroups.find((group) => group.items.some((entry) => entry.key === menuSelectedKey))?.key ?? null;
@@ -773,15 +920,17 @@ export const AppLayout: React.FC = () => {
   };
 
   const navTargets = {
-    onMouseOver: preloadMenuTarget,
-    onFocus: preloadMenuTarget,
-    onTouchStart: preloadMenuTarget,
+    onMouseOver: preloadMenuTargetOnHover,
+    onMouseLeave: cancelHoverPreload,
+    onPointerDown: preloadMenuTargetImmediate,
+    onFocus: preloadMenuTargetImmediate,
+    onTouchStart: preloadMenuTargetImmediate,
   };
 
   const menu = (
     <nav aria-label={t('header.nav_sheet')} className="app-menu-nav" {...navTargets}>
       <OverlayScrollArea className="app-sider-scroll" viewportClassName="app-sider-viewport">
-        <NavSelectionHighlight selectedKey={highlightKey} groupKey={selectedGroupKey} layoutKey={navLayoutKey}>
+        <NavSelectionHighlight selectedKey={highlightKey} layoutKey={navLayoutKey}>
           <div className="app-menu">
             {isCollapsedRail ? (
               <CollapsedNavGroups
@@ -841,15 +990,16 @@ export const AppLayout: React.FC = () => {
         isActiveHotRoute
           ? { key: activeRouteKey, outlet, locationContext: { locationContext, routeContext } }
           : null,
-        // Desktop keeps every hot observability route mounted so tab switches stay instant.
-        // Mobile keeps only the single active hot route and drops it when leaving so hidden
-        // Recharts/SVG subtrees do not inflate memory and trigger OS background tab eviction.
+        // Desktop preserves all visited secret-free routes in a bounded LRU pool with
+        // Dashboard pinned; mobile preserves 5 slots so Dashboard and frequent tabs switch
+        // instantaneously without inflating WebContent memory.
         isMobile
-          ? { maxSlots: 1, pinnedKeys: MOBILE_HOT_ROUTE_PINNED, dropWhenInactive: true }
-          : { maxSlots: HOT_ACTIVITY_ROUTES.size },
+          ? { maxSlots: MOBILE_MAX_HOT_SLOTS, pinnedKeys: PINNED_HOT_ROUTES, dropWhenInactive: false }
+          : { maxSlots: DESKTOP_MAX_HOT_SLOTS, pinnedKeys: PINNED_HOT_ROUTES },
       );
 
-  React.useLayoutEffect(() => {
+  React.useEffect(() => {
+    hotSlotKeysRef.current = new Set(effectiveHotSlots.map((slot) => slot.key));
     if (effectiveHotSlots !== hotSlots) {
       if (effectiveHotSlots.length === 0 && hotSlots.length === 0) return;
       setHotSlots(effectiveHotSlots);
@@ -896,34 +1046,45 @@ export const AppLayout: React.FC = () => {
       )}
       <div className="app-body">
         <header className="app-header">
-          <div className="app-header-left">
-            {isMobile ? (
-              <Button variant="ghost" icon={<MenuUnfoldOutlined />} onClick={() => setIsMobileNavOpen(true)} aria-label={t('header.open_nav')} />
-            ) : (
-              <Tooltip title={isCollapsed ? t('header.expand_sidebar') : t('header.collapse_sidebar')}>
-                <Button variant="ghost" icon={isCollapsed ? <MenuUnfoldOutlined /> : <MenuFoldOutlined />} onClick={() => setIsCollapsed(!isCollapsed)} disabled={!sidebarPreference.loaded} aria-label={t(isCollapsed ? 'header.expand_sidebar' : 'header.collapse_sidebar')} />
-              </Tooltip>
-            )}
-            <nav aria-label="Breadcrumb" className="app-breadcrumb">
-              <ol className="app-breadcrumb-list">
-                {currentGroup && (
-                  <>
-                    <li className="app-breadcrumb-group">{t(currentGroup.labelKey)}</li>
-                    <li className="app-breadcrumb-sep" aria-hidden="true"><RightOutlined /></li>
-                  </>
-                )}
-                <li className="app-breadcrumb-item" aria-current="page">
-                  <span className="app-breadcrumb-current" data-tip={currentLabel} data-tip-overflow="">{currentLabel}</span>
-                </li>
-              </ol>
-            </nav>
+          <div className="app-header-frame">
+            <div className="app-header-left">
+              {isMobile ? (
+                <Button variant="ghost" icon={<MenuUnfoldOutlined />} onClick={() => setIsMobileNavOpen(true)} aria-label={t('header.open_nav')} />
+              ) : (
+                <Tooltip title={isCollapsed ? t('header.expand_sidebar') : t('header.collapse_sidebar')}>
+                  <Button variant="ghost" icon={isCollapsed ? <MenuUnfoldOutlined /> : <MenuFoldOutlined />} onClick={() => setIsCollapsed(!isCollapsed)} disabled={!sidebarPreference.loaded} aria-label={t(isCollapsed ? 'header.expand_sidebar' : 'header.collapse_sidebar')} />
+                </Tooltip>
+              )}
+              <nav aria-label="Breadcrumb" className="app-breadcrumb">
+                <ol className="app-breadcrumb-list">
+                  {currentGroup && (
+                    <>
+                      <li className="app-breadcrumb-group">{t(currentGroup.labelKey)}</li>
+                      <li className="app-breadcrumb-sep" aria-hidden="true"><RightOutlined /></li>
+                    </>
+                  )}
+                  <li className="app-breadcrumb-item" aria-current="page">
+                    <span className="app-breadcrumb-current" data-tip={currentLabel} data-tip-overflow="">{currentLabel}</span>
+                  </li>
+                </ol>
+              </nav>
+            </div>
+            <HeaderNav
+              launcher={(
+                <CommandLauncher
+                  navGroups={navGroups}
+                  isGatewayReady={isCpaManageable}
+                  onNavigate={runNavigate}
+                  onRefresh={refreshAll}
+                  onToggleSidebar={isMobile ? undefined : runToggleSidebar}
+                />
+              )}
+              isDiscovering={false}
+              onDiscover={refreshAll}
+              onLogout={() => logoutMutation.mutate()}
+              isLoggingOut={logoutMutation.isPending}
+            />
           </div>
-          <HeaderNav
-            isDiscovering={false}
-            onDiscover={() => { void queryClient.invalidateQueries(); toast.success(t('common.refresh')); }}
-            onLogout={() => logoutMutation.mutate()}
-            isLoggingOut={logoutMutation.isPending}
-          />
         </header>
         <main
           className={cn('app-content', isWorkspaceView && 'is-workspace')}
@@ -949,7 +1110,7 @@ export const AppLayout: React.FC = () => {
           }}
         >
           {/* App-wide in-flight indicator, so no page needs its own spinner swap. */}
-          <DataProgress />
+          <DataProgress activeRouteKey={activeRouteKey} />
           {isCpaUnsupported ? (
             <RouteView key={activeRouteKey} isWorkspace={isWorkspaceView}>
               <CpaUpgradeRequired />
@@ -965,6 +1126,7 @@ export const AppLayout: React.FC = () => {
                   key={slot.key}
                   routeKey={slot.key}
                   isActive={isActiveHotRoute && slot.key === activeRouteKey}
+                  isWorkspace={isWorkspaceRoute(slot.key)}
                   outlet={slot.outlet}
                   routerSnapshot={slot.locationContext}
                 />

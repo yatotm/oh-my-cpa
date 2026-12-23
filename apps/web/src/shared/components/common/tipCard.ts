@@ -1,3 +1,6 @@
+import type { Shortcut } from '../../keyboard/shortcuts';
+import type { BrandMark } from '../../types/brandMark';
+
 /**
  * A tooltip that says more than one thing, as data: a heading, label/value rows and quiet notes.
  *
@@ -7,7 +10,7 @@
  * one layout every tooltip with more than one fact uses. The attribute itself keeps a plain reading
  * of the card: it is what decides that the element has a hint at all.
  */
-export type TipTone = 'up' | 'down' | 'warn' | 'danger' | 'muted';
+export type TipTone = 'up' | 'down' | 'success' | 'warn' | 'danger' | 'muted';
 
 export interface TipRow {
   label?: string;
@@ -16,9 +19,15 @@ export interface TipRow {
   tone?: TipTone;
   /** The swatch of the mark this row reads, a CSS colour: a bar segment or a chart series. */
   color?: string;
+  /** Who the row is about: a connection's or a maker's mark ahead of its name. */
+  mark?: BrandMark;
+  /** Reasoning efforts, drawn as their own tags in place of `value`, which stays their plain reading. */
+  efforts?: readonly string[];
+  /** The shortcut that does what the label names, drawn as key caps in place of `value`. */
+  keys?: Shortcut;
   /** The row's part of the whole, beside its value. */
   share?: string;
-  /** A count or a measure rather than a name: drawn with tabular numerals, on one line. */
+  /** A compact single-line reading (count, measure, timestamp or status): drawn with tabular numerals, on one line. */
   isFigure?: boolean;
   /** A machine identifier or code token (e.g. a model id): drawn in the mono role. */
   isMono?: boolean;

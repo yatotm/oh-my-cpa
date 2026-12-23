@@ -4,10 +4,11 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { parseDocument } from 'yaml';
 import { notifyManager, type QueryClient } from '@tanstack/react-query';
 import { useConfigDraft } from '../src/features/config/components/useConfigDraft';
-import { renderGroupPanel } from '../src/features/config/components/configSectionRenderers';
+import { ConfigGroupPanel } from '../src/features/config/components/ConfigGroupPanel';
 import { ConfigDirtyBar } from '../src/features/config/components/ConfigDirtyBar';
+import { ConfigSaveDialog } from '../src/features/config/components/ConfigSaveDialog';
 import { ALL_CONFIG_FIELDS, CONFIG_GROUPS } from '../src/shared/types/configSchema';
-import { I18nProvider, useT } from '../src/shared/i18n';
+import { I18nProvider } from '../src/shared/i18n';
 import { PayloadRulesEditor, type PayloadRulesEditorProps } from '../src/features/config/components/PayloadRulesEditor';
 import { readPayloadCategory } from '../src/features/config/components/payloadRules';
 import { api } from '../src/shared/api/client';
@@ -237,7 +238,7 @@ describe('payload rule disclosures', () => {
       const alertsText = screen.getAllByRole('alert').map((el) => el.textContent).join('\n');
       expect(alertsText).toContain('greater than or equal to 1');
       expect(alertsText).toContain('Payload has 1 issues to fix');
-      expect(screen.queryByRole('alertdialog')).toBeNull();
+      expect(screen.queryByRole('dialog')).toBeNull();
       expect(patchSpy).not.toHaveBeenCalled();
 
       // Clean up `bad` chip, then type `2` and press Ctrl+S before Enter or blur.
@@ -247,8 +248,9 @@ describe('payload rule disclosures', () => {
       fireEvent.change(posInput, { target: { value: '2' } });
       fireEvent.keyDown(posInput, { key: 's', ctrlKey: true });
 
-      const confirmDialog = await screen.findByRole('alertdialog');
-      const confirmBtn = Array.from(confirmDialog.querySelectorAll('button')).pop()!;
+      const confirmDialog = await screen.findByRole('dialog');
+      expect(confirmDialog.querySelector('ins code')?.textContent).toContain('- 2');
+      const confirmBtn = within(confirmDialog).getByRole('button', { name: 'Save' });
       await act(async () => {
         fireEvent.click(confirmBtn);
       });
@@ -314,17 +316,16 @@ requests:
     const portUpdateRef: React.MutableRefObject<((port: number) => void) | null> = { current: null };
     function RefreshablePayloadDraft() {
       const draft = useConfigDraft();
-      const t = useT();
       const group = CONFIG_GROUPS.find((g) => g.variant === 'payload-builder')!;
       const portField = ALL_CONFIG_FIELDS.find((f) => f.id === 'port')!;
-      saveRef.current = draft.saveConfig;
+      saveRef.current = async () => draft.prepareSave()?.confirm();
       portUpdateRef.current = (port) => draft.updateFieldInDoc(portField, port);
       return (
         <>
-          {renderGroupPanel({ ...draft, doc: draft.docRef.current, configuredKeyCount: 0, navigate: () => {}, searchMatchedGroups: [], t }, group)}
+          <ConfigGroupPanel group={group} draft={draft} onManageApiKeys={() => undefined} />
           <output data-testid="payload-draft">{draft.rawYaml}</output>
           <button type="button" data-testid="payload-discard" onClick={draft.handleDiscardChanges}>discard</button>
-          <ConfigDirtyBar isDirty={draft.isDirty} isSaving={false} onSave={draft.saveConfig} onDiscard={draft.handleDiscardChanges} />
+          <ConfigDirtyBar isDirty={draft.isDirty} isSaving={false} onSave={draft.requestSaveConfirmation} onDiscard={draft.handleDiscardChanges} />
         </>
       );
     }
@@ -439,14 +440,13 @@ requests:
     const saveRef: React.MutableRefObject<(() => Promise<unknown>) | null> = { current: null };
     function UnresolvedDraftHost() {
       const draft = useConfigDraft();
-      const t = useT();
       const group = CONFIG_GROUPS.find((g) => g.variant === 'payload-builder')!;
-      saveRef.current = draft.saveConfig;
+      saveRef.current = async () => draft.prepareSave()?.confirm();
       return (
         <>
-          {renderGroupPanel({ ...draft, doc: draft.docRef.current, configuredKeyCount: 0, navigate: () => {}, searchMatchedGroups: [], t }, group)}
+          <ConfigGroupPanel group={group} draft={draft} onManageApiKeys={() => undefined} />
           <output data-testid="payload-draft">{draft.rawYaml}</output>
-          <ConfigDirtyBar isDirty={draft.isDirty} isSaving={false} onSave={draft.saveConfig} onDiscard={draft.handleDiscardChanges} />
+          <ConfigDirtyBar isDirty={draft.isDirty} isSaving={false} onSave={draft.requestSaveConfirmation} onDiscard={draft.handleDiscardChanges} />
         </>
       );
     }
@@ -515,7 +515,6 @@ requests:
     client.setQueryData(['management-config'], { scalars: {}, revision: 'fixture-r1', safe_yaml: initialRoleYaml });
     function HandoffHost() {
       const draft = useConfigDraft();
-      const t = useT();
       const group = CONFIG_GROUPS.find((g) => g.variant === 'payload-builder')!;
       const firedAtHandoffRef = React.useRef(false);
       // Fires after render with the refreshed doc, before child useEffect reconciles replaceRulesRef.
@@ -527,14 +526,14 @@ requests:
       }, [draft.rawYaml]);
       return (
         <>
-          {renderGroupPanel({ ...draft, doc: draft.docRef.current, configuredKeyCount: 0, navigate: () => {}, searchMatchedGroups: [], t }, group)}
+          <ConfigGroupPanel group={group} draft={draft} onManageApiKeys={() => undefined} />
           <output data-testid="payload-draft">{draft.rawYaml}</output>
+          <ConfigSaveDialog review={draft.saveReview} onCancel={draft.cancelSaveReview} />
           <ConfigDirtyBar
             isDirty={draft.isDirty}
             isSaving={draft.saveMutation.isPending}
             payloadIssuesCount={draft.blockingPayloadIssuesCount}
-            confirmDescription={draft.saveConfirmDescription}
-            onSave={draft.saveConfig}
+            onSave={draft.requestSaveConfirmation}
             onDiscard={draft.handleDiscardChanges}
           />
         </>
@@ -682,8 +681,8 @@ requests:
       expect(saveBtn.disabled).toBe(false);
       fireEvent.click(saveBtn);
       const confirmDialog = await screen.findByRole('dialog');
-      expect(confirmDialog.textContent).toContain('invalid Go RE2 entries that CPA will skip');
-      const confirmBtn = Array.from(confirmDialog.querySelectorAll('button')).pop()!;
+      expect(confirmDialog.textContent).toContain('CPA will skip 1 invalid Go RE2 pattern');
+      const confirmBtn = within(confirmDialog).getByRole('button', { name: 'Save' });
       await act(async () => {
         fireEvent.click(confirmBtn);
       });
@@ -917,16 +916,12 @@ requests:
 
     function UnrelatedSaveHost() {
       const draft = useConfigDraft();
-      const t = useT();
       const payloadGroup = CONFIG_GROUPS.find((g) => g.variant === 'payload-builder')!;
       const portField = ALL_CONFIG_FIELDS.find((f) => f.id === 'port')!;
       return (
         <>
           {draft.activeSection === 'payload' ? (
-            renderGroupPanel(
-              { ...draft, doc: draft.docRef.current, configuredKeyCount: 0, navigate: () => {}, searchMatchedGroups: [], t },
-              payloadGroup,
-            )
+            <ConfigGroupPanel group={payloadGroup} draft={draft} onManageApiKeys={() => undefined} />
           ) : (
             <button
               type="button"
@@ -939,12 +934,12 @@ requests:
           <button type="button" data-testid="go-payload" onClick={() => draft.setActiveSection('payload')}>payload</button>
           <button type="button" data-testid="go-conn" onClick={() => draft.setActiveSection('connectivity')}>conn</button>
           <output data-testid="payload-draft">{draft.rawYaml}</output>
+          <ConfigSaveDialog review={draft.saveReview} onCancel={draft.cancelSaveReview} />
           <ConfigDirtyBar
             isDirty={draft.isDirty}
             isSaving={draft.saveMutation.isPending}
             payloadIssuesCount={draft.blockingPayloadIssuesCount}
-            confirmDescription={draft.saveConfirmDescription}
-            onSave={draft.saveConfig}
+            onSave={draft.requestSaveConfirmation}
             onDiscard={draft.handleDiscardChanges}
           />
         </>
@@ -965,8 +960,8 @@ requests:
       const saveBtn = screen.getByRole<HTMLButtonElement>('button', { name: 'Save changes' });
       fireEvent.click(saveBtn);
       const confirmDialog = await screen.findByRole('dialog');
-      expect(confirmDialog.textContent).not.toContain('invalid Go RE2 entries');
-      const confirmBtn = within(confirmDialog).getByRole('button', { name: 'Confirm' });
+      expect(confirmDialog.textContent).not.toContain('invalid Go RE2');
+      const confirmBtn = within(confirmDialog).getByRole('button', { name: 'Save' });
       await act(async () => {
         fireEvent.click(confirmBtn);
       });
@@ -979,8 +974,8 @@ requests:
       fireEvent.change(screen.getByTestId('payload-replace-pattern-0-0'), { target: { value: 'foo(?=bar)' } });
       fireEvent.click(screen.getByTestId('go-conn'));
       fireEvent.keyDown(window, { key: 's', ctrlKey: true });
-      const ctrlSConfirmDialog = await screen.findByRole('alertdialog');
-      expect(ctrlSConfirmDialog.textContent).toContain('invalid Go RE2 entries that CPA will skip');
+      const ctrlSConfirmDialog = await screen.findByRole('dialog');
+      expect(ctrlSConfirmDialog.textContent).toContain('CPA will skip 1 invalid Go RE2 pattern');
       fireEvent.click(within(ctrlSConfirmDialog).getByRole('button', { name: 'Cancel' }));
 
       // Switch to Paths, navigate to Connectivity and back, then switch back to Role: inactive role target survives unmount.
@@ -1051,19 +1046,15 @@ requests:
 
     function UnmountedSaveHost() {
       const draft = useConfigDraft();
-      const t = useT();
       const group = CONFIG_GROUPS.find((g) => g.variant === 'payload-builder')!;
       const portField = ALL_CONFIG_FIELDS.find((f) => f.id === 'port')!;
-      saveRef.current = draft.saveConfig;
+      saveRef.current = async () => draft.prepareSave()?.confirm();
       portUpdateRef.current = (port) => draft.updateFieldInDoc(portField, port);
       issueKeysRef.current = draft.payloadIssues.map((i) => i.messageKey);
       return (
         <>
           {draft.activeSection === 'payload' ? (
-            renderGroupPanel(
-              { ...draft, doc: draft.docRef.current, configuredKeyCount: 0, navigate: () => {}, searchMatchedGroups: [], t },
-              group,
-            )
+            <ConfigGroupPanel group={group} draft={draft} onManageApiKeys={() => undefined} />
           ) : (
             <div data-testid="connectivity-view" />
           )}
@@ -1171,23 +1162,22 @@ requests:
       safe_yaml: refreshedYaml.replace('8318', '8320'),
     });
 
-    const saveRef: React.MutableRefObject<(() => Promise<unknown>) | null> = { current: null };
-    const switchRef: React.MutableRefObject<((m: 'visual' | 'source') => Promise<void>) | null> = { current: null };
+    const switchRef: React.MutableRefObject<((m: 'visual' | 'source') => Promise<unknown>) | null> = { current: null };
     const setRawRef: React.MutableRefObject<((y: string) => void) | null> = { current: null };
 
     function SourceSwitchHost() {
       const draft = useConfigDraft();
-      const t = useT();
       const group = CONFIG_GROUPS.find((g) => g.variant === 'payload-builder')!;
-      saveRef.current = draft.saveConfig;
       switchRef.current = draft.handleViewModeChange;
       setRawRef.current = draft.setRawYaml;
       return (
         <>
           {draft.viewMode === 'visual' ? (
-            renderGroupPanel({ ...draft, doc: draft.docRef.current, configuredKeyCount: 0, navigate: () => {}, searchMatchedGroups: [], t }, group)
+            <ConfigGroupPanel group={group} draft={draft} onManageApiKeys={() => undefined} />
           ) : (
-            <div data-testid="source-mode-view" />
+            <div data-testid="source-mode-view">
+              <ConfigSaveDialog review={draft.saveReview} onCancel={draft.cancelSaveReview} />
+            </div>
           )}
           <output data-testid="payload-draft">{draft.rawYaml}</output>
           <output data-testid="payload-issue-count">{String(draft.payloadIssues.length)}</output>
@@ -1210,7 +1200,7 @@ requests:
       await screen.findByTestId('payload-replace-unresolved-notice');
       await waitFor(() => expect(Number(screen.getByTestId('payload-issue-count').textContent)).toBeGreaterThan(0));
 
-      let switchPromise: Promise<void> = Promise.resolve();
+      let switchPromise: Promise<unknown> = Promise.resolve();
       act(() => {
         switchPromise = switchRef.current?.('source') ?? Promise.resolve();
       });
@@ -1227,10 +1217,22 @@ requests:
       act(() => {
         setRawRef.current?.(refreshedYaml.replace('8318', '8320'));
       });
-      await act(async () => {
-        await saveRef.current?.();
-      });
-      expect(updateSourceSpy).toHaveBeenCalledTimes(1);
+
+      // A shortcut in the discard prompt must not open a second dialog for the draft.
+      act(() => { void switchRef.current?.('visual'); });
+      const discard = await screen.findByRole('alertdialog');
+      const cancel = within(discard).getByRole('button', { name: 'Cancel' });
+      fireEvent.keyDown(cancel, { key: 's', ctrlKey: true });
+      expect(screen.queryByRole('dialog')).toBeNull();
+      fireEvent.click(cancel);
+
+      fireEvent.keyDown(window, { key: 's', ctrlKey: true });
+      const review = await screen.findByRole('dialog');
+      expect(review.querySelector('del code')?.textContent).toContain('port: 8318');
+      expect(review.querySelector('ins code')?.textContent).toContain('port: 8320');
+      expect(updateSourceSpy).not.toHaveBeenCalled();
+      fireEvent.click(within(review).getByRole('button', { name: 'Save' }));
+      await waitFor(() => expect(updateSourceSpy).toHaveBeenCalledExactlyOnceWith(refreshedYaml.replace('8318', '8320'), 'fixture-r2'));
     } finally {
       getSourceSpy.mockRestore();
       updateSourceSpy.mockRestore();
@@ -1283,12 +1285,12 @@ requests:
     });
 
     const saveRef: React.MutableRefObject<(() => Promise<unknown>) | null> = { current: null };
-    const switchRef: React.MutableRefObject<((m: 'visual' | 'source') => Promise<void>) | null> = { current: null };
+    const switchRef: React.MutableRefObject<((m: 'visual' | 'source') => Promise<unknown>) | null> = { current: null };
     const setRawRef: React.MutableRefObject<((y: string) => void) | null> = { current: null };
 
     function SourceInFlightHost() {
       const draft = useConfigDraft();
-      saveRef.current = draft.saveConfig;
+      saveRef.current = async () => draft.prepareSave()?.confirm();
       switchRef.current = draft.handleViewModeChange;
       setRawRef.current = draft.setRawYaml;
       return (
@@ -1385,11 +1387,10 @@ requests:
 
     function CleanComposeHost() {
       const draft = useConfigDraft();
-      const t = useT();
       const group = CONFIG_GROUPS.find((g) => g.variant === 'payload-builder')!;
       return (
         <>
-          {renderGroupPanel({ ...draft, doc: draft.docRef.current, configuredKeyCount: 0, navigate: () => {}, searchMatchedGroups: [], t }, group)}
+          <ConfigGroupPanel group={group} draft={draft} onManageApiKeys={() => undefined} />
           <output data-testid="payload-draft">{draft.rawYaml}</output>
         </>
       );
@@ -1488,16 +1489,12 @@ requests:
 `;
     function TransitionHost() {
       const draft = useConfigDraft();
-      const t = useT();
       const group = CONFIG_GROUPS.find((g) => g.variant === 'payload-builder')!;
       const showPayload = draft.searchQuery ? false : draft.activeSection === 'payload';
       return (
         <>
           {showPayload ? (
-            renderGroupPanel(
-              { ...draft, doc: draft.docRef.current, configuredKeyCount: 0, navigate: () => {}, searchMatchedGroups: [], t },
-              group,
-            )
+            <ConfigGroupPanel group={group} draft={draft} onManageApiKeys={() => undefined} />
           ) : (
             <div data-testid="other-view" />
           )}
@@ -1592,13 +1589,12 @@ requests:
     const portUpdateRef: React.MutableRefObject<((port: number) => void) | null> = { current: null };
     function ModalRebaseDraft() {
       const draft = useConfigDraft();
-      const t = useT();
       const group = CONFIG_GROUPS.find((g) => g.variant === 'payload-builder')!;
       const portField = ALL_CONFIG_FIELDS.find((f) => f.id === 'port')!;
       portUpdateRef.current = (port) => draft.updateFieldInDoc(portField, port);
       return (
         <>
-          {renderGroupPanel({ ...draft, doc: draft.docRef.current, configuredKeyCount: 0, navigate: () => {}, searchMatchedGroups: [], t }, group)}
+          <ConfigGroupPanel group={group} draft={draft} onManageApiKeys={() => undefined} />
           <output data-testid="payload-draft">{draft.rawYaml}</output>
         </>
       );
@@ -1702,13 +1698,12 @@ requests:
     const portUpdateRef: React.MutableRefObject<((port: number) => void) | null> = { current: null };
     function ModalDisappearDraft() {
       const draft = useConfigDraft();
-      const t = useT();
       const group = CONFIG_GROUPS.find((g) => g.variant === 'payload-builder')!;
       const portField = ALL_CONFIG_FIELDS.find((f) => f.id === 'port')!;
       portUpdateRef.current = (port) => draft.updateFieldInDoc(portField, port);
       return (
         <>
-          {renderGroupPanel({ ...draft, doc: draft.docRef.current, configuredKeyCount: 0, navigate: () => {}, searchMatchedGroups: [], t }, group)}
+          <ConfigGroupPanel group={group} draft={draft} onManageApiKeys={() => undefined} />
           <output data-testid="payload-draft">{draft.rawYaml}</output>
         </>
       );
@@ -1842,17 +1837,16 @@ requests:
 
 function ConfigPayloadDraft() {
   const draft = useConfigDraft();
-  const t = useT();
   const group = CONFIG_GROUPS.find(group => group.variant === 'payload-builder')!;
   return <>
-    {renderGroupPanel({ ...draft, doc: draft.docRef.current, configuredKeyCount: 0, navigate: () => {}, searchMatchedGroups: [], t }, group)}
+    <ConfigGroupPanel group={group} draft={draft} onManageApiKeys={() => undefined} />
     <output data-testid="payload-draft">{draft.rawYaml}</output>
+    <ConfigSaveDialog review={draft.saveReview} onCancel={draft.cancelSaveReview} />
     <ConfigDirtyBar
       isDirty={draft.isDirty}
       isSaving={draft.saveMutation.isPending}
       payloadIssuesCount={draft.blockingPayloadIssuesCount}
-      confirmDescription={draft.saveConfirmDescription}
-      onSave={draft.saveConfig}
+      onSave={draft.requestSaveConfirmation}
       onDiscard={draft.handleDiscardChanges}
     />
   </>;

@@ -437,11 +437,11 @@ func (h *Handler) listACLTargets(writer http.ResponseWriter, request *http.Reque
 	wg.Go(func() {
 		rawItems, _ := h.readProviderItemsWithVersion(ctx, client)
 		// Group by CPA v8 config connection using internal runtimeKeys, then project strictly masked labels below.
-		providers = groupProviderConnections(rawItems, false, h.cipher)
+		providers = h.groupProviderConnections(rawItems, false)
 	})
 	wg.Go(func() {
-		if resp, err := client.AuthFiles(ctx); err == nil {
-			authFiles = resp.Files
+		if files, err := h.readCachedAuthFiles(ctx, client); err == nil {
+			authFiles = files
 		} else if h.stateCoord != nil {
 			if env, coordErr := h.stateCoord.Read(ctx); coordErr == nil && !env.Data.AuthFilesUnavailable {
 				authFiles = env.Data.AuthFiles
@@ -667,7 +667,7 @@ func fetchOAuthFileModelsBounded(ctx context.Context, client *management.Client,
 			case <-ctx.Done():
 				return
 			}
-			rawModels, err := client.AuthFileModels(ctx, af.Name)
+			rawModels, err := client.AuthFileModelsForFile(ctx, af)
 			if err != nil {
 				return
 			}

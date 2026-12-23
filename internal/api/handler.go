@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -129,13 +130,19 @@ type Handler struct {
 	warmupRuntime          warmupRuntime
 	// providerWrites serialises whole-list provider configuration writes; see
 	// management_provider_writes.go for why one global permit is required.
-	providerWrites      providerWriteGate
-	bootID              string
-	pendingRemapMu      sync.Mutex
-	pendingRemapsLoaded bool
-	pendingRemaps       []pendingConnectionRemap
-	providerBalancesMu  sync.Mutex
-	chineseHolidays     *pricing.ChinaHolidayReference
+	providerWrites             providerWriteGate
+	bootID                     string
+	pendingRemapMu             sync.Mutex
+	pendingRemapsLoaded        bool
+	pendingRemaps              []pendingConnectionRemap
+	sharedAuthIndexMu          sync.Mutex
+	sharedAuthIndexPersistMu   sync.Mutex
+	sharedAuthIndexesLoaded    bool
+	sharedAuthIndexes          map[management.ConfigKeyFamily]map[string]struct{}
+	sharedAuthIndexesGen       uint64
+	sharedAuthIndexesPersisted uint64
+	providerBalancesMu         sync.Mutex
+	chineseHolidays            *pricing.ChinaHolidayReference
 	// beforeProviderNamesSave is a test seam for holding one overlay write open
 	// while another provider request is issued. Production leaves it nil.
 	beforeProviderNamesSave func()
@@ -149,6 +156,15 @@ type Handler struct {
 	// 250ms debounced write-behind persistence and SSE reconciliation; nil until
 	// EnableStateCoordinator is called.
 	stateCoord *statecoord.Coordinator[projectedConfigState]
+	// cpaPushRefreshActive reports whether CPA's live RESP usage subscription is
+	// connected and confirmed {"support_refresh":true}. Accessed atomically
+	// because EnableStateCoordinator starts the refresh loop before app wiring
+	// attaches the ingest runner callback.
+	cpaPushRefreshActive atomic.Pointer[func() bool]
+	// instanceClient caches the decrypted management.Client keyed by instance
+	// endpoint and ciphertext/nonce so routine API calls avoid redundant AEAD
+	// decrypts and client allocations while automatically invalidating on updates.
+	instanceClient cachedInstanceClient
 	// refreshWaker notifies named background refresh tasks when their schedule changes.
 	refreshWaker func(string)
 	// githubRateLimitURL overrides GitHub's /rate_limit endpoint in tests; empty uses api.github.com.
@@ -159,6 +175,9 @@ type Handler struct {
 	clientKeyAliasSync clientKeyAliasSyncState
 	// clientKeyPolicySyncMu serializes pushing compiled client key ACL snapshots to the acl-native plugin.
 	clientKeyPolicySyncMu sync.Mutex
+	// readCaches deduplicates concurrent upstream management reads and caches secret-free
+	// projections briefly while StateCoordinator is active; see read_cache.go.
+	readCaches *handlerReadCaches
 }
 
 // now is the handler's view of the clock.
@@ -197,6 +216,7 @@ func NewHandler(cfg config.Config, repo *repository.Repository, cipher *appcrypt
 		pluginIdentities: newPluginIdentityCache(),
 		analyticsCache:   newAnalyticsCache(),
 	}
+	handler.readCaches = newHandlerReadCaches(handler.now)
 	if handler.logger == nil {
 		// A handler built without a logger - which several tests do - must still be able
 		// to log. Leaving it nil turns any log line on a request path into a panic served
@@ -204,6 +224,7 @@ func NewHandler(cfg config.Config, repo *repository.Repository, cipher *appcrypt
 		handler.logger = slog.Default()
 	}
 	handler.loadPendingConnectionRemapsOnStartup()
+	handler.loadSharedProviderAuthIndexesOnStartup()
 	return handler
 }
 
@@ -436,6 +457,8 @@ func (h *Handler) routes() chi.Router {
 				v1.Get("/management/providers", h.listManagementProviders)
 				v1.Get("/management/providers/balances", h.listProviderBalances)
 				v1.Post("/management/providers/balances/refresh", h.refreshProviderBalances)
+				v1.Get("/management/providers/pending-remaps", h.listPendingProviderRemaps)
+				v1.Post("/management/providers/pending-remaps/{id}/resolve", h.resolvePendingProviderRemap)
 				v1.Get("/management/identity-directory", h.getIdentityDirectory)
 				v1.Post("/management/providers", h.createManagementProvider)
 				v1.Post("/management/providers/pull-models", h.pullProviderModels)
@@ -514,6 +537,13 @@ func (h *Handler) routes() chi.Router {
 				v1.Get("/management/cpa-credential", h.getCPACredential)
 				// A plugin's own page and the plugin routes its script calls.
 				v1.Get(PLUGIN_HOST_ROUTE+"/v0/resource/plugins/*", h.servePluginResource)
+				for _, method := range []string{http.MethodGet, http.MethodHead} {
+					v1.Method(method, PLUGIN_HOST_ROUTE+management.PluginScopedRoutePrefix+"{id}/*", http.HandlerFunc(h.serveScopedPluginRoute))
+				}
+				v1.Method(http.MethodDelete, PLUGIN_HOST_ROUTE+management.PluginScopedRoutePrefix+"{id}/*", http.HandlerFunc(h.serveScopedPluginRouteDelete))
+				for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodPatch} {
+					v1.Method(method, PLUGIN_HOST_ROUTE+management.PluginScopedRoutePrefix+"{id}/*", http.HandlerFunc(h.serveScopedPluginRouteWithBody))
+				}
 				for _, prefix := range []string{management.PluginRoutePrefix, management.PluginRouteV8Prefix} {
 					for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodDelete} {
 						v1.Method(method, PLUGIN_HOST_ROUTE+prefix+"*", http.HandlerFunc(h.servePluginRoute))
@@ -811,7 +841,7 @@ func sameOrigin(request *http.Request) bool {
 // @Success 200 {object} HealthzResponseDTO
 // @Failure 503 {object} HealthzResponseDTO
 // @Router /healthz [get]
-func (h *Handler) healthz(writer http.ResponseWriter, request *http.Request) {
+func (h *Handler) computeHealthz(ctx context.Context) (HealthzResponseDTO, int) {
 	status := "ok"
 	httpStatus := http.StatusOK
 
@@ -820,7 +850,7 @@ func (h *Handler) healthz(writer http.ResponseWriter, request *http.Request) {
 		databaseStatus = "error"
 		status = "error"
 		httpStatus = http.StatusServiceUnavailable
-	} else if err := h.repo.SQL().PingContext(request.Context()); err != nil {
+	} else if err := h.repo.ReadSQL().PingContext(ctx); err != nil {
 		databaseStatus = "error"
 		status = "error"
 		httpStatus = http.StatusServiceUnavailable
@@ -832,11 +862,41 @@ func (h *Handler) healthz(writer http.ResponseWriter, request *http.Request) {
 	// CPA v8, or one without a management secret, is reachable but cannot serve
 	// any page.
 	cpaManagementAPI := management.ManagementAPIUnknown
-	if instance, err := h.repo.GetInstance(request.Context(), defaultInstanceID()); err == nil {
-		client, clientErr := h.clientForInstance(request.Context(), instance)
-		if clientErr == nil {
-			cpaManagementAPI = client.ManagementAPI(request.Context())
-			cpaConnected = client.Health(request.Context()) == nil
+	if h.repo != nil {
+		if instance, err := h.repo.GetInstance(ctx, defaultInstanceID()); err == nil {
+			client, clientErr := h.clientForInstance(ctx, instance)
+			if clientErr == nil {
+				probeKey := client.CacheScope()
+				loadProbe := func(probeCtx context.Context) (healthzCPAProbe, error) {
+					var (
+						wg     sync.WaitGroup
+						apiVer management.ManagementAPIStatus
+						health error
+					)
+					wg.Add(2)
+					go func() {
+						defer wg.Done()
+						apiVer = client.ManagementAPI(probeCtx)
+					}()
+					go func() {
+						defer wg.Done()
+						_, health = h.readCachedAuthFilesSnapshot(probeCtx, client)
+					}()
+					wg.Wait()
+					return healthzCPAProbe{
+						connected:     health == nil,
+						managementAPI: apiVer,
+					}, nil
+				}
+				var probe healthzCPAProbe
+				if h.readCaches != nil {
+					probe, _ = h.readCaches.healthz.GetOrLoad(ctx, probeKey, h.readCacheTTL(5*time.Second), loadProbe)
+				} else {
+					probe, _ = loadProbe(ctx)
+				}
+				cpaManagementAPI = probe.managementAPI
+				cpaConnected = probe.connected
+			}
 		}
 	}
 
@@ -844,14 +904,19 @@ func (h *Handler) healthz(writer http.ResponseWriter, request *http.Request) {
 		status = "degraded"
 	}
 
-	writer.Header().Set("Cache-Control", "no-store")
-	writeJSON(writer, httpStatus, HealthzResponseDTO{
+	return HealthzResponseDTO{
 		Status:           status,
 		Version:          h.cfg.Version,
 		DatabaseStatus:   databaseStatus,
 		CPAConnected:     cpaConnected,
 		CPAManagementAPI: cpaManagementAPI,
-	})
+	}, httpStatus
+}
+
+func (h *Handler) healthz(writer http.ResponseWriter, request *http.Request) {
+	dto, httpStatus := h.computeHealthz(request.Context())
+	writer.Header().Set("Cache-Control", "no-store")
+	writeJSON(writer, httpStatus, dto)
 }
 
 // @Summary Discover CPA resources
@@ -902,9 +967,7 @@ func (h *Handler) discoverDefault(writer http.ResponseWriter, request *http.Requ
 		return
 	}
 	unclaimed := len(unclaimedResources)
-	if h.pricing != nil {
-		h.pricing.NotifyModelsChanged()
-	}
+	h.notifyModelCatalogChanged()
 	writeJSON(writer, http.StatusOK, DiscoverResourcesResponseDTO{
 		Status:          "ok",
 		InstanceID:      instance.ID,
@@ -1013,7 +1076,31 @@ func (h *Handler) updateResourceOverride(writer http.ResponseWriter, request *ht
 	writeJSON(writer, http.StatusOK, ResourceOverrideResponseDTO{Status: "ok", Resource: toResourceResponse(resource)})
 }
 
+type cachedInstanceClient struct {
+	mu         sync.RWMutex
+	baseURL    string
+	ciphertext []byte
+	nonce      []byte
+	timeout    time.Duration
+	tlsSkip    bool
+	client     *management.Client
+}
+
 func (h *Handler) clientForInstance(ctx context.Context, instance domain.CPAInstance) (*management.Client, error) {
+	if h != nil {
+		h.instanceClient.mu.RLock()
+		if h.instanceClient.client != nil &&
+			h.instanceClient.baseURL == instance.BaseURL &&
+			h.instanceClient.timeout == h.cfg.RequestTimeout &&
+			h.instanceClient.tlsSkip == h.cfg.TLSSkipVerify &&
+			bytes.Equal(h.instanceClient.ciphertext, instance.ManagementKeyCiphertext) &&
+			bytes.Equal(h.instanceClient.nonce, instance.ManagementKeyNonce) {
+			cached := h.instanceClient.client
+			h.instanceClient.mu.RUnlock()
+			return cached, nil
+		}
+		h.instanceClient.mu.RUnlock()
+	}
 	key, err := h.cipher.Decrypt(instance.ManagementKeyCiphertext, instance.ManagementKeyNonce)
 	if err != nil {
 		return nil, fmt.Errorf("decrypt CPA management key: %w", err)
@@ -1023,7 +1110,18 @@ func (h *Handler) clientForInstance(ctx context.Context, instance domain.CPAInst
 	if err != nil {
 		return nil, err
 	}
-	return client.WithConfigBackup(h.configBackupSink()), nil
+	wrapped := client.WithConfigBackup(h.configBackupSink())
+	if h != nil {
+		h.instanceClient.mu.Lock()
+		h.instanceClient.baseURL = instance.BaseURL
+		h.instanceClient.ciphertext = bytes.Clone(instance.ManagementKeyCiphertext)
+		h.instanceClient.nonce = bytes.Clone(instance.ManagementKeyNonce)
+		h.instanceClient.timeout = h.cfg.RequestTimeout
+		h.instanceClient.tlsSkip = h.cfg.TLSSkipVerify
+		h.instanceClient.client = wrapped
+		h.instanceClient.mu.Unlock()
+	}
+	return wrapped, nil
 }
 
 type overrideRequest struct {
@@ -1257,12 +1355,10 @@ func (h *Handler) spa(writer http.ResponseWriter, request *http.Request) {
 		writeInternalError(writer, err)
 		return
 	}
-	writer.Header().Set("Content-Type", "text/html; charset=utf-8")
-	writer.Header().Set("Cache-Control", "no-store")
-	if request.Method == http.MethodHead {
-		return
+	if request.Method != http.MethodHead {
+		index = h.injectSPABootstrapAndPreloads(index, request)
 	}
-	_, _ = writer.Write([]byte(index))
+	writeMaybeGzipHTML(writer, request, index)
 }
 
 func injectRuntimeConfig(indexHTML string, cfg config.Config) (string, error) {

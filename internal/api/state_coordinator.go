@@ -2,6 +2,8 @@ package api
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"maps"
@@ -32,27 +34,37 @@ const (
 	stateDomainAuthFileStatusPrefix                       = "auth_file_status:"
 
 	// envStateConditionalRefresh controls whether periodic state reconciliation uses
-	// lightweight ETag probes instead of full ConfigYAML + RuntimeConfigRevision fetches.
-	// Set to "false" or "0" to force the legacy full two-request check.
+	// lightweight v8 ETag probes instead of full ConfigYAML fetches.
+	// Set to "false" or "0" to force a full /v8/management/config.yaml check on every tick.
 	envStateConditionalRefresh = "OMCPA_STATE_CONDITIONAL_REFRESH"
 
-	// delayedRuntimeReloadMaxChecks bounds how many fast 5s ticks poll RuntimeConfigRevision
-	// alongside ETag checks after a stored-config change before returning to single-request cadence.
-	delayedRuntimeReloadMaxChecks = 6
+	// defaultStateReloadGrace bounds how long StateCoordinator checks v8 runtime
+	// credential/API-key slices on an unchanged ETag/304 after a config ETag or
+	// revision change so CPA's asynchronous post-save hot reload (which updates
+	// runtime-derived auth_index values) converges via v8 reads alone.
+	defaultStateReloadGrace = 30 * time.Second
 
-	// steadyRuntimeAuditEveryTicks schedules one runtime-only fingerprint check every N
-	// steady-state ticks (default 12 = 60s at 5s cadence) instead of an ETag check on that
-	// tick, keeping every steady tick at <=1 CPA call and 0 YAML bytes while ensuring late
-	// runtime-only hot reloads cannot remain hidden indefinitely behind an unchanged ETag.
-	steadyRuntimeAuditEveryTicks = 12
+	// defaultStateIdentityRecheckInterval bounds how long a steady-state coordinator
+	// stays on pure config-version 304 checks after the 30s post-change reload grace
+	// closes, so an unusually slow CPA hot reload still converges automatically.
+	defaultStateIdentityRecheckInterval = 2 * time.Minute
+
+	// defaultPushRefreshSafetyInterval bounds how long scheduled coordinator
+	// ticks stay silent while CPA's live RESP usage subscription is active and
+	// confirmed {"support_refresh":true}. Real-time {"refresh":true} pushes wake
+	// reconciliation immediately; this timer is solely a defensive safety net.
+	defaultPushRefreshSafetyInterval = 60 * time.Second
 )
 
 // StateCoordinatorOptions allows tests to tune worker timing while production uses defaults.
 type StateCoordinatorOptions struct {
-	DebounceWindow            time.Duration
-	MaxBatchWait              time.Duration
-	RefreshInterval           time.Duration
-	DisableConditionalRefresh bool
+	DebounceWindow                 time.Duration
+	MaxBatchWait                   time.Duration
+	RefreshInterval                time.Duration
+	ReloadGrace                    time.Duration
+	RuntimeIdentityRecheckInterval time.Duration
+	Now                            func() time.Time
+	DisableConditionalRefresh      bool
 }
 
 func isConditionalStateRefreshEnabled(opts StateCoordinatorOptions) bool {
@@ -70,275 +82,212 @@ func isConditionalStateRefreshEnabled(opts StateCoordinatorOptions) bool {
 	return enabled
 }
 
-type unindexedFamilyProbe struct {
-	family             management.ConfigKeyFamily
-	indexedAuthIndexes []string
-}
-
 type stateRefreshProbe struct {
-	revision                 string
-	runtimeRevision          string
-	storedETag               string
-	authIndexFingerprint     string
-	needsReload              bool
-	unindexedFamilies        []unindexedFamilyProbe
-	unindexedOpenAI          bool
-	openAIIndexedAuthIndexes []string
+	revision              string
+	storedETag            string
+	rawMatchesStoredETag  bool
+	storedLayout          string
+	viewYAML              string
+	safeYAML              string
+	runtimeIdentityDigest string
+	hasUnindexedEnabled   bool
+	needsReload           bool
 }
 
-func (p stateRefreshProbe) hasUnindexedEnabled() bool {
-	return len(p.unindexedFamilies) > 0 || p.unindexedOpenAI
+type prefetchedConfigState struct {
+	configView   map[string]any
+	configMeta   management.ResponseMeta
+	authFiles    []management.AuthFile
+	hasAuthFiles bool
+	yamlDoc      string
+	yamlMeta     management.ResponseMeta
+	hasYAML      bool
 }
 
-func computeProviderAuthIndexFingerprint(state projectedConfigState) string {
-	var b strings.Builder
-	for _, spec := range providerConfigFamilies {
-		for _, entry := range state.ConfigFamilies[spec.Family] {
-			idx := strings.TrimSpace(entry.AuthIndex)
-			if idx == "" {
-				continue
+func hasUnindexedEnabledProvider(state projectedConfigState) bool {
+	for _, entries := range state.ConfigFamilies {
+		for _, entry := range entries {
+			if strings.TrimSpace(entry.AuthIndex) == "" && !management.IsExcludedAll(entry.ExcludedModels) {
+				return true
 			}
-			b.WriteString(string(spec.Family))
-			b.WriteByte('=')
-			b.WriteString(idx)
-			b.WriteByte(';')
 		}
 	}
 	for _, entry := range state.OpenAICompat {
+		if entry.Disabled {
+			continue
+		}
 		for _, key := range entry.APIKeyEntries {
-			idx := strings.TrimSpace(key.AuthIndex)
-			if idx == "" {
-				continue
+			if strings.TrimSpace(key.AuthIndex) == "" {
+				return true
 			}
-			b.WriteString(openAICompatibilityFamily)
-			b.WriteByte('=')
-			b.WriteString(idx)
-			b.WriteByte(';')
 		}
 	}
-	return b.String()
+	return false
 }
 
 func extractStateRefreshProbe(state projectedConfigState) stateRefreshProbe {
-	var unindexedFamilies []unindexedFamilyProbe
-	for _, spec := range providerConfigFamilies {
-		entries := state.ConfigFamilies[spec.Family]
-		if len(entries) == 0 {
-			continue
-		}
-		var indexed []string
-		hasUnindexedEnabled := false
-		for _, entry := range entries {
-			if idx := strings.TrimSpace(entry.AuthIndex); idx != "" {
-				indexed = append(indexed, idx)
-			} else if !management.IsExcludedAll(entry.ExcludedModels) {
-				hasUnindexedEnabled = true
-			}
-		}
-		if hasUnindexedEnabled {
-			unindexedFamilies = append(unindexedFamilies, unindexedFamilyProbe{
-				family:             spec.Family,
-				indexedAuthIndexes: indexed,
-			})
-		}
-	}
-
-	var openAIIndexed []string
-	unindexedOpenAI := false
-	for _, entry := range state.OpenAICompat {
-		for _, key := range entry.APIKeyEntries {
-			if idx := strings.TrimSpace(key.AuthIndex); idx != "" {
-				openAIIndexed = append(openAIIndexed, idx)
-			} else if !entry.Disabled {
-				unindexedOpenAI = true
-			}
-		}
-	}
-	if !unindexedOpenAI {
-		openAIIndexed = nil
-	}
-
 	return stateRefreshProbe{
-		revision:             state.Revision,
-		runtimeRevision:      state.RuntimeRevision,
-		storedETag:           state.StoredETag,
-		authIndexFingerprint: computeProviderAuthIndexFingerprint(state),
-		needsReload: state.RuntimeRevision == "" ||
-			state.ProviderSliceFailed ||
+		revision:              state.Revision,
+		storedETag:            state.StoredETag,
+		rawMatchesStoredETag:  state.RawMatchesStoredETag,
+		storedLayout:          state.StoredLayout,
+		viewYAML:              state.ViewYAML,
+		safeYAML:              state.SafeYAML,
+		runtimeIdentityDigest: computeRuntimeIdentityDigest(state.ConfigFamilies, state.OpenAICompat, state.AuthFiles),
+		hasUnindexedEnabled:   hasUnindexedEnabledProvider(state),
+		needsReload: state.ProviderSliceFailed ||
 			state.OAuthAliasesUnavailable ||
 			state.OAuthExcludedUnavailable ||
 			state.OAuthErrorRulesUnavailable ||
 			state.AuthFilesUnavailable,
-		unindexedFamilies:        unindexedFamilies,
-		unindexedOpenAI:          unindexedOpenAI,
-		openAIIndexedAuthIndexes: openAIIndexed,
 	}
 }
 
-func providerAuthIndexesChanged(ctx context.Context, client *management.Client, probe stateRefreshProbe) (bool, error) {
-	if !probe.hasUnindexedEnabled() {
-		return false, nil
+// computeRuntimeIdentityDigest hashes non-secret runtime identity fields
+// (auth_index values, enablement state, and counts) so bounded post-edit
+// catchup checks detect CPA's asynchronous hot-reload completion via v8 reads
+// without retaining secrets.
+func computeRuntimeIdentityDigest(
+	configFamilies map[management.ConfigKeyFamily][]management.ConfigAPIKey,
+	openAICompat []management.OpenAICompatibility,
+	authFiles []management.AuthFile,
+) string {
+	hasher := sha256.New()
+	writeField := func(value string) {
+		_, _ = hasher.Write([]byte(strconv.Itoa(len(value))))
+		_, _ = hasher.Write([]byte{':'})
+		_, _ = hasher.Write([]byte(value))
+		_, _ = hasher.Write([]byte{'\n'})
 	}
-	for _, famProbe := range probe.unindexedFamilies {
-		entries, err := client.ConfigAPIKeys(ctx, famProbe.family)
-		if err != nil {
-			if management.IsMissingCapability(err) {
-				continue
-			}
-			return false, err
-		}
-		liveIndexed := make([]string, 0, len(entries))
+	for _, spec := range providerConfigFamilies {
+		entries := configFamilies[spec.Family]
+		writeField("family:" + string(spec.Family))
+		writeField(strconv.Itoa(len(entries)))
 		for _, entry := range entries {
-			if idx := strings.TrimSpace(entry.AuthIndex); idx != "" {
-				liveIndexed = append(liveIndexed, idx)
-			}
-		}
-		if !slices.Equal(liveIndexed, famProbe.indexedAuthIndexes) {
-			return true, nil
+			writeField(strings.TrimSpace(entry.AuthIndex))
+			writeField(strings.TrimSpace(entry.Prefix))
+			writeField(strconv.FormatBool(management.IsExcludedAll(entry.ExcludedModels)))
 		}
 	}
-	if probe.unindexedOpenAI {
-		resp, err := client.OpenAICompatibility(ctx)
-		if err != nil {
-			if management.IsMissingCapability(err) {
-				return false, nil
-			}
-			return false, err
+	writeField("openai-compatibility")
+	writeField(strconv.Itoa(len(openAICompat)))
+	for _, entry := range openAICompat {
+		writeField(strings.TrimSpace(entry.Name))
+		writeField(strings.TrimSpace(entry.AuthIndex))
+		writeField(strconv.FormatBool(entry.Disabled))
+		writeField(strconv.Itoa(len(entry.APIKeyEntries)))
+		for _, keyEntry := range entry.APIKeyEntries {
+			writeField(strings.TrimSpace(keyEntry.AuthIndex))
 		}
-		var liveIndexed []string
-		for _, entry := range resp.Entries {
-			for _, key := range entry.APIKeyEntries {
-				if idx := strings.TrimSpace(key.AuthIndex); idx != "" {
-					liveIndexed = append(liveIndexed, idx)
+	}
+	writeField("auth-files")
+	writeField(strconv.Itoa(len(authFiles)))
+	for _, file := range authFiles {
+		writeField(firstNonEmpty(file.Name, file.ID))
+		writeField(strings.TrimSpace(file.AuthIndex))
+		writeField(strconv.FormatBool(file.Disabled))
+	}
+	return hex.EncodeToString(hasher.Sum(nil))
+}
+
+func runtimeIdentityChanged(ctx context.Context, client *management.Client, probe stateRefreshProbe) (bool, *prefetchedConfigState, error) {
+	var (
+		wg         sync.WaitGroup
+		configView map[string]any
+		configMeta management.ResponseMeta
+		configErr  error
+		authResp   management.AuthFilesResponse
+		authErr    error
+	)
+	wg.Go(func() {
+		configView, configMeta, configErr = client.ConfigView(ctx)
+	})
+	wg.Go(func() {
+		authResp, authErr = client.AuthFiles(management.WithFreshAuthFiles(ctx))
+	})
+	wg.Wait()
+	if authErr != nil {
+		return false, nil, authErr
+	}
+	if configErr == nil {
+		if apiKeysView, configETag, ok := client.ResolveAuthoritativeAPIKeysView(ctx, configView, configMeta.Header.Get("ETag")); ok {
+			families := make(map[management.ConfigKeyFamily][]management.ConfigAPIKey, len(providerConfigFamilies))
+			decomposeOK := true
+			for _, spec := range providerConfigFamilies {
+				entries, err := management.EditableConfigAPIKeysFromView(apiKeysView, configETag, spec.Family)
+				if err != nil {
+					decomposeOK = false
+					break
+				}
+				families[spec.Family] = entries
+			}
+			var openAICompat []management.OpenAICompatibility
+			if decomposeOK {
+				var err error
+				openAICompat, err = management.EditableOpenAICompatibilityFromView(apiKeysView, configETag)
+				if err != nil {
+					decomposeOK = false
 				}
 			}
+			if decomposeOK {
+				etagChanged := management.IsStrongETag(probe.storedETag) && management.IsStrongETag(configETag) && configETag != probe.storedETag
+				digestChanged := computeRuntimeIdentityDigest(families, openAICompat, authResp.Files) != probe.runtimeIdentityDigest
+				return etagChanged || digestChanged, &prefetchedConfigState{
+					configView:   configView,
+					configMeta:   configMeta,
+					authFiles:    authResp.Files,
+					hasAuthFiles: true,
+				}, nil
+			}
 		}
-		if !slices.Equal(liveIndexed, probe.openAIIndexedAuthIndexes) {
-			return true, nil
+	}
+
+	// Legacy or partial gateway response lacking config-version: 8: fall back
+	// to subpath reads while reusing the auth files already fetched above.
+	var (
+		subWG         sync.WaitGroup
+		mu            sync.Mutex
+		firstErr      error
+		familyEntries = make([][]management.ConfigAPIKey, len(providerConfigFamilies))
+		openAICompat  []management.OpenAICompatibility
+	)
+	recordErr := func(err error) {
+		if err == nil {
+			return
 		}
-	}
-	return false, nil
-}
-
-type runtimeCheckMode uint8
-
-const (
-	// runtimeCheckModeETagOnly issues only the 1-byte ETag probe (steady-state fast tick).
-	runtimeCheckModeETagOnly runtimeCheckMode = iota
-	// runtimeCheckModeFastWatch issues the ETag probe plus RuntimeConfigRevision during
-	// the bounded post-save transition window.
-	runtimeCheckModeFastWatch
-	// runtimeCheckModeSlowAudit issues only RuntimeConfigRevision on the slower periodic
-	// cadence, avoiding full projection loads when unchanged while keeping every steady
-	// tick at <=1 CPA request and 0 YAML bytes.
-	runtimeCheckModeSlowAudit
-)
-
-// runtimeReloadWatch tracks whether a persisted config change may still be awaiting
-// CPA's asynchronous runtime hot reload and schedules a slower runtime-only audit tick
-// in steady state so neither fast nor late runtime hot reloads remain hidden behind an
-// unchanged stored-file ETag.
-type runtimeReloadWatch struct {
-	mu                       sync.Mutex
-	initialized              bool
-	hasPolled                bool
-	seededVersion            uint64
-	lastRevision             string
-	lastStoredETag           string
-	lastRuntimeRevision      string
-	lastAuthIndexFingerprint string
-	remainingChecks          int
-	steadyETagTicks          int
-}
-
-func newRuntimeReloadWatch() *runtimeReloadWatch {
-	return &runtimeReloadWatch{}
-}
-
-func (w *runtimeReloadWatch) seedInitial(state projectedConfigState, version uint64) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	// Seed only before the first refresh poll, preferring the earliest committed version
-	// if concurrent OnCommit callbacks arrive out of order.
-	if w.hasPolled || (w.initialized && version >= w.seededVersion) {
-		return
-	}
-	w.initialized = true
-	w.seededVersion = version
-	w.lastRevision = state.Revision
-	w.lastStoredETag = state.StoredETag
-	w.lastRuntimeRevision = state.RuntimeRevision
-	w.lastAuthIndexFingerprint = computeProviderAuthIndexFingerprint(state)
-	w.remainingChecks = 0
-	w.steadyETagTicks = 0
-}
-
-func (w *runtimeReloadWatch) nextCheckMode(probe stateRefreshProbe) runtimeCheckMode {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	w.hasPolled = true
-	if !w.initialized {
-		w.initialized = true
-		w.lastRevision = probe.revision
-		w.lastStoredETag = probe.storedETag
-		w.lastRuntimeRevision = probe.runtimeRevision
-		w.lastAuthIndexFingerprint = probe.authIndexFingerprint
-		w.remainingChecks = 0
-		w.steadyETagTicks = 0
-		return runtimeCheckModeETagOnly
-	}
-	fileChanged := probe.revision != w.lastRevision || probe.storedETag != w.lastStoredETag
-	runtimeChanged := probe.runtimeRevision != w.lastRuntimeRevision ||
-		probe.authIndexFingerprint != w.lastAuthIndexFingerprint
-	if fileChanged {
-		// Arm the fast watch whenever the stored file changes, even if RuntimeRevision
-		// also changed: the observed runtime revision may correspond to an earlier save
-		// while the newest file is still hot-reloading asynchronously.
-		w.lastRevision = probe.revision
-		w.lastStoredETag = probe.storedETag
-		w.lastRuntimeRevision = probe.runtimeRevision
-		w.lastAuthIndexFingerprint = probe.authIndexFingerprint
-		w.remainingChecks = delayedRuntimeReloadMaxChecks
-		w.steadyETagTicks = 0
-	} else if runtimeChanged {
-		// A runtime-only advance against the same file identity confirms the reload settled,
-		// unless an enabled credential is still waiting for CPA's async auth-index synthesis.
-		w.lastRuntimeRevision = probe.runtimeRevision
-		w.lastAuthIndexFingerprint = probe.authIndexFingerprint
-		if !probe.hasUnindexedEnabled() {
-			w.remainingChecks = 0
+		mu.Lock()
+		if firstErr == nil {
+			firstErr = err
 		}
-		w.steadyETagTicks = 0
+		mu.Unlock()
 	}
-	if w.remainingChecks > 0 {
-		return runtimeCheckModeFastWatch
+	for idx, spec := range providerConfigFamilies {
+		subWG.Go(func() {
+			entries, err := client.EditableConfigAPIKeys(ctx, spec.Family)
+			if err != nil {
+				recordErr(err)
+				return
+			}
+			familyEntries[idx] = entries
+		})
 	}
-	if w.steadyETagTicks >= steadyRuntimeAuditEveryTicks-1 {
-		return runtimeCheckModeSlowAudit
-	}
-	return runtimeCheckModeETagOnly
-}
-
-func (w *runtimeReloadWatch) recordUnchanged(probe stateRefreshProbe, mode runtimeCheckMode) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if w.lastRevision != probe.revision ||
-		w.lastStoredETag != probe.storedETag ||
-		w.lastRuntimeRevision != probe.runtimeRevision ||
-		w.lastAuthIndexFingerprint != probe.authIndexFingerprint {
-		return
-	}
-	switch mode {
-	case runtimeCheckModeFastWatch:
-		if w.remainingChecks > 0 {
-			w.remainingChecks--
+	subWG.Go(func() {
+		entries, err := client.EditableOpenAICompatibility(ctx)
+		if err != nil {
+			recordErr(err)
+			return
 		}
-		w.steadyETagTicks = 0
-	case runtimeCheckModeSlowAudit:
-		w.steadyETagTicks = 0
-	case runtimeCheckModeETagOnly:
-		w.steadyETagTicks++
+		openAICompat = entries
+	})
+	subWG.Wait()
+	if firstErr != nil {
+		return false, nil, firstErr
 	}
+	families := make(map[management.ConfigKeyFamily][]management.ConfigAPIKey, len(providerConfigFamilies))
+	for idx, spec := range providerConfigFamilies {
+		families[spec.Family] = familyEntries[idx]
+	}
+	return computeRuntimeIdentityDigest(families, openAICompat, authResp.Files) != probe.runtimeIdentityDigest, nil, nil
 }
 
 // Configuration changes can affect every projection derived from CPA, including
@@ -361,23 +310,26 @@ type pendingScalarEntry struct {
 // Instances stored inside statecoord.Coordinator are never mutated in place outside Coordinator.Mutate.
 type projectedConfigState struct {
 	Scalars                    management.ConfigScalarsDTO                                     `json:"scalars"`
+	RoutingSettings            management.RoutingSettings                                      `json:"routing_settings"`
+	RawProxyURL                string                                                          `json:"-"`
+	RawGitHubToken             string                                                          `json:"-"`
+	ManagementKeyCount         int                                                             `json:"-"`
+	ProviderKeyCount           int                                                             `json:"-"`
 	PendingScalars             map[string]pendingScalarEntry                                   `json:"pending_scalars,omitempty"`
 	ScalarSeq                  uint64                                                          `json:"scalar_seq"`
 	ViewYAML                   string                                                          `json:"view_yaml"`
 	SafeYAML                   string                                                          `json:"safe_yaml"`
-	RuntimeRevision            string                                                          `json:"-"`
 	StoredETag                 string                                                          `json:"-"`
+	RawMatchesStoredETag       bool                                                            `json:"-"`
 	CommittedETag              string                                                          `json:"-"`
 	IsBaselineUnknown          bool                                                            `json:"-"`
 	Revision                   string                                                          `json:"revision"`
 	StoredLayout               string                                                          `json:"stored_layout"`
 	ClientKeys                 []string                                                        `json:"client_keys"`
 	ConfigFamilies             map[management.ConfigKeyFamily][]management.ConfigAPIKey        `json:"config_families"`
-	RuntimeOnlyFam             map[management.ConfigKeyFamily]bool                             `json:"runtime_only_fam,omitempty"`
 	FailedProviderFamilies     map[management.ConfigKeyFamily]bool                             `json:"failed_provider_families,omitempty"`
 	ProviderSliceFailed        bool                                                            `json:"provider_slice_failed,omitempty"`
 	OpenAICompat               []management.OpenAICompatibility                                `json:"openai_compat"`
-	OpenAIRuntime              bool                                                            `json:"openai_runtime,omitempty"`
 	OpenAISliceFailed          bool                                                            `json:"openai_slice_failed,omitempty"`
 	OAuthAliases               map[string][]managementOAuthModelAlias                          `json:"oauth_aliases"`
 	OAuthAliasesUnavailable    bool                                                            `json:"oauth_aliases_unavailable,omitempty"`
@@ -400,6 +352,12 @@ type pendingProviderToggle struct {
 	ExpectedMembers             []string `json:"expected_members,omitempty"`
 	ExpectedKeyFingerprints     []string `json:"expected_key_fingerprints,omitempty"`
 	ExpectedEndpointFingerprint string   `json:"expected_endpoint_fingerprint,omitempty"`
+	// ExpectedMemberScope carries the toggle-invariant ConfigKeyMemberIdentityScope
+	// (bound to exact raw BaseURL) captured when a native family toggle was
+	// admitted (in-memory only, never persisted), so a positional "idx:N"
+	// selector for a keyless credential or a replacement credential differing
+	// in any field can never be matched on rebase or flush.
+	ExpectedMemberScope string `json:"-"`
 }
 
 func clonePendingProviderToggles(src map[string]pendingProviderToggle) map[string]pendingProviderToggle {
@@ -494,23 +452,26 @@ func cloneProjectedConfigState(src projectedConfigState) projectedConfigState {
 	}
 	return projectedConfigState{
 		Scalars:                    src.Scalars,
+		RoutingSettings:            src.RoutingSettings,
+		RawProxyURL:                src.RawProxyURL,
+		RawGitHubToken:             src.RawGitHubToken,
+		ManagementKeyCount:         src.ManagementKeyCount,
+		ProviderKeyCount:           src.ProviderKeyCount,
 		PendingScalars:             maps.Clone(src.PendingScalars),
 		ScalarSeq:                  src.ScalarSeq,
 		ViewYAML:                   src.ViewYAML,
 		SafeYAML:                   src.SafeYAML,
 		Revision:                   src.Revision,
-		RuntimeRevision:            src.RuntimeRevision,
 		StoredETag:                 src.StoredETag,
+		RawMatchesStoredETag:       src.RawMatchesStoredETag,
 		CommittedETag:              src.CommittedETag,
 		IsBaselineUnknown:          src.IsBaselineUnknown,
 		StoredLayout:               src.StoredLayout,
 		ClientKeys:                 slices.Clone(src.ClientKeys),
 		ConfigFamilies:             families,
-		RuntimeOnlyFam:             maps.Clone(src.RuntimeOnlyFam),
 		FailedProviderFamilies:     maps.Clone(src.FailedProviderFamilies),
 		ProviderSliceFailed:        src.ProviderSliceFailed,
 		OpenAICompat:               cloneOpenAICompatEntries(src.OpenAICompat),
-		OpenAIRuntime:              src.OpenAIRuntime,
 		OpenAISliceFailed:          src.OpenAISliceFailed,
 		OAuthAliases:               aliases,
 		OAuthAliasesUnavailable:    src.OAuthAliasesUnavailable,
@@ -605,24 +566,92 @@ func (h *Handler) EnableStateCoordinator(ctx context.Context, opts StateCoordina
 	var lastViewYAML string
 	var knownSecrets []string
 	conditionalRefresh := isConditionalStateRefreshEnabled(opts)
-	reloadWatch := newRuntimeReloadWatch()
+	reloadGrace := opts.ReloadGrace
+	if reloadGrace <= 0 {
+		reloadGrace = defaultStateReloadGrace
+	}
+	identityRecheckInterval := opts.RuntimeIdentityRecheckInterval
+	if identityRecheckInterval == 0 {
+		identityRecheckInterval = defaultStateIdentityRecheckInterval
+	}
+	nowFn := opts.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	var coord *statecoord.Coordinator[projectedConfigState]
+	var reloadGraceMu sync.Mutex
+	var hasBaseline bool
+	var lastBaselineGen uint64
+	var lastBaselineETag string
+	var lastBaselineRevision string
+	var lastCommittedETag string
+	var reloadGraceUntil time.Time
+	var lastIdentityCheckAt time.Time
+	var lastPushSafetyCheckAt time.Time
+	var identityCheckPending bool
+	effectiveRefreshInterval := opts.RefreshInterval
+	if effectiveRefreshInterval <= 0 {
+		effectiveRefreshInterval = statecoord.DefaultRefreshInterval
+	}
+	useWallClock := opts.Now == nil
+	checkRuntimeIdentity := func(ctx context.Context, client *management.Client, probe stateRefreshProbe, preparedBaselineGen uint64, force bool) (projectedConfigState, bool, error) {
+		checkStartedAt := nowFn()
+		reloadGraceMu.Lock()
+		pending := identityCheckPending
+		until := reloadGraceUntil
+		lastCheck := lastIdentityCheckAt
+		genMatches := lastBaselineGen == preparedBaselineGen && coord.BaselineGen() == preparedBaselineGen
+		duePeriodic := !pending && identityRecheckInterval > 0 &&
+			(lastCheck.IsZero() || !checkStartedAt.Before(lastCheck.Add(identityRecheckInterval)))
+		shouldCheck := genMatches && (force || pending || duePeriodic)
+		reloadGraceMu.Unlock()
+		if !shouldCheck {
+			return projectedConfigState{}, false, nil
+		}
+		changed, prefetched, err := runtimeIdentityChanged(ctx, client, probe)
+		if err != nil {
+			return projectedConfigState{}, false, err
+		}
+		// Atomically guard grace-window and periodic-recheck timestamp updates
+		// against Coordinator's baseline generation (lock order: c.mu -> reloadGraceMu)
+		// so a concurrent baseline commit cannot have its grace closed by a stale check.
+		coord.DoIfBaselineGen(preparedBaselineGen, func() {
+			reloadGraceMu.Lock()
+			defer reloadGraceMu.Unlock()
+			if lastBaselineGen != preparedBaselineGen {
+				return
+			}
+			if !changed {
+				lastIdentityCheckAt = checkStartedAt
+				if pending && (!checkStartedAt.Before(until) || (force && !probe.hasUnindexedEnabled)) {
+					reloadGraceUntil = time.Time{}
+					identityCheckPending = false
+				}
+			}
+		})
+		if !changed {
+			return projectedConfigState{}, false, nil
+		}
+		fresh, loadErr := h.loadUpstreamProjectedStateWithBase(ctx, &probe, prefetched, false)
+		if loadErr != nil {
+			return projectedConfigState{}, false, loadErr
+		}
+		return fresh, true, nil
+	}
 
 	fullConfigCheck := func(ctx context.Context, client *management.Client, probe stateRefreshProbe) (bool, error) {
-		yamlDoc, err := client.ConfigYAML(ctx)
+		yamlDoc, meta, err := client.ConfigYAMLWithMeta(ctx)
 		if err != nil {
 			return false, err
 		}
-		runtimeRevision, err := client.RuntimeConfigRevision(ctx)
-		if err != nil {
-			return false, err
-		}
-		if configyaml.ComputeRevision(yamlDoc) != probe.revision ||
-			runtimeRevision != probe.runtimeRevision ||
-			runtimeRevision == "" ||
-			probe.needsReload {
+		if configyaml.ComputeRevision(yamlDoc) != probe.revision || probe.needsReload {
 			return true, nil
 		}
-		return providerAuthIndexesChanged(ctx, client, probe)
+		respETag := strings.TrimSpace(meta.Header.Get("ETag"))
+		if management.IsStrongETag(probe.storedETag) && management.IsStrongETag(respETag) && respETag != probe.storedETag {
+			return true, nil
+		}
+		return false, nil
 	}
 
 	collectSecrets := func(s projectedConfigState) []string {
@@ -674,7 +703,7 @@ func (h *Handler) EnableStateCoordinator(ctx context.Context, opts StateCoordina
 		return out
 	}
 
-	coord := statecoord.New(statecoord.Options[projectedConfigState]{
+	coord = statecoord.New(statecoord.Options[projectedConfigState]{
 		DebounceWindow:  opts.DebounceWindow,
 		MaxBatchWait:    opts.MaxBatchWait,
 		RefreshInterval: opts.RefreshInterval,
@@ -683,16 +712,47 @@ func (h *Handler) EnableStateCoordinator(ctx context.Context, opts StateCoordina
 		Load: func(loadCtx context.Context) (projectedConfigState, error) {
 			return h.loadUpstreamProjectedState(loadCtx)
 		},
-		OnCommit: func(committed projectedConfigState, version uint64) {
-			reloadWatch.seedInitial(committed, version)
+		OnCommit: func(committed projectedConfigState, baselineGen uint64) {
 			secrets := collectSecrets(committed)
 			stateSecretsMu.Lock()
-			if version >= lastSecretVersion {
-				lastSecretVersion = version
+			if baselineGen >= lastSecretVersion {
+				lastSecretVersion = baselineGen
 				lastViewYAML = committed.ViewYAML
 				knownSecrets = secrets
 			}
 			stateSecretsMu.Unlock()
+
+			reloadGraceMu.Lock()
+			if baselineGen >= lastBaselineGen {
+				now := nowFn()
+				lastBaselineGen = baselineGen
+				lastIdentityCheckAt = now
+				lastPushSafetyCheckAt = now
+				if !hasBaseline {
+					hasBaseline = true
+					lastBaselineETag = committed.StoredETag
+					lastBaselineRevision = committed.Revision
+					lastCommittedETag = committed.CommittedETag
+					// Arm the bounded grace window on cold startup too, so OMC
+					// still converges if it boots while CPA is mid-hot-reload.
+					reloadGraceUntil = now.Add(reloadGrace)
+					identityCheckPending = true
+				} else {
+					configTransitioned := committed.StoredETag != lastBaselineETag ||
+						committed.Revision != lastBaselineRevision ||
+						(committed.CommittedETag != "" && committed.CommittedETag != lastCommittedETag)
+					if configTransitioned {
+						lastBaselineETag = committed.StoredETag
+						lastBaselineRevision = committed.Revision
+						if committed.CommittedETag != "" {
+							lastCommittedETag = committed.CommittedETag
+						}
+						reloadGraceUntil = now.Add(reloadGrace)
+						identityCheckPending = true
+					}
+				}
+			}
+			reloadGraceMu.Unlock()
 		},
 		Clone: cloneProjectedConfigState,
 		ProjectSafe: func(state projectedConfigState, _ uint64) any {
@@ -738,7 +798,7 @@ func (h *Handler) EnableStateCoordinator(ctx context.Context, opts StateCoordina
 			return fn(h.trackCoordinatorWrites(gateCtx))
 		},
 		IsWriteActive: func() bool {
-			return len(h.providerWrites.permits) > 0
+			return h.providerWrites.isBusy()
 		},
 		OnDomainOutcome: func(rec statecoord.PendingAuditRecord, flushErr error, _ projectedConfigState) {
 			h.recordDeferredDomainAudit(rec, flushErr)
@@ -759,93 +819,136 @@ func (h *Handler) EnableStateCoordinator(ctx context.Context, opts StateCoordina
 				})
 				*snapshot = rebaseProjectedConfigState(fresh, *snapshot, domains)
 			}
+			// Every registered domain writer calls keepStoredConfigChecked before
+			// mutating upstream state. When the baseline proved that ?raw=true
+			// shares the exact same strong SHA-256 ETag as /config.yaml (always
+			// true on real CPA v8.1.29+) and ctx carries a verification slot,
+			// enforce exact SHA-256 ETag equality on that pre-write ?raw=true read
+			// instead of spending a separate GET /v8/management/config.yaml round trip.
+			if snapshot.RawMatchesStoredETag && management.IsStrongETag(snapshot.StoredETag) && management.SetExpectedStoredETag(ctx, snapshot.StoredETag) {
+				return nil
+			}
 			client, err := h.capabilityClient(ctx)
 			if err != nil {
 				return err
 			}
 			return h.ensureSnapshotRevisionMatchesUpstream(ctx, client, snapshot.Revision)
 		},
-		AfterFlush: func(ctx context.Context, _ []statecoord.DomainKey) {
+		AfterFlush: func(ctx context.Context, domains []statecoord.DomainKey) {
 			h.afterConfigWriteSideEffects()
+			if h.shouldRefreshAuthFilesOnlyAfterFlush(domains) {
+				h.refreshCoordinatorAuthFilesBaseline(ctx)
+				return
+			}
 			h.refreshCoordinatorBaseline(ctx)
 		},
-		PrepareHasChanged: func(state projectedConfigState) func(context.Context) (bool, error) {
+		PrepareRefresh: func(state projectedConfigState, preparedBaselineGen uint64) func(context.Context) (projectedConfigState, bool, error) {
 			probe := extractStateRefreshProbe(state)
-			if !conditionalRefresh {
-				return func(ctx context.Context) (bool, error) {
-					client, err := h.capabilityClient(ctx)
-					if err != nil {
-						return false, err
+			return func(ctx context.Context) (projectedConfigState, bool, error) {
+				isScheduled := statecoord.IsScheduledRefresh(ctx)
+				isPush := statecoord.IsPushRefresh(ctx)
+				pushActive := h.isCPAPushRefreshActive()
+
+				// When CPA's live RESP subscription confirmed {"support_refresh":true},
+				// real-time {"refresh":true} frames wake reconciliation immediately on
+				// every reload or auth-file mutation; scheduled ticks drop to a 60s
+				// defensive safety net so idle gateways receive zero 5s polls.
+				if isScheduled && !probe.needsReload && pushActive {
+					now := nowFn()
+					reloadGraceMu.Lock()
+					lastSafety := lastPushSafetyCheckAt
+					awaitingIndex := identityCheckPending && probe.hasUnindexedEnabled
+					reloadGraceMu.Unlock()
+					if !awaitingIndex && !lastSafety.IsZero() && now.Before(lastSafety.Add(defaultPushRefreshSafetyInterval)) {
+						return projectedConfigState{}, false, nil
 					}
-					return fullConfigCheck(ctx, client, probe)
 				}
-			}
-			checkMode := reloadWatch.nextCheckMode(probe)
-			return func(ctx context.Context) (bool, error) {
+
 				if probe.needsReload {
-					return true, nil
+					fresh, err := h.loadUpstreamProjectedStateWithBase(ctx, &probe, nil, false)
+					if err != nil {
+						return projectedConfigState{}, false, err
+					}
+					return fresh, true, nil
 				}
+
 				client, err := h.capabilityClient(ctx)
 				if err != nil {
-					return false, err
+					return projectedConfigState{}, false, err
 				}
-				if !management.IsStrongETag(probe.storedETag) {
-					changed, checkErr := fullConfigCheck(ctx, client, probe)
-					if checkErr == nil && !changed {
-						reloadWatch.recordUnchanged(probe, checkMode)
+
+				recordSafetyCheck := func() {
+					if isScheduled && pushActive {
+						reloadGraceMu.Lock()
+						if lastBaselineGen == preparedBaselineGen {
+							lastPushSafetyCheckAt = nowFn()
+						}
+						reloadGraceMu.Unlock()
 					}
-					return changed, checkErr
 				}
-				if checkMode == runtimeCheckModeSlowAudit {
-					runtimeRevision, err := client.RuntimeConfigRevision(ctx)
+
+				if !conditionalRefresh || !management.IsStrongETag(probe.storedETag) {
+					changed, err := fullConfigCheck(ctx, client, probe)
 					if err != nil {
-						return false, err
+						return projectedConfigState{}, false, err
 					}
-					if runtimeRevision == "" || runtimeRevision != probe.runtimeRevision {
-						return true, nil
+					if changed {
+						fresh, loadErr := h.loadUpstreamProjectedStateWithBase(ctx, &probe, nil, false)
+						if loadErr != nil {
+							return projectedConfigState{}, false, loadErr
+						}
+						return fresh, true, nil
 					}
-					authIndexesChanged, err := providerAuthIndexesChanged(ctx, client, probe)
-					if err != nil {
-						return false, err
+					fresh, idChanged, idErr := checkRuntimeIdentity(ctx, client, probe, preparedBaselineGen, isPush)
+					if idErr == nil && !idChanged {
+						recordSafetyCheck()
 					}
-					if authIndexesChanged {
-						return true, nil
-					}
-					reloadWatch.recordUnchanged(probe, checkMode)
-					return false, nil
+					return fresh, idChanged, idErr
 				}
+
+				// On scheduled ticks, if another organic config read (ConfigView /
+				// ConfigYAML) already verified the exact same strong ETag within the
+				// refresh interval, skip the redundant ConfigETagCheck probe.
+				if isScheduled && useWallClock && !pushActive {
+					if obsETag, obsAt := client.LastObservedConfigETag(); obsETag == probe.storedETag && !obsAt.IsZero() && time.Since(obsAt) < effectiveRefreshInterval {
+						return checkRuntimeIdentity(ctx, client, probe, preparedBaselineGen, false)
+					}
+				}
+
 				etagResult, err := client.ConfigETagCheck(ctx, probe.storedETag)
 				if err != nil {
-					return false, err
+					return projectedConfigState{}, false, err
 				}
 				if !etagResult.Reliable {
-					changed, checkErr := fullConfigCheck(ctx, client, probe)
-					if checkErr == nil && !changed {
-						reloadWatch.recordUnchanged(probe, checkMode)
+					changed, err := fullConfigCheck(ctx, client, probe)
+					if err != nil {
+						return projectedConfigState{}, false, err
 					}
-					return changed, checkErr
+					if changed {
+						fresh, loadErr := h.loadUpstreamProjectedStateWithBase(ctx, &probe, nil, false)
+						if loadErr != nil {
+							return projectedConfigState{}, false, loadErr
+						}
+						return fresh, true, nil
+					}
+					fresh, idChanged, idErr := checkRuntimeIdentity(ctx, client, probe, preparedBaselineGen, isPush)
+					if idErr == nil && !idChanged {
+						recordSafetyCheck()
+					}
+					return fresh, idChanged, idErr
 				}
 				if etagResult.Changed {
-					return true, nil
+					fresh, loadErr := h.loadUpstreamProjectedStateWithBase(ctx, &probe, nil, false)
+					if loadErr != nil {
+						return projectedConfigState{}, false, loadErr
+					}
+					return fresh, true, nil
 				}
-				if checkMode == runtimeCheckModeFastWatch {
-					runtimeRevision, err := client.RuntimeConfigRevision(ctx)
-					if err != nil {
-						return false, err
-					}
-					if runtimeRevision == "" || runtimeRevision != probe.runtimeRevision {
-						return true, nil
-					}
-					authIndexesChanged, err := providerAuthIndexesChanged(ctx, client, probe)
-					if err != nil {
-						return false, err
-					}
-					if authIndexesChanged {
-						return true, nil
-					}
+				fresh, idChanged, idErr := checkRuntimeIdentity(ctx, client, probe, preparedBaselineGen, isPush)
+				if idErr == nil && !idChanged {
+					recordSafetyCheck()
 				}
-				reloadWatch.recordUnchanged(probe, checkMode)
-				return false, nil
+				return fresh, idChanged, idErr
 			}
 		},
 		AfterRefresh: h.afterConfigWriteSideEffects,
@@ -911,6 +1014,8 @@ func (h *Handler) registerCoordinatorDomains(coord *statecoord.Coordinator[proje
 		CleanPending: func(state *projectedConfigState, _ statecoord.DomainKey, flushed projectedConfigState) {
 			for key, flushedEntry := range flushed.PendingScalars {
 				if cur, ok := state.PendingScalars[key]; ok && cur.Seq <= flushedEntry.Seq {
+					// Apply committed overlapping scalars only when no newer edit superseded them.
+					management.ApplyScalarToRoutingSettings(&state.RoutingSettings, key, flushedEntry.Value)
 					delete(state.PendingScalars, key)
 				}
 			}
@@ -1022,18 +1127,75 @@ func (h *Handler) registerCoordinatorDomains(coord *statecoord.Coordinator[proje
 			if err != nil {
 				return err
 			}
-			for targetKey, toggle := range pendingMap {
-				idx, ok := familyToggleTarget(snapshot.ConfigFamilies[family], liveEntries, targetKey)
-				if !ok {
-					return management.ErrConfigChanged
+			targetKeys := make([]string, 0, len(pendingMap))
+			for targetKey := range pendingMap {
+				targetKeys = append(targetKeys, targetKey)
+			}
+			sort.Slice(targetKeys, func(i, j int) bool {
+				left, right := pendingMap[targetKeys[i]], pendingMap[targetKeys[j]]
+				if left.Seq != right.Seq {
+					return left.Seq < right.Seq
 				}
-				liveEntries[idx].ExcludedModels = management.SetExcludedAll(liveEntries[idx].ExcludedModels, toggle.Disabled)
+				return targetKeys[i] < targetKeys[j]
+			})
+			succeededMembers := make(map[string]bool, len(targetKeys))
+			failedMembers := make(map[string]error)
+			appliedCount := 0
+			for _, targetKey := range targetKeys {
+				toggle := pendingMap[targetKey]
+				memberScope := toggle.ExpectedMemberScope
+				if memberScope == "" {
+					memberScope = familyToggleTargetScope(family, snapshot.ConfigFamilies[family], targetKey)
+				}
+				memberKey := ""
+				if memberScope != "" {
+					memberKey = familyToggleScopeKey(memberScope)
+				}
+				idx, ok := familyToggleTarget(family, snapshot.ConfigFamilies[family], liveEntries, targetKey, toggle.ExpectedMemberScope)
+				if !ok {
+					if memberKey != "" {
+						failedMembers[memberKey] = management.ErrConfigChanged
+					} else {
+						failedMembers[targetKey] = management.ErrConfigChanged
+					}
+					continue
+				}
+				candidate := liveEntries[idx].Clone()
+				candidate.ExcludedModels = management.SetExcludedAll(candidate.ExcludedModels, toggle.Disabled)
+				others := make([]management.ConfigAPIKey, 0, len(liveEntries)-1)
+				others = append(others, liveEntries[:idx]...)
+				others = append(others, liveEntries[idx+1:]...)
+				if hasIndistinguishableVisibleSibling(family, []management.ConfigAPIKey{candidate}, others) {
+					if memberKey != "" {
+						failedMembers[memberKey] = management.ErrConfigChanged
+					} else {
+						failedMembers[targetKey] = management.ErrConfigChanged
+					}
+					continue
+				}
+				liveEntries[idx].ExcludedModels = candidate.ExcludedModels
+				if memberKey != "" {
+					succeededMembers[memberKey] = true
+				}
+				appliedCount++
 			}
-			if err := client.UpdateConfigAPIKeys(ctx, family, liveEntries); err != nil {
-				return err
+			if appliedCount > 0 {
+				if err := client.UpdateConfigAPIKeys(ctx, family, liveEntries); err != nil {
+					return err
+				}
+				h.providerKeyMasks.invalidate()
+				h.identityArchive.reset()
 			}
-			h.providerKeyMasks.invalidate()
-			h.identityArchive.reset()
+			if len(failedMembers) > 0 {
+				if appliedCount > 0 {
+					return &statecoord.PartialFlushError{
+						Err:              management.ErrConfigChanged,
+						SucceededMembers: succeededMembers,
+						FailedMembers:    failedMembers,
+					}
+				}
+				return management.ErrConfigChanged
+			}
 			return nil
 		},
 		CleanPending: func(state *projectedConfigState, key statecoord.DomainKey, flushed projectedConfigState) {
@@ -1169,8 +1331,12 @@ func (h *Handler) registerCoordinatorDomains(coord *statecoord.Coordinator[proje
 			h.stateCoord.UpdateBaseline(func(state *projectedConfigState, _ []statecoord.DomainKey) {
 				state.CommittedETag = ""
 			})
-			return h.operationsService().SetManualCredentialStatusUnderGate(ctx, client,
+			patchErr := h.operationsService().SetManualCredentialStatusUnderGate(ctx, client,
 				operations.CredentialTarget{Name: pending.Name, AuthIndex: pending.AuthIndex}, pending.Disabled, "")
+			// Advance read-cache generations on both outcomes: a failed PATCH response can
+			// still follow an applied upstream change, and invalidating on rejection is harmless.
+			h.invalidateReadCachesForScopes("management-auth-files", "management-quota")
+			return patchErr
 		},
 		CleanPending: func(state *projectedConfigState, key statecoord.DomainKey, flushed projectedConfigState) {
 			selector := strings.TrimPrefix(string(key), stateDomainAuthFileStatusPrefix)
@@ -1189,6 +1355,242 @@ func (h *Handler) invalidateClientKeyCatalog() {
 	h.agent.catalogMu.Unlock()
 }
 
+// SetCPAPushRefreshStatus registers a callback reporting whether CPA's live
+// RESP usage subscription is active and confirmed {"support_refresh":true}.
+func (h *Handler) SetCPAPushRefreshStatus(fn func() bool) {
+	if h == nil {
+		return
+	}
+	if fn == nil {
+		h.cpaPushRefreshActive.Store(nil)
+		return
+	}
+	h.cpaPushRefreshActive.Store(&fn)
+}
+
+func (h *Handler) isCPAPushRefreshActive() bool {
+	if h == nil {
+		return false
+	}
+	fnPtr := h.cpaPushRefreshActive.Load()
+	return fnPtr != nil && *fnPtr != nil && (*fnPtr)()
+}
+
+// OnCPARefreshSignal handles a real-time {"refresh":true} control frame emitted
+// by CPA after finishing a config hot reload or auth-file mutation. It closes
+// any pending credential-model reload grace window, advances read caches, and
+// wakes StateCoordinator reconciliation immediately.
+func (h *Handler) OnCPARefreshSignal() {
+	if h == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if client, err := h.capabilityClient(ctx); err == nil && client != nil {
+		client.NotifyCPAReloadCompleted()
+	}
+	h.invalidateReadCachesForScopes("management-auth-files")
+	if h.readCaches != nil {
+		h.readCaches.healthz.Invalidate()
+	}
+	if h.stateCoord != nil {
+		h.stateCoord.TriggerRefresh()
+	}
+}
+
+func (h *Handler) shouldRefreshAuthFilesOnlyAfterFlush(domains []statecoord.DomainKey) bool {
+	if h == nil || h.stateCoord == nil || len(domains) == 0 {
+		return false
+	}
+	selectors := make([]string, 0, len(domains))
+	for _, domain := range domains {
+		raw := string(domain)
+		if !strings.HasPrefix(raw, stateDomainAuthFileStatusPrefix) {
+			return false
+		}
+		selectors = append(selectors, strings.TrimPrefix(raw, stateDomainAuthFileStatusPrefix))
+	}
+	env, ready, err := statecoord.PeekTyped(h.stateCoord, func(state projectedConfigState, _ uint64) (bool, error) {
+		if state.AuthFilesUnavailable || state.IsBaselineUnknown {
+			return false, nil
+		}
+		for _, sel := range selectors {
+			matched := false
+			for _, file := range state.AuthFiles {
+				if encodeAuthFileSelector(file.Name, file.AuthIndex) == sel ||
+					(file.AuthIndex != "" && encodeAuthFileSelector(file.Name, "") == sel) {
+					if file.RuntimeOnly {
+						return false, nil
+					}
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				return false, nil
+			}
+		}
+		return true, nil
+	})
+	return err == nil && ready && env.Data
+}
+
+func (h *Handler) refreshCoordinatorAuthFilesBaseline(ctx context.Context) {
+	if h.stateCoord == nil {
+		return
+	}
+	readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	client, err := h.capabilityClient(readCtx)
+	if err != nil {
+		h.refreshCoordinatorBaseline(ctx)
+		return
+	}
+	resp, err := client.AuthFiles(management.WithFreshAuthFiles(readCtx))
+	if err != nil {
+		h.refreshCoordinatorBaseline(ctx)
+		return
+	}
+	freshFiles := resp.Files
+	if freshFiles == nil {
+		freshFiles = []management.AuthFile{}
+	}
+	h.stateCoord.UpdateBaseline(func(state *projectedConfigState, dirty []statecoord.DomainKey) {
+		state.AuthFiles = management.CloneAuthFiles(freshFiles)
+		state.AuthFilesUnavailable = false
+		for _, domain := range dirty {
+			if !strings.HasPrefix(string(domain), stateDomainAuthFileStatusPrefix) {
+				continue
+			}
+			selector := strings.TrimPrefix(string(domain), stateDomainAuthFileStatusPrefix)
+			entry, ok := state.PendingAuthStatus[selector]
+			if !ok {
+				continue
+			}
+			for idx := range state.AuthFiles {
+				file := &state.AuthFiles[idx]
+				if file.Name == entry.Name && (entry.AuthIndex == "" || file.AuthIndex == entry.AuthIndex) {
+					file.Disabled = entry.Disabled
+				}
+			}
+		}
+	})
+}
+
+// refreshCoordinatorAfterDirectWrite reloads and installs a warm baseline in
+// StateCoordinator after a direct synchronous config/routing write under the
+// write gate. When savedYAML/savedMeta were already read back by the writer,
+// they are reused directly so no duplicate GET /config.yaml or ?raw=true occurs.
+// Returns true only when ReplaceBaseline installed the fresh baseline; on any
+// failure or concurrent dirty mutation it invalidates StateCoordinator and
+// returns false.
+func (h *Handler) refreshCoordinatorAfterDirectWrite(ctx context.Context, savedYAML string, savedMeta management.ResponseMeta) bool {
+	if h == nil || h.stateCoord == nil {
+		return false
+	}
+	knownV8 := false
+	prevRawMatches := false
+	if env, ready, err := statecoord.PeekTyped(h.stateCoord, func(state projectedConfigState, _ uint64) ([2]bool, error) {
+		return [2]bool{state.StoredLayout == storedConfigLayoutV8, state.RawMatchesStoredETag}, nil
+	}); err == nil && ready {
+		knownV8 = env.Data[0]
+		prevRawMatches = env.Data[1]
+	}
+	var prevHint *stateRefreshProbe
+	if prevRawMatches {
+		prevHint = &stateRefreshProbe{rawMatchesStoredETag: true}
+	}
+	var prefetched *prefetchedConfigState
+	if savedYAML != "" {
+		prefetched = &prefetchedConfigState{
+			yamlDoc:  savedYAML,
+			yamlMeta: savedMeta,
+			hasYAML:  true,
+		}
+	}
+	reloadCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	fresh, err := h.loadUpstreamProjectedStateWithBase(reloadCtx, prevHint, prefetched, knownV8)
+	if err != nil {
+		h.invalidateCoordinator(stateConfigScopes...)
+		return false
+	}
+	h.invalidateReadCachesForScopes(stateConfigScopes...)
+	return h.stateCoord.ReplaceBaseline(fresh, stateConfigScopes...)
+}
+
+// updateCoordinatorAuthFile patches a single verified credential entry in
+// StateCoordinator's warm AuthFiles slice without discarding the rest of the
+// projected configuration state, and broadcasts a scoped state_sync event.
+// When expectedBaseGen is non-zero and no longer matches the current baseline
+// generation, or when the entry is absent or changed auth_index, it invalidates
+// the affected scopes instead of writing older metadata over a newer baseline.
+func (h *Handler) updateCoordinatorAuthFile(updated management.AuthFile, expectedBaseGen uint64) {
+	scopes := []string{"management-auth-files", "management-routing", "management-quota", stateScopeIdentityDirectory}
+	if h == nil {
+		return
+	}
+	h.invalidateReadCachesForScopes(scopes...)
+	if h.stateCoord == nil {
+		return
+	}
+	if expectedBaseGen > 0 && h.stateCoord.BaselineGen() != expectedBaseGen {
+		h.stateCoord.Invalidate(scopes...)
+		return
+	}
+	replaced := false
+	staleOrConflict := false
+	applied := h.stateCoord.UpdateBaseline(func(state *projectedConfigState, dirty []statecoord.DomainKey) {
+		if state.AuthFilesUnavailable {
+			staleOrConflict = true
+			return
+		}
+		if expectedBaseGen > 0 && h.stateCoord.BaselineGen() != expectedBaseGen {
+			staleOrConflict = true
+			return
+		}
+		cloned := management.CloneAuthFiles([]management.AuthFile{updated})[0]
+		for _, domain := range dirty {
+			if !strings.HasPrefix(string(domain), stateDomainAuthFileStatusPrefix) {
+				continue
+			}
+			selector := strings.TrimPrefix(string(domain), stateDomainAuthFileStatusPrefix)
+			entry, ok := state.PendingAuthStatus[selector]
+			if !ok {
+				continue
+			}
+			if cloned.Name == entry.Name && (entry.AuthIndex == "" || cloned.AuthIndex == entry.AuthIndex) {
+				cloned.Disabled = entry.Disabled
+			}
+		}
+		for idx := range state.AuthFiles {
+			cur := state.AuthFiles[idx]
+			if cur.Name != cloned.Name {
+				continue
+			}
+			if cloned.AuthIndex != "" && cur.AuthIndex != "" && cur.AuthIndex != cloned.AuthIndex {
+				// Same file name now carries a different runtime auth_index;
+				// invalidate so consoles never observe a duplicate stale identity.
+				staleOrConflict = true
+				return
+			}
+			state.AuthFiles[idx] = cloned
+			replaced = true
+			break
+		}
+		if !replaced {
+			// Entry is no longer present in the current baseline; invalidate
+			// rather than resurrecting a removed credential.
+			staleOrConflict = true
+		}
+	})
+	if applied && replaced && !staleOrConflict {
+		h.stateCoord.Notify(scopes...)
+		return
+	}
+	h.stateCoord.Invalidate(scopes...)
+}
+
 // refreshCoordinatorBaseline publishes the complete upstream baseline, not
 // just its YAML/revision. Newer mutations queued during the flush remain explicit
 // overlays; unrelated projections must never keep data from an older revision.
@@ -1198,7 +1600,19 @@ func (h *Handler) refreshCoordinatorBaseline(ctx context.Context) {
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	fresh, err := h.loadUpstreamProjectedState(ctx)
+	knownV8 := false
+	prevRawMatches := false
+	if env, ready, err := statecoord.PeekTyped(h.stateCoord, func(state projectedConfigState, _ uint64) ([2]bool, error) {
+		return [2]bool{state.StoredLayout == storedConfigLayoutV8, state.RawMatchesStoredETag}, nil
+	}); err == nil && ready {
+		knownV8 = env.Data[0]
+		prevRawMatches = env.Data[1]
+	}
+	var prevHint *stateRefreshProbe
+	if prevRawMatches {
+		prevHint = &stateRefreshProbe{rawMatchesStoredETag: true}
+	}
+	fresh, err := h.loadUpstreamProjectedStateWithBase(ctx, prevHint, nil, knownV8)
 	if err != nil {
 		// Do not validate newer intents against the revision from before our own
 		// accepted save. Recover its certified baseline before the next batch.
@@ -1241,9 +1655,11 @@ func rebaseProjectedConfigState(fresh, pending projectedConfigState, dirty []sta
 			fresh.PendingScalars = maps.Clone(pending.PendingScalars)
 			for key, entry := range fresh.PendingScalars {
 				management.ApplyScalarToDTO(&fresh.Scalars, key, entry.Value)
+				management.ApplyScalarToRoutingSettings(&fresh.RoutingSettings, key, entry.Value)
 			}
 		case domain == stateDomainClientKeys:
 			fresh.ClientKeys = slices.Clone(pending.ClientKeys)
+			fresh.ManagementKeyCount = len(fresh.ClientKeys)
 		case domain == stateDomainOpenAICompat:
 			fresh.PendingOpenAIToggles = clonePendingProviderToggles(pending.PendingOpenAIToggles)
 			for idx := range fresh.OpenAICompat {
@@ -1259,13 +1675,24 @@ func rebaseProjectedConfigState(fresh, pending projectedConfigState, dirty []sta
 			}
 			fresh.PendingFamilyToggles[family] = make(map[string]pendingProviderToggle, len(pending.PendingFamilyToggles[family]))
 			for selector, toggle := range pending.PendingFamilyToggles[family] {
-				idx, ok := familyToggleTarget(pending.ConfigFamilies[family], fresh.ConfigFamilies[family], selector)
+				if toggle.ExpectedMemberScope == "" {
+					toggle.ExpectedMemberScope = familyToggleTargetScope(family, pending.ConfigFamilies[family], selector)
+				}
+				idx, ok := familyToggleTarget(family, pending.ConfigFamilies[family], fresh.ConfigFamilies[family], selector, toggle.ExpectedMemberScope)
 				if !ok {
-					fresh.PendingFamilyToggles[family][selector] = toggle
+					nextKey := selector
+					if _, collision := fresh.PendingFamilyToggles[family][nextKey]; collision && toggle.ExpectedMemberScope != "" {
+						nextKey = familyToggleScopeKey(toggle.ExpectedMemberScope)
+					}
+					fresh.PendingFamilyToggles[family][nextKey] = toggle
 					continue
 				}
 				entry := &fresh.ConfigFamilies[family][idx]
-				fresh.PendingFamilyToggles[family][familyToggleSelector(idx, entry.AuthIndex, entry.APIKey)] = toggle
+				nextKey := familyToggleSelector(idx, entry.AuthIndex, entry.APIKey)
+				if _, collision := fresh.PendingFamilyToggles[family][nextKey]; collision && toggle.ExpectedMemberScope != "" {
+					nextKey = familyToggleScopeKey(toggle.ExpectedMemberScope)
+				}
+				fresh.PendingFamilyToggles[family][nextKey] = toggle
 				entry.ExcludedModels = management.SetExcludedAll(entry.ExcludedModels, toggle.Disabled)
 			}
 		case strings.HasPrefix(string(domain), stateDomainOAuthAliasesPrefix):
@@ -1308,32 +1735,202 @@ func rebaseProjectedConfigState(fresh, pending projectedConfigState, dirty []sta
 }
 
 func (h *Handler) loadUpstreamProjectedState(ctx context.Context) (projectedConfigState, error) {
+	return h.loadUpstreamProjectedStateWithBase(ctx, nil, nil, false)
+}
+
+func (h *Handler) loadUpstreamProjectedStateWithBase(
+	ctx context.Context,
+	prev *stateRefreshProbe,
+	prefetched *prefetchedConfigState,
+	knownV8Layout bool,
+) (projectedConfigState, error) {
 	client, err := h.capabilityClient(ctx)
 	if err != nil {
 		return projectedConfigState{}, err
 	}
 
-	runtimeRevision, err := client.RuntimeConfigRevision(ctx)
-	if err != nil {
-		return projectedConfigState{}, err
+	var (
+		baselineYAML           string
+		yamlMeta               management.ResponseMeta
+		hasYAML                bool
+		configView             map[string]any
+		configMeta             management.ResponseMeta
+		storedLayout           = storedConfigLayoutUnknown
+		storedRawYAML          string
+		hasStoredLayout        bool
+		authFiles              []management.AuthFile
+		authFilesUnavailable   bool
+		hasAuthFiles           bool
+		reusePrevYAML          bool
+		verifiedStrongETagPair bool
+	)
+
+	if knownV8Layout {
+		storedLayout = storedConfigLayoutV8
+		hasStoredLayout = true
 	}
-	baselineYAML, meta, err := client.ConfigYAMLWithMeta(ctx)
-	if err != nil {
-		return projectedConfigState{}, err
+	if prefetched != nil {
+		if prefetched.configView != nil {
+			configView = prefetched.configView
+			configMeta = prefetched.configMeta
+		}
+		if prefetched.hasAuthFiles {
+			authFiles = prefetched.authFiles
+			hasAuthFiles = true
+		}
+		if prefetched.hasYAML {
+			baselineYAML = prefetched.yamlDoc
+			yamlMeta = prefetched.yamlMeta
+			hasYAML = true
+		}
 	}
-	configView, _, err := client.ConfigView(ctx)
-	if err != nil {
-		return projectedConfigState{}, err
+
+	if configView != nil && prev != nil {
+		prefetchedETag := strings.TrimSpace(configMeta.Header.Get("ETag"))
+		if management.IsStrongETag(prefetchedETag) && prefetchedETag == prev.storedETag && prev.viewYAML != "" && prev.storedLayout != storedConfigLayoutUnknown {
+			baselineYAML = prev.viewYAML
+			yamlMeta = configMeta
+			storedLayout = prev.storedLayout
+			hasStoredLayout = true
+			hasYAML = true
+			reusePrevYAML = true
+		}
 	}
+
+	if !reusePrevYAML {
+		if configView == nil {
+			// Ensure v8 capability probe has run once on cold clients so gateways
+			// emitting strong SHA-256 ETags on /config and /config-version
+			// immediately take the 1-RTT parallel path.
+			if !client.HasStrongConfigViewETag() {
+				_ = client.ManagementAPI(ctx)
+			}
+			if client.HasStrongConfigViewETag() {
+				var (
+					fetchWG   sync.WaitGroup
+					yamlErr   error
+					configErr error
+				)
+				if !hasYAML {
+					fetchWG.Go(func() {
+						baselineYAML, yamlMeta, yamlErr = client.ConfigYAMLWithMeta(ctx)
+					})
+				}
+				fetchWG.Go(func() {
+					configView, configMeta, configErr = client.ConfigView(ctx)
+				})
+				if !hasStoredLayout {
+					fetchWG.Go(func() {
+						if isV8, rawDoc, errLayout := client.IsStoredConfigV8(ctx); errLayout == nil {
+							storedRawYAML = rawDoc
+							storedLayout = storedConfigLayoutLegacy
+							if isV8 {
+								storedLayout = storedConfigLayoutV8
+							}
+						}
+						hasStoredLayout = true
+					})
+				}
+				if !hasAuthFiles {
+					fetchWG.Go(func() {
+						filesResp, errFiles := client.AuthFiles(management.WithFreshAuthFiles(ctx))
+						if errFiles != nil {
+							authFilesUnavailable = true
+						} else {
+							authFiles = filesResp.Files
+						}
+						hasAuthFiles = true
+					})
+				}
+				fetchWG.Wait()
+				if yamlErr != nil {
+					return projectedConfigState{}, yamlErr
+				}
+				if configErr != nil {
+					return projectedConfigState{}, configErr
+				}
+			} else {
+				// Gateways without strong ETags keep the sequential baseline-YAML
+				// bracket so mid-flight edits are detected by comparing before/after YAML.
+				if !hasYAML {
+					baselineYAML, yamlMeta, err = client.ConfigYAMLWithMeta(ctx)
+					if err != nil {
+						return projectedConfigState{}, err
+					}
+				}
+				configView, configMeta, err = client.ConfigView(ctx)
+				if err != nil {
+					return projectedConfigState{}, err
+				}
+			}
+		} else {
+			var (
+				fetchWG sync.WaitGroup
+				yamlErr error
+			)
+			if !hasYAML {
+				fetchWG.Go(func() {
+					baselineYAML, yamlMeta, yamlErr = client.ConfigYAMLWithMeta(ctx)
+				})
+			}
+			if !hasStoredLayout {
+				fetchWG.Go(func() {
+					if isV8, rawDoc, errLayout := client.IsStoredConfigV8(ctx); errLayout == nil {
+						storedRawYAML = rawDoc
+						storedLayout = storedConfigLayoutLegacy
+						if isV8 {
+							storedLayout = storedConfigLayoutV8
+						}
+					}
+					hasStoredLayout = true
+				})
+			}
+			if !hasAuthFiles {
+				fetchWG.Go(func() {
+					filesResp, errFiles := client.AuthFiles(management.WithFreshAuthFiles(ctx))
+					if errFiles != nil {
+						authFilesUnavailable = true
+					} else {
+						authFiles = filesResp.Files
+					}
+					hasAuthFiles = true
+				})
+			}
+			fetchWG.Wait()
+			if yamlErr != nil {
+				return projectedConfigState{}, yamlErr
+			}
+		}
+		configETag := strings.TrimSpace(configMeta.Header.Get("ETag"))
+		yamlETag := strings.TrimSpace(yamlMeta.Header.Get("ETag"))
+		if management.IsStrongETag(configETag) && management.IsStrongETag(yamlETag) {
+			if configETag != yamlETag {
+				return projectedConfigState{}, management.ErrConfigChanged
+			}
+			verifiedStrongETagPair = true
+		}
+	}
+
 	scalars := management.ConfigScalarsFromView(configView)
+	routingSettings := management.RoutingSettingsFromView(configView)
 	clientKeys := management.ClientAPIKeysFromView(configView)
+	managementKeyCount, providerKeyCount := countConfiguredKeys(configView)
+	rawProxyURL := ""
+	if rawProxy, ok := management.ValueAt(configView, []string{"requests", "proxy-url"}); ok && rawProxy != nil {
+		if str, isStr := rawProxy.(string); isStr {
+			rawProxyURL = strings.TrimSpace(str)
+		}
+	}
+	rawGitHubToken := management.GitHubTokenFromView(configView)
+	if rawGitHubToken == "" && baselineYAML != "" {
+		if parsedToken, parseErr := extractGitHubTokenFromYAML(baselineYAML); parseErr == nil {
+			rawGitHubToken = parsedToken
+		}
+	}
 
 	var (
-		wg                         sync.WaitGroup
 		viewYAML                   = baselineYAML
-		storedLayout               = storedConfigLayoutUnknown
 		openAICompat               []management.OpenAICompatibility
-		openAIRuntime              bool
 		openAIFailed               bool
 		oauthAliases               = map[string][]managementOAuthModelAlias{}
 		oauthAliasesUnavailable    bool
@@ -1341,141 +1938,170 @@ func (h *Handler) loadUpstreamProjectedState(ctx context.Context) (projectedConf
 		oauthExcludedUnavailable   bool
 		oauthErrorRules            = map[string][]ProviderErrorRuleDTO{}
 		oauthErrorRulesUnavailable bool
-		authFiles                  []management.AuthFile
-		authFilesUnavailable       bool
 		familyEntries              = make([][]management.ConfigAPIKey, len(providerConfigFamilies))
-		familyFallback             = make([]bool, len(providerConfigFamilies))
 		familyFailed               = make([]bool, len(providerConfigFamilies))
 	)
 
-	wg.Go(func() {
-		if isV8, _, errLayout := client.IsStoredConfigV8(ctx); errLayout == nil {
-			storedLayout = storedConfigLayoutLegacy
-			if isV8 {
-				storedLayout = storedConfigLayoutV8
-			}
-		}
-	})
+	configETag := strings.TrimSpace(configMeta.Header.Get("ETag"))
+	directRootComplete := management.IsAuthoritativeV8ConfigView(configView, configETag) &&
+		management.HasAPIKeysSection(configView) &&
+		management.HasOAuthSection(configView)
+	apiKeysView, apiKeysETag, hasAPIKeysView := client.ResolveAuthoritativeAPIKeysView(ctx, configView, configETag)
+	oauthView, hasOAuthView := client.ResolveAuthoritativeOAuthView(ctx, configView, configETag)
+	completeView := directRootComplete && hasAPIKeysView && hasOAuthView
 
-	wg.Go(func() {
-		entries, errCompat := client.EditableOpenAICompatibility(ctx)
-		if errCompat != nil {
-			openAIFailed = !management.IsMissingCapability(errCompat)
-			if runtime, runtimeErr := client.OpenAICompatibility(ctx); runtimeErr == nil {
-				for i := range runtime.Entries {
-					runtime.Entries[i].ConnectionPool = nil
-					for ki := range runtime.Entries[i].APIKeyEntries {
-						runtime.Entries[i].APIKeyEntries[ki].ConnectionPool = nil
-					}
-				}
-				openAICompat = runtime.Entries
-				openAIRuntime = true
-				return
-			} else if !management.IsMissingCapability(runtimeErr) {
-				openAIFailed = true
-			}
+	if hasAPIKeysView {
+		// Real CPA v8 root GET /v8/management/config includes all API-key families
+		// with runtime auth_index injected under one ConfigV8 lock, eliminating 8
+		// redundant subpath round trips.
+		if entries, errCompat := management.EditableOpenAICompatibilityFromView(apiKeysView, apiKeysETag); errCompat != nil {
+			openAIFailed = true
 		} else {
 			openAICompat = entries
 		}
-	})
-
-	for idx, spec := range providerConfigFamilies {
-		wg.Go(func() {
-			entries, errFam := client.EditableConfigAPIKeys(ctx, spec.Family)
-			if errFam != nil {
-				familyFailed[idx] = !management.IsMissingCapability(errFam)
-				if runtimeEntries, runtimeErr := client.ConfigAPIKeys(ctx, spec.Family); runtimeErr == nil {
-					for i := range runtimeEntries {
-						runtimeEntries[i].ConnectionPool = nil
-					}
-					familyEntries[idx] = runtimeEntries
-					familyFallback[idx] = true
-					return
-				} else if !management.IsMissingCapability(runtimeErr) {
-					familyFailed[idx] = true
-				}
-				return
+		for idx, spec := range providerConfigFamilies {
+			if entries, errFam := management.EditableConfigAPIKeysFromView(apiKeysView, apiKeysETag, spec.Family); errFam != nil {
+				familyFailed[idx] = true
+			} else {
+				familyEntries[idx] = entries
 			}
-			familyEntries[idx] = entries
-		})
-	}
-
-	wg.Go(func() {
-		rawAliases, errAlias := client.OAuthModelAliases(ctx)
-		if errAlias != nil {
-			if !management.IsMissingCapability(errAlias) {
-				oauthAliasesUnavailable = true
-			}
-			return
 		}
-		projected, projErr := projectManagementOAuthModelAliases(rawAliases)
-		if projErr != nil {
+	}
+	if hasOAuthView {
+		if rawAliases, errAlias := management.OAuthModelAliasesFromView(oauthView); errAlias != nil {
 			oauthAliasesUnavailable = true
-			return
+		} else if projected, projErr := projectManagementOAuthModelAliases(rawAliases); projErr != nil {
+			oauthAliasesUnavailable = true
+		} else {
+			oauthAliases = projected
 		}
-		oauthAliases = projected
-	})
-
-	wg.Go(func() {
-		rawExcluded, errExcl := client.OAuthExcludedModels(ctx)
-		if errExcl != nil {
-			if !management.IsMissingCapability(errExcl) {
-				oauthExcludedUnavailable = true
-			}
-			return
-		}
-		projected, projErr := projectManagementOAuthExcludedModels(rawExcluded)
-		if projErr != nil {
+		if rawExcluded, errExcl := management.OAuthExcludedModelsFromView(oauthView); errExcl != nil {
 			oauthExcludedUnavailable = true
-			return
+		} else if projected, projErr := projectManagementOAuthExcludedModels(rawExcluded); projErr != nil {
+			oauthExcludedUnavailable = true
+		} else {
+			oauthExcluded = projected
 		}
-		oauthExcluded = projected
-	})
-
-	wg.Go(func() {
-		rawRules, errRules := client.OAuthRequestScopedErrors(ctx)
-		if errRules != nil {
-			if !management.IsMissingCapability(errRules) {
-				oauthErrorRulesUnavailable = true
-			}
-			return
-		}
-		projected, projErr := projectManagementOAuthRequestScopedErrors(rawRules)
-		if projErr != nil {
+		if rawRules, errRules := management.OAuthRequestScopedErrorsFromView(oauthView); errRules != nil {
 			oauthErrorRulesUnavailable = true
-			return
+		} else if projected, projErr := projectManagementOAuthRequestScopedErrors(rawRules); projErr != nil {
+			oauthErrorRulesUnavailable = true
+		} else {
+			oauthErrorRules = projected
 		}
-		oauthErrorRules = projected
-	})
+	}
 
-	wg.Go(func() {
-		filesResp, errFiles := client.AuthFiles(ctx)
-		if errFiles != nil {
-			authFilesUnavailable = true
-			return
+	if !hasAPIKeysView || !hasOAuthView || !hasStoredLayout || !hasAuthFiles {
+		var wg sync.WaitGroup
+		if !hasStoredLayout {
+			wg.Go(func() {
+				if isV8, rawDoc, errLayout := client.IsStoredConfigV8(ctx); errLayout == nil {
+					storedRawYAML = rawDoc
+					storedLayout = storedConfigLayoutLegacy
+					if isV8 {
+						storedLayout = storedConfigLayoutV8
+					}
+				}
+			})
 		}
-		authFiles = filesResp.Files
-	})
+		if !hasAuthFiles {
+			wg.Go(func() {
+				filesResp, errFiles := client.AuthFiles(management.WithFreshAuthFiles(ctx))
+				if errFiles != nil {
+					authFilesUnavailable = true
+					return
+				}
+				authFiles = filesResp.Files
+			})
+		}
+		if !hasAPIKeysView {
+			wg.Go(func() {
+				entries, errCompat := client.EditableOpenAICompatibility(ctx)
+				if errCompat != nil {
+					// An unconfigured family is normalized to (nil, nil) inside
+					// configValueAtWithMeta on CPA's 404 {"error":"not_found"} marker;
+					// any returned error (including a plain 404/405/501 route failure)
+					// must mark the slice degraded so callers never archive live rows.
+					openAIFailed = true
+					return
+				}
+				openAICompat = entries
+			})
 
-	wg.Wait()
+			for idx, spec := range providerConfigFamilies {
+				wg.Go(func() {
+					entries, errFam := client.EditableConfigAPIKeys(ctx, spec.Family)
+					if errFam != nil {
+						familyFailed[idx] = true
+						return
+					}
+					familyEntries[idx] = entries
+				})
+			}
+		}
+		if !hasOAuthView {
+			wg.Go(func() {
+				rawAliases, errAlias := client.OAuthModelAliases(ctx)
+				if errAlias != nil {
+					if !management.IsMissingCapability(errAlias) {
+						oauthAliasesUnavailable = true
+					}
+					return
+				}
+				projected, projErr := projectManagementOAuthModelAliases(rawAliases)
+				if projErr != nil {
+					oauthAliasesUnavailable = true
+					return
+				}
+				oauthAliases = projected
+			})
 
-	currentYAML, currentMeta, err := client.ConfigYAMLWithMeta(ctx)
-	if err != nil {
-		return projectedConfigState{}, err
+			wg.Go(func() {
+				rawExcluded, errExcl := client.OAuthExcludedModels(ctx)
+				if errExcl != nil {
+					if !management.IsMissingCapability(errExcl) {
+						oauthExcludedUnavailable = true
+					}
+					return
+				}
+				projected, projErr := projectManagementOAuthExcludedModels(rawExcluded)
+				if projErr != nil {
+					oauthExcludedUnavailable = true
+					return
+				}
+				oauthExcluded = projected
+			})
+
+			wg.Go(func() {
+				rawRules, errRules := client.OAuthRequestScopedErrors(ctx)
+				if errRules != nil {
+					if !management.IsMissingCapability(errRules) {
+						oauthErrorRulesUnavailable = true
+					}
+					return
+				}
+				projected, projErr := projectManagementOAuthRequestScopedErrors(rawRules)
+				if projErr != nil {
+					oauthErrorRulesUnavailable = true
+					return
+				}
+				oauthErrorRules = projected
+			})
+		}
+		wg.Wait()
 	}
-	if currentYAML != baselineYAML || currentMeta.Header.Get("ETag") != meta.Header.Get("ETag") {
-		return projectedConfigState{}, management.ErrConfigChanged
-	}
-	currentRuntimeRevision, err := client.RuntimeConfigRevision(ctx)
-	if err != nil {
-		return projectedConfigState{}, err
-	}
-	if currentRuntimeRevision != runtimeRevision {
-		return projectedConfigState{}, management.ErrConfigChanged
+
+	if !(completeView && (reusePrevYAML || verifiedStrongETagPair)) {
+		currentYAML, currentMeta, err := client.ConfigYAMLWithMeta(management.WithFreshConfig(ctx))
+		if err != nil {
+			return projectedConfigState{}, err
+		}
+		if currentYAML != baselineYAML || currentMeta.Header.Get("ETag") != yamlMeta.Header.Get("ETag") {
+			return projectedConfigState{}, management.ErrConfigChanged
+		}
 	}
 
 	configFamilies := make(map[management.ConfigKeyFamily][]management.ConfigAPIKey, len(providerConfigFamilies))
-	runtimeOnlyFam := make(map[management.ConfigKeyFamily]bool)
 	failedFamilies := make(map[management.ConfigKeyFamily]bool)
 	anyProviderSliceFailed := openAIFailed
 	for idx, spec := range providerConfigFamilies {
@@ -1484,16 +2110,10 @@ func (h *Handler) loadUpstreamProjectedState(ctx context.Context) (projectedConf
 		} else {
 			configFamilies[spec.Family] = []management.ConfigAPIKey{}
 		}
-		if familyFallback[idx] || familyFailed[idx] {
-			runtimeOnlyFam[spec.Family] = true
-		}
 		if familyFailed[idx] {
 			failedFamilies[spec.Family] = true
 			anyProviderSliceFailed = true
 		}
-	}
-	if openAIFailed {
-		openAIRuntime = true
 	}
 	if openAICompat == nil {
 		openAICompat = []management.OpenAICompatibility{}
@@ -1502,29 +2122,47 @@ func (h *Handler) loadUpstreamProjectedState(ctx context.Context) (projectedConf
 		clientKeys = []string{}
 	}
 
-	safeYAML, err := configyaml.SanitizeSafeYAML(viewYAML)
-	if err != nil {
-		safeYAML = ""
+	var safeYAML, revision string
+	if reusePrevYAML && prev != nil {
+		safeYAML = prev.safeYAML
+		revision = prev.revision
+	} else {
+		var sanitizeErr error
+		safeYAML, sanitizeErr = configyaml.SanitizeSafeYAML(viewYAML)
+		if sanitizeErr != nil {
+			safeYAML = ""
+		}
+		revision = configyaml.ComputeRevision(viewYAML)
 	}
 	if authFiles == nil {
 		authFiles = []management.AuthFile{}
 	}
+	storedETag := yamlMeta.Header.Get("ETag")
+	rawMatchesStoredETag := false
+	if storedRawYAML != "" && management.IsStrongETag(storedETag) {
+		rawMatchesStoredETag = strings.EqualFold(strings.TrimSpace(storedETag), management.StoredConfigETag(storedRawYAML))
+	} else if (reusePrevYAML || knownV8Layout) && prev != nil {
+		rawMatchesStoredETag = prev.rawMatchesStoredETag
+	}
 	return projectedConfigState{
 		Scalars:                    scalars,
+		RoutingSettings:            routingSettings,
+		RawProxyURL:                rawProxyURL,
+		RawGitHubToken:             rawGitHubToken,
+		ManagementKeyCount:         managementKeyCount,
+		ProviderKeyCount:           providerKeyCount,
 		PendingScalars:             make(map[string]pendingScalarEntry),
 		ViewYAML:                   viewYAML,
 		SafeYAML:                   safeYAML,
-		Revision:                   configyaml.ComputeRevision(viewYAML),
-		RuntimeRevision:            runtimeRevision,
-		StoredETag:                 meta.Header.Get("ETag"),
+		Revision:                   revision,
+		StoredETag:                 storedETag,
+		RawMatchesStoredETag:       rawMatchesStoredETag,
 		StoredLayout:               storedLayout,
 		ClientKeys:                 clientKeys,
 		ConfigFamilies:             configFamilies,
-		RuntimeOnlyFam:             runtimeOnlyFam,
 		FailedProviderFamilies:     failedFamilies,
 		ProviderSliceFailed:        anyProviderSliceFailed,
 		OpenAICompat:               openAICompat,
-		OpenAIRuntime:              openAIRuntime,
 		OpenAISliceFailed:          openAIFailed,
 		OAuthAliases:               oauthAliases,
 		OAuthAliasesUnavailable:    oauthAliasesUnavailable,
@@ -1574,7 +2212,11 @@ func (h *Handler) flushCoordinatorUnderProviderGate(ctx context.Context) error {
 }
 
 func (h *Handler) invalidateCoordinator(scopes ...string) {
-	if h == nil || h.stateCoord == nil {
+	if h == nil {
+		return
+	}
+	h.invalidateReadCachesForScopes(scopes...)
+	if h.stateCoord == nil {
 		return
 	}
 	h.stateCoord.Invalidate(scopes...)
@@ -1637,6 +2279,7 @@ func (h *Handler) recordDeferredDomainAudit(rec statecoord.PendingAuditRecord, f
 }
 
 func (h *Handler) trackCoordinatorWrites(ctx context.Context) context.Context {
+	ctx = management.WithExpectedStoredETagSlot(ctx)
 	return management.WithConfigWriteObserver(ctx, func(etag string) {
 		h.stateCoord.UpdateBaseline(func(state *projectedConfigState, _ []statecoord.DomainKey) {
 			state.CommittedETag = etag
@@ -1644,25 +2287,54 @@ func (h *Handler) trackCoordinatorWrites(ctx context.Context) context.Context {
 	})
 }
 
-// Runtime auth indexes are regenerated by CPA. A queued toggle follows its
-// unique credential identity, never the first credential sharing a key.
-func familyToggleTarget(previous, current []management.ConfigAPIKey, selector string) (int, bool) {
+func familyToggleScopeKey(memberScope string) string {
+	sum := sha256.Sum256([]byte(memberScope))
+	return "scope:" + hex.EncodeToString(sum[:16])
+}
+
+func familyToggleMemberScope(family management.ConfigKeyFamily, entry management.ConfigAPIKey) string {
+	normalized := entry.Clone()
+	normalized.ExcludedModels = management.SetExcludedAll(normalized.ExcludedModels, false)
+	scope := management.ConfigKeyMemberIdentityScope(family, normalized)
+	if scope == "" {
+		return ""
+	}
+	return scope + "\x00" + entry.BaseURL
+}
+
+func familyToggleTargetScope(family management.ConfigKeyFamily, previous []management.ConfigAPIKey, selector string) string {
 	var target *management.ConfigAPIKey
 	for idx := range previous {
 		entry := &previous[idx]
 		if familyToggleSelector(idx, entry.AuthIndex, entry.APIKey) == selector {
 			if target != nil {
-				return 0, false
+				return ""
 			}
 			target = entry
 		}
 	}
-	if target == nil || target.APIKey == "" {
+	if target == nil {
+		return ""
+	}
+	return familyToggleMemberScope(family, *target)
+}
+
+// Runtime auth indexes are regenerated by CPA. A queued toggle follows only its
+// exact unique toggle-invariant member identity (ignoring only the "*" toggle
+// marker and preserving exact raw BaseURL), never a surviving sibling, a
+// replacement credential differing in priority or any other field, or a
+// recycled positional "idx:N" selector after a baseline rebase.
+func familyToggleTarget(family management.ConfigKeyFamily, previous, current []management.ConfigAPIKey, selector, expectedMemberScope string) (int, bool) {
+	targetScope := expectedMemberScope
+	if targetScope == "" {
+		targetScope = familyToggleTargetScope(family, previous, selector)
+	}
+	if targetScope == "" {
 		return 0, false
 	}
 	match := -1
 	for idx, entry := range current {
-		if entry.APIKey == target.APIKey && entry.BaseURL == target.BaseURL && entry.Prefix == target.Prefix {
+		if familyToggleMemberScope(family, entry) == targetScope {
 			if match >= 0 {
 				return 0, false
 			}
@@ -1712,11 +2384,27 @@ func (h *Handler) mutateCoordinatorWithAuditAndFlushCheck(
 	shouldFlushUnderGate func(context.Context) (bool, error),
 	mutateFn func(state *projectedConfigState) error,
 ) (uint64, error) {
+	return h.mutateCoordinatorWithAuditRecord(request, domain, action, targetType, targetID, details, shouldFlushUnderGate, func(state *projectedConfigState, _ *statecoord.PendingAuditRecord) error {
+		return mutateFn(state)
+	})
+}
+
+func (h *Handler) mutateCoordinatorWithAuditRecord(
+	request *http.Request,
+	domain statecoord.DomainKey,
+	action, targetType, targetID string,
+	details map[string]any,
+	shouldFlushUnderGate func(context.Context) (bool, error),
+	mutateFn func(state *projectedConfigState, audit *statecoord.PendingAuditRecord) error,
+) (uint64, error) {
 	ctx := request.Context()
 	rec := h.buildPendingAuditRecord(request, action, targetType, targetID, details)
+	wrappedMutate := func(state *projectedConfigState) error {
+		return mutateFn(state, &rec)
+	}
 	isSync := isSyncWriteRequested(request)
 	if !isSync && shouldFlushUnderGate == nil {
-		return h.stateCoord.MutateWithAudit(ctx, domain, &rec, mutateFn)
+		return h.stateCoord.MutateWithAudit(ctx, domain, &rec, wrappedMutate)
 	}
 	if err := h.providerWrites.acquire(ctx); err != nil {
 		return 0, err
@@ -1728,7 +2416,7 @@ func (h *Handler) mutateCoordinatorWithAuditAndFlushCheck(
 			return 0, err
 		}
 		if !shouldFlush {
-			return h.stateCoord.MutateWithAudit(ctx, domain, &rec, mutateFn)
+			return h.stateCoord.MutateWithAudit(ctx, domain, &rec, wrappedMutate)
 		}
 	}
 	h.configMu.Lock()
@@ -1736,7 +2424,7 @@ func (h *Handler) mutateCoordinatorWithAuditAndFlushCheck(
 	// Drain any pre-existing dirty domains before publishing this synchronous mutation so
 	// an unrelated earlier domain's flush failure is never misreported as this write failing.
 	_ = h.stateCoord.FlushWithinGate(h.trackCoordinatorWrites(request.Context()))
-	version, err := h.stateCoord.MutateWithAudit(request.Context(), domain, &rec, mutateFn)
+	version, err := h.stateCoord.MutateWithAudit(request.Context(), domain, &rec, wrappedMutate)
 	if err != nil {
 		return 0, err
 	}
@@ -1763,7 +2451,6 @@ func projectProviderItemsFromRaw(
 
 	compatCapabilities := providerPolicyCapabilitiesFor(openAICompatibilityFamily)
 	for i, entry := range openAICompat {
-		entry = entry.ProviderRuntimeView()
 		id := fmt.Sprintf("%s%d", openAICompatIDPrefix, i)
 		name := firstNonEmpty(entry.Name, "OpenAI Compatible")
 		if customNames != nil && customNames[id] != "" {
@@ -1805,6 +2492,7 @@ func projectProviderItemsFromRaw(
 				authIndex:     k.AuthIndex,
 				liveAuthIndex: k.AuthIndex,
 				apiKey:        k.APIKey,
+				accountID:     k.AccountID,
 				proxyURL:      k.ProxyURL,
 				weight:        k.Weight,
 			})
@@ -1813,6 +2501,7 @@ func projectProviderItemsFromRaw(
 				EffectiveConnectionPool: providerPoolSettingsDTO(management.MergeConnectionPools(entry.ConnectionPool, k.ConnectionPool)),
 				Index:                   ki,
 				APIKey:                  k.APIKey,
+				AccountID:               strings.TrimSpace(k.AccountID),
 				ProxyURL:                k.ProxyURL,
 				Weight:                  k.Weight,
 			})
@@ -1824,6 +2513,9 @@ func projectProviderItemsFromRaw(
 				APIKey: k,
 			})
 		}
+		if len(authIndexes) == 0 && strings.TrimSpace(entry.AuthIndex) != "" {
+			authIndexes = append(authIndexes, strings.TrimSpace(entry.AuthIndex))
+		}
 
 		isPromptCacheKeySupported := entry.SupportPromptCacheKey
 		items = append(items, ProviderItemDTO{
@@ -1834,6 +2526,8 @@ func projectProviderItemsFromRaw(
 			UpstreamName:    entry.Name,
 			Protocol:        "OpenAI Chat Completions",
 			BaseURL:         entry.BaseURL,
+			AccountID:       strings.TrimSpace(entry.AccountID),
+			KeyAccountIDs:   collectCompatKeyAccountIDs(entry.AccountID, entry.APIKeyEntries, len(entry.LegacyAPIKeys)),
 			Prefix:          entry.Prefix,
 			Priority:        entry.Priority,
 			DisableCooling:  entry.DisableCooling != nil && *entry.DisableCooling,
@@ -1861,4 +2555,4 @@ func projectProviderItemsFromRaw(
 	return items
 }
 
-var errRuntimeOnlyProviderSlice = errors.New("provider group ownership is unavailable from CPA; refusing uneditable status write")
+var errProviderToggleFallbackSync = errors.New("provider slice requires synchronous toggle write")

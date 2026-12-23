@@ -187,22 +187,52 @@ func ValueAt(view map[string]any, path []string) (any, bool) {
 // ConfigView returns CPA's v8 view of the stored configuration as JSON. It is
 // the stored document, not the runtime configuration: omitted settings stay
 // omitted. The overview layer must project it into a non-sensitive DTO before
-// sending anything to a browser.
+// sending anything to a browser. Concurrent callers at the same config write
+// sequence coalesce onto a single in-flight request (returning deep clones)
+// unless ctx carries WithFreshConfig.
 func (c *Client) ConfigView(ctx context.Context) (map[string]any, ResponseMeta, error) {
 	if c == nil {
 		return nil, ResponseMeta{}, errors.New("CPA client is not initialized")
 	}
-	readSeq := c.runtimeConfigReadSeq()
-	var response map[string]any
-	meta, err := c.DoJSONWithMeta(ctx, http.MethodGet, "/config", &response)
+	fetch := func(callCtx context.Context) (configViewFetchResult, error) {
+		readSeq := c.configReadSeq()
+		v8Gen := c.managementV8Gen()
+		var response map[string]any
+		meta, err := c.DoJSONWithMeta(callCtx, http.MethodGet, "/config", &response)
+		if err != nil {
+			return configViewFetchResult{meta: meta}, err
+		}
+		if response == nil {
+			response = map[string]any{}
+		}
+		if IsCompleteV8ConfigView(response) {
+			c.recordManagementV8IfGen(v8Gen)
+		}
+		c.observeConfigETagIfSeq(meta.Header.Get("ETag"), readSeq)
+		c.markStrongConfigViewETag(meta.Header.Get("ETag"))
+		return configViewFetchResult{view: response, meta: meta}, nil
+	}
+	if isFreshConfigRequested(ctx) {
+		res, err := fetch(ctx)
+		if err != nil {
+			return nil, res.meta, err
+		}
+		return res.view, res.meta, nil
+	}
+	gw := c.credentialCache().gateway(c.cacheScope(), true)
+	if gw == nil {
+		res, err := fetch(ctx)
+		if err != nil {
+			return nil, res.meta, err
+		}
+		return res.view, res.meta, nil
+	}
+	flightKey := fmt.Sprintf("cfg:%d", c.configReadSeq())
+	res, err := gw.configViewFlight.Do(ctx, flightKey, fetch)
 	if err != nil {
-		return nil, meta, err
+		return nil, cloneResponseMeta(res.meta), err
 	}
-	if response == nil {
-		response = map[string]any{}
-	}
-	c.observeConfigETagIfSeq(meta.Header.Get("ETag"), readSeq)
-	return response, meta, nil
+	return DeepCloneJSONMap(res.view), cloneResponseMeta(res.meta), nil
 }
 
 // ConfigYAML returns CPA's v8 view of the stored configuration as YAML: the
@@ -214,21 +244,82 @@ func (c *Client) ConfigYAML(ctx context.Context) (string, error) {
 }
 
 // ConfigYAMLWithMeta includes CPA's stored-file ETag, which is distinct from
-// the revision of the normalized YAML view.
+// the revision of the normalized YAML view. Concurrent callers at the same
+// config write sequence coalesce onto one in-flight request unless ctx carries
+// WithFreshConfig.
 func (c *Client) ConfigYAMLWithMeta(ctx context.Context) (string, ResponseMeta, error) {
 	if c == nil {
 		return "", ResponseMeta{}, errors.New("CPA client is not initialized")
 	}
-	readSeq := c.runtimeConfigReadSeq()
-	request, err := c.newRequest(ctx, http.MethodGet, "/config.yaml", nil, "")
+	fetch := func(callCtx context.Context) (configYAMLFetchResult, error) {
+		readSeq := c.configReadSeq()
+		request, err := c.newRequest(callCtx, http.MethodGet, "/config.yaml", nil, "")
+		if err != nil {
+			return configYAMLFetchResult{}, err
+		}
+		data, meta, err := c.doBytes(request, CONFIG_YAML_LIMIT)
+		if err != nil {
+			return configYAMLFetchResult{meta: meta}, err
+		}
+		c.observeConfigETagIfSeq(meta.Header.Get("ETag"), readSeq)
+		return configYAMLFetchResult{yaml: string(data), meta: meta}, nil
+	}
+	if isFreshConfigRequested(ctx) {
+		res, err := fetch(ctx)
+		return res.yaml, res.meta, err
+	}
+	gw := c.credentialCache().gateway(c.cacheScope(), true)
+	if gw == nil {
+		res, err := fetch(ctx)
+		return res.yaml, res.meta, err
+	}
+	flightKey := fmt.Sprintf("yaml:%d", c.configReadSeq())
+	res, err := gw.configYAMLFlight.Do(ctx, flightKey, fetch)
+	return res.yaml, cloneResponseMeta(res.meta), err
+}
+
+// StoredConfigYAML returns the configuration file exactly as CPA stores it on
+// disk without v8 layout projection, migration, comment rewriting, or YAML
+// re-encoding (CPA v8.1.29+: GET /v8/management/config.yaml?raw=true).
+func (c *Client) StoredConfigYAML(ctx context.Context) (string, error) {
+	if c == nil {
+		return "", errors.New("CPA client is not initialized")
+	}
+	request, err := c.newRequest(ctx, http.MethodGet, "/config.yaml?raw=true", nil, "")
 	if err != nil {
-		return "", ResponseMeta{}, err
+		return "", err
 	}
 	data, meta, err := c.doBytes(request, CONFIG_YAML_LIMIT)
-	if err == nil {
-		c.observeConfigETagIfSeq(meta.Header.Get("ETag"), readSeq)
+	if err != nil {
+		return "", err
 	}
-	return string(data), meta, err
+	etag := strings.TrimSpace(meta.Header.Get("ETag"))
+	// CPA v8.1.29+ tags GET /v8/management/config.yaml?raw=true with the strong
+	// 64-hex SHA-256 ETag of the untouched on-disk bytes. Require that exact
+	// strong tag to match the returned bytes so neither an older v8 gateway
+	// ignoring ?raw=true nor an intermediary omitting/weakening ETag can pass
+	// projected YAML off as an exact stored-file backup.
+	if !isSHA256StrongETag(etag) || !strings.EqualFold(etag, storedConfigVersion(string(data))) {
+		return "", fmt.Errorf("%w: /v8/management/config.yaml?raw=true lacks a matching SHA-256 ETag, so the bytes cannot be verified as stored", ErrManagementV8Required)
+	}
+	return string(data), nil
+}
+
+// isSHA256StrongETag reports whether tag is a quoted 64-character hex SHA-256
+// strong entity tag matching CPA's stored-file ETag format (`"<sha256-hex>"`).
+func isSHA256StrongETag(tag string) bool {
+	tag = strings.TrimSpace(tag)
+	if len(tag) != 66 || tag[0] != '"' || tag[len(tag)-1] != '"' {
+		return false
+	}
+	for i := 1; i < len(tag)-1; i++ {
+		b := tag[i]
+		isHex := (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+		if !isHex {
+			return false
+		}
+	}
+	return true
 }
 
 // ConfigETagCheckResult summarizes a lightweight conditional probe against CPA's
@@ -275,11 +366,12 @@ func (c *Client) ConfigETagCheck(ctx context.Context, expectedETag string) (Conf
 	if err := c.requireManagementV8(ctx); err != nil {
 		return ConfigETagCheckResult{}, err
 	}
+	v8Gen := c.managementV8Gen()
 	request, err := c.newRequest(ctx, http.MethodGet, MANAGEMENT_V8_PROBE_ENDPOINT, nil, "")
 	if err != nil {
 		return ConfigETagCheckResult{}, err
 	}
-	readSeq := c.runtimeConfigReadSeq()
+	readSeq := c.configReadSeq()
 	expectedETag = strings.TrimSpace(expectedETag)
 	hasStrongExpected := IsStrongETag(expectedETag)
 	if hasStrongExpected {
@@ -307,6 +399,7 @@ func (c *Client) ConfigETagCheck(ctx context.Context, expectedETag string) (Conf
 		if respETag != "" && (!IsStrongETag(respETag) || respETag != expectedETag) {
 			return ConfigETagCheckResult{Reliable: false, ETag: respETag}, nil
 		}
+		c.extendManagementV8TTLIfGen(v8Gen)
 		return ConfigETagCheckResult{Changed: false, Reliable: true, ETag: expectedETag}, nil
 	}
 
@@ -325,10 +418,12 @@ func (c *Client) ConfigETagCheck(ctx context.Context, expectedETag string) (Conf
 	if json.Unmarshal(bytes.TrimSpace(data), &version) != nil || version != 8 {
 		return ConfigETagCheckResult{Reliable: false, ETag: respETag}, nil
 	}
+	c.recordManagementV8IfGen(v8Gen)
 	if !IsStrongETag(respETag) || !hasStrongExpected {
 		return ConfigETagCheckResult{Reliable: false, ETag: respETag}, nil
 	}
 	c.observeConfigETagIfSeq(respETag, readSeq)
+	c.markStrongConfigViewETag(respETag)
 	return ConfigETagCheckResult{
 		Changed:  respETag != expectedETag,
 		Reliable: true,
@@ -377,10 +472,21 @@ var ErrManagementSecretKeyChange = errors.New("the CPA management key is deploym
 // saved in between. Nothing of that request was written.
 var ErrConfigChanged = errors.New("the CPA configuration changed after it was read")
 
+// ErrConfigRevisionProofMissing reports that a CPA v8 configuration read
+// omitted or weakened its strong ETag, so OMC cannot bind the read to
+// If-Match before writing. This typically points to an intermediary or reverse
+// proxy stripping or weakening ETag headers on /v8/management/config/*.
+var ErrConfigRevisionProofMissing = errors.New("CPA configuration read lacks a strong ETag revision proof; check that any proxy preserves strong ETag headers on /v8/management/config/*")
+
 // storedConfigVersion is CPA's entity tag for a stored file: the SHA-256 of its
 // exact bytes, which is what CPA v8.0.31+ compares If-Match against. The
 // stored file is read before every write for its backup, so sending its tag
 // makes CPA replace exactly the version that was backed up, or refuse.
+// StoredConfigETag computes CPA's strong SHA-256 ETag for raw on-disk config bytes.
+func StoredConfigETag(stored string) string {
+	return storedConfigVersion(stored)
+}
+
 func storedConfigVersion(stored string) string {
 	sum := sha256.Sum256([]byte(stored))
 	return `"` + hex.EncodeToString(sum[:]) + `"`
@@ -429,6 +535,10 @@ type ConfigChange struct {
 	Path   []string `json:"path"`
 	Value  any      `json:"value,omitempty"`
 	Remove bool     `json:"remove,omitempty"`
+
+	// preservedGuard optionally binds a whole-family provider write to the
+	// stored-file strong ETag captured when the family was read.
+	preservedGuard *preservedWriteGuard
 }
 
 // ErrInvalidConfigChange reports a change set that cannot be sent as written.
@@ -458,13 +568,22 @@ func (c *Client) ApplyConfigChanges(ctx context.Context, changes []ConfigChange)
 	if len(changes) == 0 {
 		return nil
 	}
+	var guards []*preservedWriteGuard
+	for _, change := range changes {
+		if change.preservedGuard != nil {
+			guards = append(guards, change.preservedGuard)
+		}
+	}
 	stored, err := c.keepStoredConfigChecked(
 		ctx,
 		func(stored string) error {
 			if err := ensureChangesManagementSecretKeyUnchanged(stored, changes); err != nil {
 				return err
 			}
-			return ensureChangesServerIDProtected(stored, changes)
+			if err := ensureChangesServerIDProtected(stored, changes); err != nil {
+				return err
+			}
+			return verifyPreservedWriteGuards(storedConfigVersion(stored), guards)
 		},
 	)
 	if err != nil {

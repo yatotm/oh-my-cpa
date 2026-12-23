@@ -1,12 +1,12 @@
 import React from 'react';
 import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
-import { MemoryRouter, Route, Routes, useNavigate, useSearchParams } from 'react-router-dom';
+import { createMemoryRouter, MemoryRouter, Route, RouterProvider, Routes, useBlocker, useNavigate, useSearchParams } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { installOmcApi, json, type OmcApi } from './support/omcApi';
 import { renderWithOmc } from './support/render';
 import { AppLayout } from '../src/shared/components/common/AppLayout';
 import { HeaderNav } from '../src/shared/components/common/HeaderNav';
-import { useIsRouteActive } from '../src/shared/performance/routeContract';
+import { useIsRouteActive, useIsRouteCommittedActive } from '../src/shared/performance/routeContract';
 import { consoleRouteRegistry } from '../src/routePreload';
 import { ThemeProvider } from '../src/shared/theme/ThemeContext';
 import { SidebarNavSettings } from '../src/features/settings/components/SidebarNavSettings';
@@ -19,7 +19,7 @@ let api: OmcApi;
 const MODEL_ORDER = [
   'Dashboard', 'Agent', 'Playground', 'Model Square',
   'API Connections', 'OAuth Management', 'Key Management', 'Routing',
-  'Request Events', 'Logs', 'Audit Trail',
+  'Request Records', 'Logs', 'Audit Trail',
   'Insights', 'Trends', 'Ranking', 'Model Pricing',
   'Plugin Management', 'Plugin Store',
   'Config', 'OMC Settings', 'System Information',
@@ -47,7 +47,7 @@ async function readyButton(accessibilityName: string) {
 }
 
 const rowOrder = (dialog: HTMLElement) =>
-  [...dialog.querySelectorAll('.settings-toggle-title')].map((node) => node.textContent);
+  [...dialog.querySelectorAll('.setting-title')].map((node) => node.textContent);
 
 beforeEach(() => {
   api = installOmcApi();
@@ -70,7 +70,7 @@ describe('sidebar layout panel', () => {
     const railKeys = retainVisibleGroups(buildNavGroups([]), new Set(['/agent']))
       .flatMap((group) => group.items.map((item) => item.key));
     expect(railKeys).not.toContain('/agent');
-    expect(container.querySelector('[data-testid="sidebar-nav-settings"] .settings-toggle-desc')?.textContent).toBe('1 hidden');
+    expect(container.querySelector('[data-testid="sidebar-nav-settings"] .setting-desc')?.textContent).toBe('1 hidden');
 
     fireEvent.click(screen.getByRole('button', { name: 'Show all' }));
     await waitFor(() => expect(api.preferenceWrites()).toHaveLength(2));
@@ -293,7 +293,7 @@ describe('sidebar selection highlight', () => {
   const mockBox = (top: number, height = 32): DOMRect =>
     ({ top, bottom: top + height, left: 0, right: 200, width: 200, height, x: 0, y: top, toJSON: () => ({}) }) as DOMRect;
 
-  it('answers brand logo clicks and preserves slide vs cross-fade in collapsed rail mode', async () => {
+  it('answers brand logo clicks and glides one highlight within and between groups', async () => {
     vi.spyOn(consoleRouteRegistry, 'scheduleIdlePrewarm').mockReturnValue(() => undefined);
     vi.spyOn(consoleRouteRegistry, 'preloadChunk').mockResolvedValue(undefined);
     vi.spyOn(consoleRouteRegistry, 'warmIntent').mockImplementation(() => undefined);
@@ -309,7 +309,7 @@ describe('sidebar selection highlight', () => {
       expect(surface.container.querySelector('[data-route-path="/dashboard"]')?.classList.contains('app-menu-item-selected')).toBe(true);
     });
 
-    // Collapse the rail: group headings disappear, while group identity still governs slide vs cross-fade.
+    // Collapse the rail: group headings disappear, and the highlight still travels the whole rail.
     fireEvent.click(screen.getByRole('button', { name: 'Collapse sidebar' }));
     await screen.findByRole('button', { name: 'Expand sidebar' });
     expect(surface.container.querySelector('.app-menu-group-title')).toBeNull();
@@ -324,20 +324,20 @@ describe('sidebar selection highlight', () => {
     modelSquare.getBoundingClientRect = () => mockBox(102);
     apiConnections.getBoundingClientRect = () => mockBox(136);
 
-    // Same-group move (/dashboard -> /model-square in Operate) slides the active layer.
+    // Same-group move (/dashboard -> /model-square in Operate) slides the layer.
     fireEvent.click(modelSquare);
     await waitFor(() => expect(modelSquare.classList.contains('app-menu-item-selected')).toBe(true));
-    const [layer0, layer1] = [...surface.container.querySelectorAll<HTMLElement>('.app-menu-highlight')];
-    expect(layer0?.style.opacity).toBe('1');
-    expect(layer0?.style.transform).toBe('translate3d(0, 102px, 0)');
-    expect(layer1?.style.opacity).toBe('0');
+    const layers = surface.container.querySelectorAll<HTMLElement>('.app-menu-highlight');
+    expect(layers).toHaveLength(1);
+    const layer = layers[0]!;
+    expect(layer.style.opacity).toBe('1');
+    expect(layer.style.transform).toBe('translate3d(0, 102px, 0)');
 
-    // Cross-group move (/model-square in Operate -> /api-connections in Gateway) cross-fades to the second layer.
+    // Cross-group move (/model-square in Operate -> /api-connections in Gateway) carries the same layer on.
     fireEvent.click(apiConnections);
     await waitFor(() => expect(apiConnections.classList.contains('app-menu-item-selected')).toBe(true));
-    expect(layer0?.style.opacity).toBe('0');
-    expect(layer1?.style.opacity).toBe('1');
-    expect(layer1?.style.transform).toBe('translate3d(0, 136px, 0)');
+    expect(layer.style.opacity).toBe('1');
+    expect(layer.style.transform).toBe('translate3d(0, 136px, 0)');
   });
 });
 
@@ -434,6 +434,174 @@ describe('hot route slot caching and security boundary', () => {
     // Verify frozen router context inside cached slot still navigates cleanly.
     fireEvent.click(screen.getByRole('button', { name: 'Drill down' }));
     await screen.findByTestId('fake-events');
+  });
+
+  it('clears sidebar intended selection when cancelling a blocked departure to a hot-mounted route', async () => {
+    vi.spyOn(consoleRouteRegistry, 'scheduleIdlePrewarm').mockReturnValue(() => undefined);
+    vi.spyOn(consoleRouteRegistry, 'preloadChunk').mockResolvedValue(undefined);
+    vi.spyOn(consoleRouteRegistry, 'warmIntent').mockImplementation(() => undefined);
+    api.on('GET', '/management/system/repository', () => ({ stargazers_count: 0 }));
+    api.on('GET', '/management/system/updates', () => ({ omc_version: { state: 'unchecked' }, cpa_version: { state: 'unchecked' } }));
+
+    let blockerReady = false;
+    function FakeRoutingBlocker() {
+      const blocker = useBlocker(({ currentLocation, nextLocation }) => (
+        currentLocation.pathname !== nextLocation.pathname
+      ));
+      React.useEffect(() => {
+        blockerReady = true;
+      }, [blocker]);
+      return (
+        <div data-testid="fake-routing">
+          {blocker.state === 'blocked' && (
+            <button type="button" onClick={() => blocker.reset()}>Cancel Leave</button>
+          )}
+        </div>
+      );
+    }
+
+    const router = createMemoryRouter(
+      [
+        {
+          element: <AppLayout />,
+          children: [
+            { path: '/dashboard', element: <div data-testid="fake-dashboard-hot">Dashboard</div> },
+            { path: '/routing', element: <FakeRoutingBlocker /> },
+          ],
+        },
+      ],
+      { initialEntries: ['/dashboard'] },
+    );
+
+    const surface = renderWithOmc(
+      <ThemeProvider>
+        <RouterProvider router={router} />
+      </ThemeProvider>,
+    );
+
+    await screen.findByTestId('fake-dashboard-hot');
+    fireEvent.click(surface.container.querySelector<HTMLElement>('[data-route-path="/routing"]')!);
+    await screen.findByTestId('fake-routing');
+
+    const routingItem = surface.container.querySelector<HTMLElement>('[data-route-path="/routing"]')!;
+    const dashboardItem = surface.container.querySelector<HTMLElement>('[data-route-path="/dashboard"]')!;
+    await waitFor(() => {
+      expect(router.state.location.pathname).toBe('/routing');
+      expect(routingItem.getAttribute('aria-current')).toBe('page');
+      expect(blockerReady).toBe(true);
+    });
+    // Allow useBlocker's second effect (setBlockerKey -> router.getBlocker) to commit.
+    await act(async () => {
+      await new Promise((resolve) => window.setTimeout(resolve, 0));
+    });
+
+    // Click hot-mounted /dashboard: useBlocker intercepts departure and keeps intended selection
+    // while confirmation is pending; cancelling resets the blocker and restores /routing selection.
+    fireEvent.click(dashboardItem);
+    const cancelBtn = await screen.findByRole('button', { name: 'Cancel Leave' });
+    expect(dashboardItem.getAttribute('aria-current')).toBe('page');
+    fireEvent.click(cancelBtn);
+
+    await waitFor(() => {
+      expect(routingItem.getAttribute('aria-current')).toBe('page');
+      expect(dashboardItem.getAttribute('aria-current')).toBeNull();
+    });
+  });
+
+  it('disposes credential-dialog state synchronously on committed departure even across a rapid round trip before rAF', async () => {
+    vi.spyOn(consoleRouteRegistry, 'scheduleIdlePrewarm').mockReturnValue(() => undefined);
+    vi.spyOn(consoleRouteRegistry, 'preloadChunk').mockResolvedValue(undefined);
+    vi.spyOn(consoleRouteRegistry, 'warmIntent').mockImplementation(() => undefined);
+    api.on('GET', '/management/system/repository', () => ({ stargazers_count: 0 }));
+    api.on('GET', '/management/system/updates', () => ({ omc_version: { state: 'unchecked' }, cpa_version: { state: 'unchecked' } }));
+
+    function FakeOAuthDialogs() {
+      const isCommittedActive = useIsRouteCommittedActive();
+      const [isUploadOpen, setIsUploadOpen] = React.useState(false);
+      React.useLayoutEffect(() => {
+        if (!isCommittedActive) setIsUploadOpen(false);
+      }, [isCommittedActive]);
+      return (
+        <div data-testid="fake-oauth" data-upload-open={String(isUploadOpen)}>
+          <button type="button" onClick={() => setIsUploadOpen(true)}>Open Upload</button>
+          {isCommittedActive && isUploadOpen && <div data-testid="oauth-upload-dialog">Upload Draft</div>}
+        </div>
+      );
+    }
+
+    const router = createMemoryRouter(
+      [
+        {
+          element: <AppLayout />,
+          children: [
+            { path: '/oauth-management', element: <FakeOAuthDialogs /> },
+            { path: '/dashboard', element: <div data-testid="fake-dash">Dash</div> },
+          ],
+        },
+      ],
+      { initialEntries: ['/oauth-management'] },
+    );
+
+    renderWithOmc(
+      <ThemeProvider>
+        <RouterProvider router={router} />
+      </ThemeProvider>,
+    );
+
+    await screen.findByTestId('fake-oauth');
+    fireEvent.click(screen.getByRole('button', { name: 'Open Upload' }));
+    expect(screen.getByTestId('oauth-upload-dialog')).toBeTruthy();
+
+    // Freeze requestAnimationFrame so deferred RouteActivityContext transitions cannot fire,
+    // then leave /oauth-management and immediately return in the same tick.
+    const rafSpy = vi.spyOn(window, 'requestAnimationFrame').mockImplementation(() => 1);
+    try {
+      await act(async () => {
+        await router.navigate('/dashboard');
+      });
+      expect(screen.queryByTestId('oauth-upload-dialog')).toBeNull();
+      await act(async () => {
+        await router.navigate('/oauth-management');
+      });
+      expect(screen.queryByTestId('oauth-upload-dialog')).toBeNull();
+      expect(screen.getByTestId('fake-oauth').getAttribute('data-upload-open')).toBe('false');
+    } finally {
+      rafSpy.mockRestore();
+    }
+  });
+
+  it('requires hover dwell before speculative sidebar prefetch while pointerdown warms immediately', async () => {
+    vi.spyOn(consoleRouteRegistry, 'scheduleIdlePrewarm').mockReturnValue(() => undefined);
+    vi.spyOn(consoleRouteRegistry, 'preloadChunk').mockResolvedValue(undefined);
+    const warmSpy = vi.spyOn(consoleRouteRegistry, 'warmIntent').mockImplementation(() => undefined);
+    api.on('GET', '/management/system/repository', () => ({ stargazers_count: 0 }));
+    api.on('GET', '/management/system/updates', () => ({ omc_version: { state: 'unchecked' }, cpa_version: { state: 'unchecked' } }));
+
+    const surface = renderWithOmc(<ThemeProvider><AppLayout /></ThemeProvider>, { route: '/dashboard', isStrict: true });
+    await waitFor(() => expect(surface.container.querySelector('[data-route-path="/usage/events"]')).not.toBeNull());
+
+    const nav = surface.container.querySelector<HTMLElement>('.app-menu-nav')!;
+    const eventsItem = surface.container.querySelector<HTMLElement>('[data-route-path="/usage/events"]')!;
+    const insightsItem = surface.container.querySelector<HTMLElement>('[data-route-path="/insights"]')!;
+    const trendsItem = surface.container.querySelector<HTMLElement>('[data-route-path="/trends"]')!;
+
+    // Sweeping the pointer rapidly across menu rows must not flood warmIntent.
+    fireEvent.mouseOver(eventsItem);
+    fireEvent.mouseOver(insightsItem);
+    fireEvent.mouseOver(trendsItem);
+    fireEvent.mouseLeave(nav);
+    await new Promise((resolve) => window.setTimeout(resolve, 140));
+    expect(warmSpy).not.toHaveBeenCalled();
+
+    // Dwelling on a single item warms it after the hover-intent threshold.
+    fireEvent.mouseOver(insightsItem);
+    expect(warmSpy).not.toHaveBeenCalled();
+    await waitFor(() => expect(warmSpy).toHaveBeenCalledWith('/insights', expect.objectContaining({ pathname: '/insights' })));
+
+    // PointerDown warms immediately with zero delay.
+    warmSpy.mockClear();
+    fireEvent.pointerDown(eventsItem);
+    expect(warmSpy).toHaveBeenCalledWith('/usage/events', expect.objectContaining({ pathname: '/usage/events' }));
   });
 });
 

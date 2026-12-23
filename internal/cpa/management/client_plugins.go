@@ -1,6 +1,7 @@
 package management
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -31,30 +33,69 @@ type PluginMetadata struct {
 	ConfigFields     []PluginConfigField `json:"config_fields,omitempty"`
 }
 
+// PluginRuntimeGeneration decodes CPA's unsigned 64-bit runtime generation from either
+// a JSON integer or a decimal JSON string without passing through float64.
+type PluginRuntimeGeneration uint64
+
+func (g *PluginRuntimeGeneration) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		*g = 0
+		return nil
+	}
+	raw := string(trimmed)
+	if len(raw) >= 2 && raw[0] == '"' && raw[len(raw)-1] == '"' {
+		var quoted string
+		if err := json.Unmarshal(trimmed, &quoted); err != nil {
+			return fmt.Errorf("invalid plugin runtime_generation string: %w", err)
+		}
+		raw = strings.TrimSpace(quoted)
+	}
+	parsed, err := strconv.ParseUint(raw, 10, 64)
+	if err != nil {
+		return fmt.Errorf("invalid plugin runtime_generation %q: %w", raw, err)
+	}
+	*g = PluginRuntimeGeneration(parsed)
+	return nil
+}
+
 // PluginItem is one entry of CPA's `GET /plugins`: a plugin file discovered on
 // disk, configured in `plugins.configs`, registered with the running host, or
 // any combination of the three.
 type PluginItem struct {
-	ID               string              `json:"id"`
-	Path             string              `json:"path,omitempty"`
-	Configured       bool                `json:"configured,omitempty"`
-	Registered       bool                `json:"registered,omitempty"`
-	Enabled          bool                `json:"enabled"`
-	EffectiveEnabled bool                `json:"effective_enabled,omitempty"`
-	SupportsOAuth    bool                `json:"supports_oauth,omitempty"`
-	OAuthProvider    string              `json:"oauth_provider,omitempty"`
-	OAuthProviders   []string            `json:"oauth_providers,omitempty"`
-	SupportsQuota    bool                `json:"supports_quota,omitempty"`
-	QuotaProvider    string              `json:"quota_provider,omitempty"`
-	Logo             string              `json:"logo,omitempty"`
-	ConfigFields     []PluginConfigField `json:"config_fields,omitempty"`
-	Menus            []PluginMenu        `json:"menus,omitempty"`
-	Metadata         *PluginMetadata     `json:"metadata,omitempty"`
+	ID                string                   `json:"id"`
+	Path              string                   `json:"path,omitempty"`
+	Configured        bool                     `json:"configured,omitempty"`
+	Registered        bool                     `json:"registered,omitempty"`
+	Priority          *int                     `json:"priority,omitempty"`
+	Fused             *bool                    `json:"fused,omitempty"`
+	ArtifactSHA256    string                   `json:"artifact_sha256,omitempty"`
+	RuntimeGeneration *PluginRuntimeGeneration `json:"runtime_generation,omitempty"`
+	Enabled           bool                     `json:"enabled"`
+	EffectiveEnabled  bool                     `json:"effective_enabled,omitempty"`
+	SupportsOAuth     bool                     `json:"supports_oauth,omitempty"`
+	OAuthProvider     string                   `json:"oauth_provider,omitempty"`
+	OAuthProviders    []string                 `json:"oauth_providers,omitempty"`
+	SupportsQuota     bool                     `json:"supports_quota,omitempty"`
+	QuotaProvider     string                   `json:"quota_provider,omitempty"`
+	Logo              string                   `json:"logo,omitempty"`
+	ConfigFields      []PluginConfigField      `json:"config_fields,omitempty"`
+	Menus             []PluginMenu             `json:"menus,omitempty"`
+	ManagementRoutes  *[]PluginManagementRoute `json:"management_routes,omitempty"`
+	Metadata          *PluginMetadata          `json:"metadata,omitempty"`
 	// OAuthProviderEntries is what CPA v8.0.51+ publishes next to the bare
 	// identifiers: the name and logo each login portal declares for itself. A
 	// plugin leaves either empty and CPA fills it from its own metadata, so a
 	// declared entry always carries both.
 	OAuthProviderEntries []PluginOAuthProviderEntry `json:"oauth_provider_entries,omitempty"`
+}
+
+// PluginManagementRoute is one active management route a loaded plugin owns on
+// CPA v8.1.29+. Path is CPA's canonical `/v0/management/<subpath>` route key;
+// scoped invocation targets `/v8/management/plugin-routes/<id>/<subpath>`.
+type PluginManagementRoute struct {
+	Method string `json:"method"`
+	Path   string `json:"path"`
 }
 
 // PluginOAuthProviderEntry is one login portal a plugin declares, with the display
@@ -187,29 +228,105 @@ type PluginDeleteResult struct {
 	RestartRequired   bool   `json:"restart_required"`
 }
 
+// ClonePluginList returns a deep copy of list with independent slices, pointers,
+// and nested metadata so concurrent callers can safely enrich entries without
+// racing or mutating shared flight/cache state.
+func ClonePluginList(list PluginList) PluginList {
+	out := list
+	if list.Plugins == nil {
+		return out
+	}
+	out.Plugins = make([]PluginItem, len(list.Plugins))
+	for i, item := range list.Plugins {
+		out.Plugins[i] = clonePluginItem(item)
+	}
+	return out
+}
+
+func clonePluginConfigFields(fields []PluginConfigField) []PluginConfigField {
+	if fields == nil {
+		return nil
+	}
+	out := make([]PluginConfigField, len(fields))
+	for i, field := range fields {
+		cloned := field
+		cloned.EnumValues = slices.Clone(field.EnumValues)
+		if field.Default != nil {
+			cloned.Default = bytes.Clone(field.Default)
+		}
+		out[i] = cloned
+	}
+	return out
+}
+
+func clonePluginItem(item PluginItem) PluginItem {
+	out := item
+	if item.Priority != nil {
+		v := *item.Priority
+		out.Priority = &v
+	}
+	if item.Fused != nil {
+		v := *item.Fused
+		out.Fused = &v
+	}
+	if item.RuntimeGeneration != nil {
+		v := *item.RuntimeGeneration
+		out.RuntimeGeneration = &v
+	}
+	out.OAuthProviders = slices.Clone(item.OAuthProviders)
+	out.ConfigFields = clonePluginConfigFields(item.ConfigFields)
+	out.Menus = slices.Clone(item.Menus)
+	if item.ManagementRoutes != nil {
+		routes := slices.Clone(*item.ManagementRoutes)
+		out.ManagementRoutes = &routes
+	}
+	if item.Metadata != nil {
+		meta := *item.Metadata
+		meta.ConfigFields = clonePluginConfigFields(item.Metadata.ConfigFields)
+		out.Metadata = &meta
+	}
+	out.OAuthProviderEntries = slices.Clone(item.OAuthProviderEntries)
+	return out
+}
+
 // PluginList reads the installed-plugin document. A bare array is still
 // accepted, since it carries the same entries without the global state.
+// Concurrent callers sharing the same gateway scope coalesce onto one flight.
 func (c *Client) PluginList(ctx context.Context) (PluginList, error) {
-	var raw json.RawMessage
-	if err := c.DoJSON(ctx, http.MethodGet, "/plugins", &raw); err != nil {
+	if c == nil {
+		return PluginList{}, errors.New("CPA client is not initialized")
+	}
+	fetch := func(callCtx context.Context) (PluginList, error) {
+		var raw json.RawMessage
+		if err := c.DoJSON(callCtx, http.MethodGet, "/plugins", &raw); err != nil {
+			return PluginList{}, err
+		}
+		result := PluginList{Plugins: []PluginItem{}}
+		if len(raw) == 0 {
+			return result, nil
+		}
+		var list []PluginItem
+		if err := json.Unmarshal(raw, &list); err == nil {
+			result.Plugins = list
+			return result, nil
+		}
+		if err := json.Unmarshal(raw, &result); err != nil {
+			return PluginList{}, fmt.Errorf("decode CPA plugin list: %w", err)
+		}
+		if result.Plugins == nil {
+			result.Plugins = []PluginItem{}
+		}
+		return result, nil
+	}
+	gw, gen := c.credentialCache().gatewayAndAuthFilesGen(c.cacheScope())
+	if gw == nil {
+		return fetch(ctx)
+	}
+	res, err := gw.pluginListFlight.Do(ctx, strconv.FormatUint(gen, 10), fetch)
+	if err != nil {
 		return PluginList{}, err
 	}
-	result := PluginList{Plugins: []PluginItem{}}
-	if len(raw) == 0 {
-		return result, nil
-	}
-	var list []PluginItem
-	if err := json.Unmarshal(raw, &list); err == nil {
-		result.Plugins = list
-		return result, nil
-	}
-	if err := json.Unmarshal(raw, &result); err != nil {
-		return PluginList{}, fmt.Errorf("decode CPA plugin list: %w", err)
-	}
-	if result.Plugins == nil {
-		result.Plugins = []PluginItem{}
-	}
-	return result, nil
+	return ClonePluginList(res), nil
 }
 
 // Plugins returns only the installed entries.
@@ -351,8 +468,12 @@ func (c *Client) DeletePlugin(ctx context.Context, id string) (PluginDeleteResul
 	}
 	var result PluginDeleteResult
 	if err := c.DoJSON(ctx, http.MethodDelete, endpoint, &result); err != nil {
+		if writeMayHaveMutatedCPA(err) {
+			c.invalidateAuthFilesCache()
+		}
 		return PluginDeleteResult{}, err
 	}
+	c.invalidateAuthFilesCache()
 	return result, nil
 }
 
@@ -404,7 +525,11 @@ func (c *Client) InstallPlugin(ctx context.Context, id, sourceID, version string
 	}
 	var result PluginInstallResult
 	if err := c.doJSONBody(ctx, http.MethodPost, endpoint, payload, &result); err != nil {
+		if writeMayHaveMutatedCPA(err) {
+			c.invalidateAuthFilesCache()
+		}
 		return PluginInstallResult{}, err
 	}
+	c.invalidateAuthFilesCache()
 	return result, nil
 }

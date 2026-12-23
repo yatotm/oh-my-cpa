@@ -96,14 +96,22 @@ import {
   ReleaseProduct,
   DataRetentionResponse,
 } from '../types/system';
-import type {
-  PluginConfigResponse,
-  PluginDeleteResponse,
-  PluginInstallResponse,
-  PluginSettings,
-  PluginSettingsUpdate,
-  PluginsResponse,
-  PluginStoreResponse,
+import {
+  formatPluginScopedRoutePath,
+  isValidPluginId,
+  normalizePluginRouteSubpath,
+  PLUGIN_LEGACY_MANAGEMENT_PREFIX,
+  PLUGIN_OWNER_HEADER,
+  pluginScopedRouteHeaders,
+  type PluginConfigResponse,
+  type PluginDeleteResponse,
+  type PluginInstallResponse,
+  type PluginItem,
+  type PluginManagementRouteMethod,
+  type PluginSettings,
+  type PluginSettingsUpdate,
+  type PluginsResponse,
+  type PluginStoreResponse,
 } from '../types/plugin';
 import type {
   PricingAttention,
@@ -400,7 +408,38 @@ export function recordProviderLayoutRevision(keys: Iterable<string> | 'all', rev
   }
 }
 
-export async function requestResponse(path: string, options: RequestInit = {}): Promise<Response> {
+// Ambient low-priority flag for speculative background/hover/idle prefetches so they pass
+// Fetch API `priority: 'low'` without competing against user-initiated requests.
+let lowPriorityFetchDepth = 0;
+
+export function runWithLowFetchPriority<T>(fn: () => T): T {
+  lowPriorityFetchDepth += 1;
+  try {
+    return fn();
+  } finally {
+    lowPriorityFetchDepth -= 1;
+  }
+}
+
+export function registerBootstrapPreferences(
+  data: { preferences?: Record<string, unknown>; time_zone?: { server_timezone?: string } },
+  layoutRevision?: string,
+): Record<string, unknown> {
+  const rev = layoutRevision?.trim() || undefined;
+  const result: Record<string, unknown> = {
+    ...data.preferences,
+    omc_server_timezone: data.time_zone?.server_timezone ?? 'UTC',
+  };
+  responseProviderLayoutRevisions.set(result, rev);
+  recordProviderLayoutRevision('all', rev);
+  return result;
+}
+
+export async function requestResponse(
+  path: string,
+  options: RequestInit = {},
+  behavior?: { handleUnauthorized?: boolean },
+): Promise<Response> {
   const { apiBaseUrl } = getAppConfig();
   const cleanPath = path.startsWith('/') ? path : `/${path}`;
   const authBaseUrl = `${apiRoot()}/api/auth`;
@@ -409,6 +448,7 @@ export async function requestResponse(path: string, options: RequestInit = {}): 
       ? candidatePath
       : `${apiBaseUrl}${candidatePath}`;
   const url = resolveUrl(cleanPath);
+  const effectivePriority = lowPriorityFetchDepth > 0 && !('priority' in options) ? 'low' : undefined;
 
   const rawFetch = async (targetPath: string, targetOptions: RequestInit = {}): Promise<Response> => {
     const normalized = targetPath.startsWith('/') ? targetPath : `/${targetPath}`;
@@ -420,7 +460,13 @@ export async function requestResponse(path: string, options: RequestInit = {}): 
     if (targetOptions.body && typeof targetOptions.body === 'string' && !targetHeaders['Content-Type']) {
       targetHeaders['Content-Type'] = 'application/json';
     }
-    return fetch(targetUrl, { ...targetOptions, credentials: 'same-origin', headers: targetHeaders });
+    const fetchInit: RequestInit & { priority?: 'high' | 'low' | 'auto' } = {
+      ...targetOptions,
+      credentials: 'same-origin',
+      headers: targetHeaders,
+      ...(effectivePriority ? { priority: effectivePriority } : {}),
+    };
+    return fetch(targetUrl, fetchInit);
   };
 
   let response: Response;
@@ -460,7 +506,7 @@ export async function requestResponse(path: string, options: RequestInit = {}): 
   }
   if (!response.ok) {
     const error = await readError(response);
-    if (response.status === 401) unauthorizedHandler?.();
+    if (response.status === 401 && behavior?.handleUnauthorized !== false) unauthorizedHandler?.();
     throw new ApiError(error.message, response.status, error.data, error.demoBlocked);
   }
   // Sandbox-handled mutations persist in the visitor's browser session; only server-side
@@ -524,6 +570,10 @@ function writeDemoSession(isAuthenticated: boolean, remember = false): void {
 export const api = {
   getWarmupSettings(): Promise<WarmupStateView> {
     return request('/management/quota/warmup/settings', { method: 'GET' });
+  },
+  /** The warmup state without the model catalog: stored tasks, runs and next triggers, no CPA read. */
+  getWarmupSummary(): Promise<WarmupStateView> {
+    return request('/management/quota/warmup/settings?include_catalog=false', { method: 'GET' });
   },
   createWarmupTask(input: WarmupTaskInput): Promise<WarmupStateView> {
     return request('/management/quota/warmup/tasks', { method: 'POST', body: JSON.stringify(input) });
@@ -868,8 +918,8 @@ export const api = {
    * model to reason with, but both read the same gateway directory, so the declaration lives
    * here rather than in either page's module.
    */
-  async getModelSquare(): Promise<ModelSquareDirectory> {
-    return request<ModelSquareDirectory>('/management/model-square', { method: 'GET' });
+  async getModelSquare(signal?: AbortSignal): Promise<ModelSquareDirectory> {
+    return request<ModelSquareDirectory>('/management/model-square', { method: 'GET', signal });
   },
 
   /**
@@ -968,18 +1018,18 @@ export const api = {
    * bucket, plus the comparison period's totals. The page pivots it in the browser, so its filters and
    * groupings never read again (`shared/types/insightsCube.ts`).
    */
-  async getInsightsCube(query: string): Promise<InsightsCubeResponse> {
-    return request<InsightsCubeResponse>(`/management/insights/cube?${query}`, { method: 'GET' });
+  async getInsightsCube(query: string, signal?: AbortSignal): Promise<InsightsCubeResponse> {
+    return request<InsightsCubeResponse>(`/management/insights/cube?${query}`, { method: 'GET', signal });
   },
 
   /** getInsightsRhythm reads a window's usage by local weekday and hour, narrowed by the page's filters. */
-  async getInsightsRhythm(query: string): Promise<InsightsRhythmResponse> {
-    return request<InsightsRhythmResponse>(`/management/insights/rhythm?${query}`, { method: 'GET' });
+  async getInsightsRhythm(query: string, signal?: AbortSignal): Promise<InsightsRhythmResponse> {
+    return request<InsightsRhythmResponse>(`/management/insights/rhythm?${query}`, { method: 'GET', signal });
   },
 
   /** getInsightsClients reads a window's usage by client program, narrowed like the rhythm read. */
-  async getInsightsClients(query: string): Promise<InsightsClientsResponse> {
-    return request<InsightsClientsResponse>(`/management/insights/clients?${query}`, { method: 'GET' });
+  async getInsightsClients(query: string, signal?: AbortSignal): Promise<InsightsClientsResponse> {
+    return request<InsightsClientsResponse>(`/management/insights/clients?${query}`, { method: 'GET', signal });
   },
 
   /** getTrendsQuota reads every active OAuth window's cycle burn, forecast and cycle history. */
@@ -1114,12 +1164,13 @@ export const api = {
     });
   },
 
-  async getRouting(): Promise<RoutingBoard> {
-    return request<RoutingBoard>('/management/routing', { method: 'GET' });
+  async getRouting(options?: { fresh?: boolean; signal?: AbortSignal }): Promise<RoutingBoard> {
+    const query = options?.fresh ? '?fresh=1' : '';
+    return request<RoutingBoard>(`/management/routing${query}`, { method: 'GET', signal: options?.signal });
   },
 
-  async getRoutingModels(): Promise<RoutingModels> {
-    return request<RoutingModels>('/management/routing/models', { method: 'GET' });
+  async getRoutingModels(signal?: AbortSignal): Promise<RoutingModels> {
+    return request<RoutingModels>('/management/routing/models', { method: 'GET', signal });
   },
 
   /** Applies a routing plan prepared against `revision`; every target reports its own outcome. */
@@ -1212,13 +1263,13 @@ export const api = {
     return request<ServiceLogPage>(`/management/service-logs${query ? `?${query}` : ''}`, { method: 'GET' });
   },
 
-  async getAuditEvents(filters: AuditFilters, before?: string): Promise<AuditPage> {
+  async getAuditEvents(filters: AuditFilters, before?: string, signal?: AbortSignal): Promise<AuditPage> {
     const search = auditSearchParams(filters);
     if (before) search.set('before', before);
     search.set('limit', String(AUDIT_PAGE_SIZE));
     const data = await request<{ events?: AuditEvent[]; next_cursor?: string }>(
       `/management/audit/events?${search.toString()}`,
-      { method: 'GET' },
+      { method: 'GET', signal },
     );
     return { events: data.events ?? [], nextCursor: data.next_cursor || undefined };
   },
@@ -1227,12 +1278,12 @@ export const api = {
    * getAuditSummary counts the trail by action prefix and outcome for the filters' window and
    * search. Category and outcome are not sent: both facets are derived from the one matrix.
    */
-  async getAuditSummary(filters: AuditFilters): Promise<AuditBucket[]> {
+  async getAuditSummary(filters: AuditFilters, signal?: AbortSignal): Promise<AuditBucket[]> {
     const search = auditSearchParams({ ...filters, categories: [], outcome: 'all' });
     const query = search.toString();
     const data = await request<{ buckets?: AuditBucket[] }>(
       `/management/audit/summary${query ? `?${query}` : ''}`,
-      { method: 'GET' },
+      { method: 'GET', signal },
     );
     return data.buckets ?? [];
   },
@@ -1541,6 +1592,95 @@ export const api = {
   },
 
   /**
+   * Invokes a plugin-owned management route through Plugin Host, preferring CPA
+   * v8.1.29+'s scoped `/v8/management/plugin-routes/<id>/<subpath>` endpoint with
+   * `runtime_generation` and `artifact_sha256` assertions from the plugin's v8 entry,
+   * and falling back to `/v0/management<subpath>` (preserving `X-OMC-Plugin-ID` for
+   * owner binding on v8 gateways) when runtime generation is unavailable.
+   *
+   * Plugin `401` responses are kept separate from console session expiry, and empty,
+   * `HEAD`, or non-JSON success responses are returned without failing JSON decoding.
+   */
+  async invokePluginRoute<T = unknown>(
+    plugin: Pick<PluginItem, 'id' | 'runtime_generation' | 'artifact_sha256'>,
+    method: PluginManagementRouteMethod,
+    routeOrSubpath: string,
+    options: { query?: string; body?: BodyInit; headers?: Record<string, string>; signal?: AbortSignal } = {},
+  ): Promise<T> {
+    const subpath = normalizePluginRouteSubpath(routeOrSubpath);
+    if (!subpath) {
+      throw new Error('Invalid plugin management route path');
+    }
+    const pluginId = plugin.id?.trim() ?? '';
+    if (!pluginId || !isValidPluginId(pluginId)) {
+      throw new Error('Invalid plugin ID');
+    }
+    const scopedHeaders = pluginScopedRouteHeaders(plugin);
+    let hostTarget: string;
+    if (scopedHeaders) {
+      const scopedTarget = formatPluginScopedRoutePath(pluginId, subpath);
+      if (!scopedTarget) {
+        throw new Error('Invalid plugin ID');
+      }
+      hostTarget = scopedTarget;
+    } else {
+      hostTarget = `${PLUGIN_LEGACY_MANAGEMENT_PREFIX}${subpath}`;
+    }
+    const ownerHeaderLower = PLUGIN_OWNER_HEADER.toLowerCase();
+    const scopedHeaderNames = new Set(Object.keys(scopedHeaders ?? {}).map((key) => key.toLowerCase()));
+    const headers: Record<string, string> = {};
+    const seenHeaderNames = new Set<string>();
+    for (const [key, value] of Object.entries(options.headers ?? {})) {
+      const lower = key.toLowerCase();
+      if ((lower === ownerHeaderLower || scopedHeaderNames.has(lower)) && value.trim() === '') {
+        continue;
+      }
+      headers[key] = value;
+      seenHeaderNames.add(lower);
+    }
+    if (scopedHeaders) {
+      for (const [key, value] of Object.entries(scopedHeaders)) {
+        if (!seenHeaderNames.has(key.toLowerCase())) {
+          headers[key] = value;
+        }
+      }
+    } else if (!seenHeaderNames.has(ownerHeaderLower)) {
+      headers[PLUGIN_OWNER_HEADER] = pluginId;
+    }
+    const rawQuery = options.query?.replace(/^\?/, '') ?? '';
+    const search = rawQuery ? `?${rawQuery}` : '';
+    const response = await requestResponse(
+      `/plugin-host${hostTarget}${search}`,
+      {
+        method,
+        body: options.body,
+        headers,
+        signal: options.signal,
+      },
+      { handleUnauthorized: false },
+    );
+    if (method === 'HEAD' || response.status === 204 || response.status === 205) {
+      return undefined as T;
+    }
+    const text = await response.text();
+    if (!text) {
+      return undefined as T;
+    }
+    const contentType = response.headers.get('content-type')?.toLowerCase() ?? '';
+    if (contentType.includes('application/json') || contentType.includes('+json')) {
+      return JSON.parse(text) as T;
+    }
+    if (!contentType) {
+      try {
+        return JSON.parse(text) as T;
+      } catch {
+        return text as T;
+      }
+    }
+    return text as T;
+  },
+
+  /**
    * The gateway credential the console mirrors into browser storage for plugin
    * pages, which is where a page written for CPAMC looks for it.
    */
@@ -1801,6 +1941,17 @@ export const api = {
     if (!response.body) throw new QuotaRefreshStreamCut();
     for await (const frame of readSSE(response.body)) {
       if (frame.event === 'quota') onQuota(JSON.parse(frame.data) as QuotaItem);
+      else if (frame.event === 'error') {
+        let payload: { error?: string; message?: string; code?: string } | undefined;
+        try {
+          const parsed: unknown = JSON.parse(frame.data);
+          if (parsed && typeof parsed === 'object') payload = parsed as { error?: string; message?: string; code?: string };
+        } catch {
+          payload = undefined;
+        }
+        const message = payload?.error || payload?.message || payload?.code || frame.data || 'quota refresh failed';
+        throw new ApiError(message, response.status >= 400 ? response.status : 500, payload);
+      }
       else if (frame.event === 'done') return;
     }
     throw new QuotaRefreshStreamCut();
@@ -1939,8 +2090,8 @@ export const api = {
     });
   },
 
-  async getRankingStatus(): Promise<RankingStatus> {
-    return request<RankingStatus>('/management/ranking/status', { method: 'GET' });
+  async getRankingStatus(signal?: AbortSignal): Promise<RankingStatus> {
+    return request<RankingStatus>('/management/ranking/status', { method: 'GET', signal });
   },
 
   async getRankingLeaderboard(
@@ -1949,6 +2100,7 @@ export const api = {
     refresh = false,
     limit?: number,
     offset?: number,
+    signal?: AbortSignal,
   ): Promise<RankingLeaderboardResponse> {
     const params = new URLSearchParams({ board, period });
     if (limit !== undefined && limit > 0) params.set('limit', String(limit));
@@ -1956,6 +2108,7 @@ export const api = {
     if (refresh) params.set('refresh', 'true');
     return request<RankingLeaderboardResponse>(`/management/ranking/leaderboard?${params.toString()}`, {
       method: 'GET',
+      signal,
     });
   },
 

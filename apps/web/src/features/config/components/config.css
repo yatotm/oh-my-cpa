@@ -1,8 +1,3 @@
-.config-shell-band {
-  --config-shell-width: 1168px;
-  width: min(100%, var(--config-shell-width));
-  margin-inline: auto;
-}
 .config-notice { margin-bottom: 16px; }
 .config-toolbar-actions {
   display: flex;
@@ -17,14 +12,17 @@
   width: 280px;
   min-width: 160px;
 }
-/* Balanced workbench: aligned to `.config-shell-band` alongside the toolbar above it. Up to 1416px
-   content width it holds the section rail and the 920px column; from 1416px it carries the card
-   outline as its third track without narrowing the cards column below 920px. */
+/* The workbench spans the page frame under the toolbar, so the section rail stands under the title
+   and, once the frame is wide enough for a third track, the card outline stands under the save
+   action. The settings column between them grows to `--config-column`, the form measure, and then
+   centres in its track: past that measure a row's label and its control drift too far apart to
+   read as one setting. The track sizes are declared on `.config-page` (index.css) so the route's
+   loading frame draws the same tracks. */
 .config-workbench {
   display: grid;
-  grid-template-columns: 216px minmax(0, 1fr);
+  grid-template-columns: var(--config-rail) minmax(0, 1fr);
   align-items: start;
-  gap: 32px;
+  gap: var(--config-gap);
 }
 .config-section-nav {
   grid-column: 1;
@@ -35,25 +33,30 @@
   gap: 3px;
   padding: 2px 0;
 }
+@media (width > 900px) {
+  .config-section-nav.scroll-fade-x { mask: none; animation: none; }
+}
 .config-nav-btn {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
   width: 100%;
-  padding: 9px 12px;
+  height: var(--config-nav-row);
+  padding: 0 12px;
   border: 0;
   border-radius: var(--radius-md);
   background: transparent;
-  color: var(--muted);
+  color: var(--fg-2);
   font: inherit;
   font-size: var(--text-body);
-  text-align: left;
+  text-align: start;
   cursor: pointer;
   transition: background-color var(--motion-fast) var(--ease-standard), color var(--motion-fast) var(--ease-standard);
 }
-/* The section nav is a rail like the console's own: hover and the current section are washes of
-   the ink, and the current one takes the text colour at weight 500. */
+/* The section nav is a rail like the console's own: resting labels take `--fg-2` with fixed 16px
+   muted glyphs, hover and the current section are washes of the ink, and the current one takes
+   full foreground ink at weight 500. */
 .config-nav-btn:hover {
   color: var(--fg);
   background: color-mix(in srgb, var(--fg) 5%, transparent);
@@ -67,12 +70,31 @@
   display: flex;
   align-items: center;
   gap: 10px;
+  flex: 1 1 auto;
   min-width: 0;
+}
+.config-nav-btn-left > .omc-icon {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  font-size: var(--text-title);
+  color: var(--muted);
+  transition: color var(--motion-fast) var(--ease-standard);
+}
+.config-nav-btn:is(:hover, .is-active) .config-nav-btn-left > .omc-icon {
+  color: var(--fg);
+}
+.config-nav-btn-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .config-main {
   grid-column: 2;
   display: block;
-  max-width: 920px;
+  max-width: var(--config-column);
   min-width: 0;
 }
 .config-section-header {
@@ -80,11 +102,9 @@
 }
 /* A card the nav jumps to lands this far below the scroller's top, clear of the sticky toolbar. A
    card its row points at takes the stronger ring a focused field's enclosure does. */
-.config-main .settings-group {
-  scroll-margin-top: calc(var(--config-toolbar-height) + 20px);
-  transition: box-shadow var(--motion-fast) var(--ease-standard);
-}
-.config-main .settings-group[data-outline-target] {
+.config-main .settings-section { scroll-margin-top: calc(var(--config-toolbar-height) + 16px); }
+.config-main .settings-group { transition: box-shadow var(--motion-fast) var(--ease-standard); }
+.config-main .settings-section[data-outline-target] > .settings-group {
   box-shadow: 0 0 0 1px var(--muted), var(--edge-drop);
 }
 /* The card nav mirrors the section rail - the same row height, type and ink washes - so the two
@@ -105,7 +125,7 @@
   scrollbar-width: none;
 }
 .config-outline-track {
-  --outline-row: 38px;
+  --outline-row: var(--config-nav-row);
   --outline-gap: 3px;
   position: relative;
 }
@@ -183,160 +203,27 @@
   border-radius: 50%;
   background: var(--warn);
 }
-/* Settings Group Panels Stack */
-.settings-stack {
-  display: flex;
-  flex-direction: column;
-  gap: 20px;
-}
-/* A group whose field is edited on its own page: the panel states how much is
-   configured and leads to the surface that owns it, rather than carrying a second
-   editor that could disagree with the first. */
-.settings-managed-elsewhere {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
-}
-.settings-managed-count {
-  color: var(--fg);
-  font-size: var(--text-body);
-  font-variant-numeric: tabular-nums;
-}
-/* Variant 1: Form Grid */
-.settings-form-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 18px 20px;
-  align-items: start;
-}
-.settings-field {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  min-width: 0;
-}
-.settings-field.is-full {
-  grid-column: 1 / -1;
-}
-.settings-field-heading {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  min-height: 20px;
-  min-width: 0;
-}
-.settings-field-label {
-  font-size: var(--text-body);
-  font-weight: 500;
-  color: var(--fg);
-  line-height: var(--leading-normal);
-}
-.settings-field-desc {
-  font-size: var(--text-caption);
-  color: var(--muted);
-  line-height: var(--leading-normal);
-  margin-top: 2px;
-}
-.settings-field-desc.is-warn {
-  color: var(--warn);
-}
-.settings-field-error {
-  font-size: var(--text-caption);
-  color: var(--danger);
-  line-height: var(--leading-normal);
-}
-/* Variant 2: Settings List (Toggle switches) */
-.settings-list-rows {
-  container: settings-list / inline-size;
-  display: flex;
-  flex-direction: column;
-}
-/* Stack wide text/select controls when the card column itself narrows (for example
-   901px-1080px viewports where the sidebar and section rail sit beside the card),
-   while keeping lone switches inline beside their label (Base UI's Switch emits a
-   visually hidden sibling <input>, so exclude other visible children instead of `:only-child`). */
-@container settings-list (max-width: 560px) {
-  .settings-toggle-row:not(:has(> .settings-toggle-control > [role='switch']):not(:has(> .settings-toggle-control > :not([role='switch'], input[aria-hidden='true'], input[type='hidden'])))) {
-    grid-template-columns: minmax(0, 1fr);
-    gap: 12px;
-  }
-  .settings-toggle-row:not(:has(> .settings-toggle-control > [role='switch']):not(:has(> .settings-toggle-control > :not([role='switch'], input[aria-hidden='true'], input[type='hidden'])))) > .settings-toggle-control {
-    width: 100%;
-    justify-content: flex-start;
-    min-width: 0;
-  }
-  .settings-toggle-row:not(:has(> .settings-toggle-control > [role='switch']):not(:has(> .settings-toggle-control > :not([role='switch'], input[aria-hidden='true'], input[type='hidden'])))) > .settings-toggle-control.is-number {
-    width: auto;
-  }
-  .settings-toggle-row:not(:has(> .settings-toggle-control > [role='switch']):not(:has(> .settings-toggle-control > :not([role='switch'], input[aria-hidden='true'], input[type='hidden'])))) > .settings-toggle-control:is(
-    .is-string,
-    .is-secret,
-    .is-string_list,
-    .is-string_map,
-    .is-pattern_rules,
-    .is-ice_servers,
-    .is-select,
-    .is-textarea,
-    .is-json_editor
-  ) {
-    width: 100%;
-    max-width: 100%;
-  }
-}
-/* Variant 3: TLS Accordion */
-.settings-tls-body {
-  display: grid;
-  grid-template-rows: 0fr;
-  opacity: 0;
-  visibility: hidden;
-  transition: grid-template-rows var(--motion-base) var(--ease-standard),
-              opacity var(--motion-base) var(--ease-standard),
-              visibility 0s var(--motion-base);
-}
-.settings-tls-body.is-open {
-  grid-template-rows: 1fr;
-  opacity: 1;
-  visibility: visible;
-  transition-delay: 0s;
-}
-.settings-tls-inner {
-  min-height: 0;
-  overflow: hidden;
-  padding: 20px;
-  border-top: 1px solid var(--border-soft);
-}
-.settings-tls-body.is-open > .settings-tls-inner {
-  overflow: visible;
-  animation: tls-fold-clip var(--motion-base) step-end;
-}
-@keyframes tls-fold-clip {
-  from { overflow: hidden; }
-}
-:root[data-reduced-motion='true'] {
-  .settings-tls-body { transition: none; }
-  .settings-tls-body.is-open > .settings-tls-inner { animation: none; }
-}
 .config-mono-textarea {
   width: 100%;
   font-family: var(--font-mono);
   font-size: var(--text-body);
   border-radius: var(--radius-md);
 }
+/* The outline joins as a third track once both rails fit beside a settings column of the form
+   measure (216 + 32 + 920 + 32 + 216). */
 @container config-page (min-width: 1416px) {
-  .config-shell-band {
-    --config-shell-width: 1416px;
-  }
   .config-main {
     display: grid;
-    grid-template-columns: minmax(0, 920px) 216px;
-    column-gap: 32px;
+    grid-template-columns: minmax(0, 1fr) var(--config-rail);
+    column-gap: var(--config-gap);
     align-items: start;
     max-width: none;
   }
   .config-main > :not(.config-outline) {
     grid-column: 1;
+    justify-self: center;
+    width: 100%;
+    max-width: var(--config-column);
   }
   .config-outline {
     display: block;
@@ -360,12 +247,6 @@
     min-width: 140px;
   }
 }
-@media (max-width: 1100px) {
-  .config-workbench {
-    grid-template-columns: 200px minmax(0, 1fr);
-    gap: 24px;
-  }
-}
 @media (max-width: 900px) {
   .config-workbench {
     grid-template-columns: 1fr;
@@ -386,7 +267,16 @@
   }
   .config-nav-btn {
     width: auto;
+    height: 34px;
     white-space: nowrap;
+  }
+  .config-nav-btn-left,
+  .config-nav-btn-label {
+    flex: none;
+  }
+  .config-nav-btn-label {
+    overflow: visible;
+    text-overflow: clip;
   }
   .config-toolbar-actions {
     width: 100%;
@@ -395,10 +285,6 @@
     flex: 1 1 180px;
     width: auto;
     min-width: 140px;
-  }
-  .settings-form-grid {
-    grid-template-columns: minmax(0, 1fr);
-    gap: 16px;
   }
 }
 @media (max-width: 640px) {
@@ -442,13 +328,10 @@
   transition: box-shadow var(--motion-fast) var(--ease-standard);
 }
 .config-editor-wrap:focus-within {
-  box-shadow: 0 0 0 1px var(--muted), var(--edge-drop);
-}
-.config-monaco-shell,
-.config-monaco-shell .monaco-editor {
-  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-field-focus);
 }
 .config-monaco-shell {
+  border-radius: inherit;
   width: 100%;
   /* `dvh` for the same reason as the logs tail: the toolbar above this editor is sticky, so a
      viewport unit that changes with the on-screen keyboard resizes the editor underneath the
@@ -461,6 +344,33 @@
      visibly on a rotation, and for as long as the browser is busy. Clipped, not scrollable: a
      scroll container here could be scrolled out from under the editor by a focus. */
   overflow: clip;
+}
+.config-monaco-shell .monaco-editor .margin-view-overlays [class*="codicon-folding-"] {
+  font-size: var(--text-body);
+  margin-left: 0;
+}
+.config-monaco-shell .margin-view-overlays .codicon.alwaysShowFoldIcons:not(:hover) { opacity: 0.65; }
+
+/* Monaco measures each input row at 25px with 4px gaps. Keep both end buttons on the first row
+   when the replace input opens, including under the console's border-box reset. */
+.config-monaco-shell .monaco-editor .find-widget {
+  padding-inline: 0;
+  border: 0;
+  border-radius: var(--radius-lg);
+  box-shadow: none;
+
+  &.visible { box-shadow: var(--shadow-float); }
+  & > :is(.find-part, .replace-part) { margin: 4px 32px 0; }
+  & .matchesCount { align-items: center; padding-block: 0; }
+  & .monaco-custom-toggle { display: flex; align-items: center; justify-content: center; }
+  & .codicon:is(.button, .codicon-find-selection) {
+    width: 25px;
+    height: 25px;
+    padding: 0;
+    border-radius: var(--radius-md);
+  }
+  & > .button:is(.toggle, .codicon-widget-close) { top: 4px; margin: 0; }
+  & > .button.toggle { left: 4px; }
 }
 .config-monaco-loading {
   min-height: 520px;
@@ -504,11 +414,14 @@
 .config-dirty-bar {
   border: 0;
   pointer-events: auto;
-  width: min(100%, 720px);
-  background: var(--surface);
-  box-shadow: var(--shadow-edge);
+  width: min(100%, 560px);
+  /* The bar floats over whatever is scrolled, so it is the menus' material rather than a card's. The
+     buttons at its ends sit 6px inside its corner, concentric with it (6 + 6 = 12). */
+  background: var(--elevated);
+  box-shadow: var(--shadow-float);
   border-radius: var(--radius-xl);
-  padding: 10px 18px;
+  padding: 6px;
+  animation: selection-dock-in var(--motion-base) var(--ease-out) backwards;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -518,6 +431,8 @@
   display: flex;
   align-items: center;
   gap: 10px;
+  min-width: 0;
+  padding-inline-start: 10px;
   font-size: var(--text-body);
   font-weight: 500;
   color: var(--fg);
@@ -1087,7 +1002,7 @@
   align-items: center;
   justify-content: flex-start;
 }
-@container settings-list (max-width: 560px) {
+@container settings-group (max-width: 560px) {
   .string-map-editor:not(.has-rows),
   .pattern-rules-editor:not(.has-rows),
   .ice-servers-editor:not(.has-rows) {
@@ -1154,7 +1069,7 @@
 .server-id-actions {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
+  gap: 4px;
   flex: 0 0 auto;
 }
 .server-id-error {
@@ -1191,10 +1106,6 @@
   align-items: center;
   gap: 8px;
   flex: 0 0 auto;
-}
-.settings-group-head.has-preset {
-  flex-wrap: wrap;
-  gap: 10px 16px;
 }
 .google-ultra-preset-select {
   min-width: 196px;
@@ -1238,11 +1149,7 @@
   white-space: nowrap;
 }
 @media (max-width: 640px) {
-  .settings-group-head.has-preset .section-head-extra {
-    width: 100%;
-  }
   .google-ultra-preset-select {
-    width: 100%;
     min-width: 0;
   }
   .server-id-row,
@@ -1295,12 +1202,6 @@
     inset-inline-start: 0;
     bottom: max(12px, env(safe-area-inset-bottom));
     padding: 0 12px;
-  }
-  .config-dirty-bar {
-    border: 0;
-    padding: 8px 12px;
-    flex-wrap: wrap;
-    gap: 10px;
   }
   .payload-model-row {
     flex-wrap: wrap;
@@ -1377,20 +1278,31 @@
 @media (max-width: 640px) {
   .config-phone-status { font-size: var(--text-caption); color: var(--muted); min-width: 0; overflow-wrap: anywhere; }
   .config-workbench { gap: 12px; }
-  .config-nav-btn { padding: 10px 8px; min-height: 44px; }
+  .config-section-nav { padding-block: 6px; }
+  .config-nav-btn { height: 32px; padding: 0 8px; }
+  .config-nav-btn-left { gap: 6px; }
   .config-section-header-phone { display: none; }
-  .settings-stack { gap: 12px; }
-  .settings-form-grid { gap: 12px; }
   .config-source-container { gap: 8px; }
-  .config-source-toolbar { padding: 4px 0; border: 0; background: transparent; gap: 8px; }
-  .config-source-actions { gap: 4px; width: 100%; }
-  .config-source-actions > [data-slot="button"] { padding-inline: 8px; min-height: 40px; }
+  .config-source-toolbar { padding: 4px 6px; border-radius: var(--radius-xl); flex-wrap: nowrap; gap: 4px; }
+  .config-source-actions { flex: 1; gap: 4px; }
+  .config-source-actions > [data-slot="button"] { padding-inline: 6px; }
   .config-monaco-shell { height: var(--source-available-height, 440px); }
+  /* Mirror Monaco's 20px right inset instead of its fixed narrow-widget width. */
+  .config-monaco-shell .monaco-editor .find-widget.narrow-find-widget { max-width: calc(100% - 40px) !important; }
   .config-monaco-loading { min-height: 0; height: 100%; padding: 12px; }
   .config-source-hint { display: none; }
   .config-dirty-bar-portal { inset-inline: 0; padding-inline: 12px; bottom: max(12px, env(safe-area-inset-bottom)); }
-  .config-dirty-bar { border: 0; padding: 8px 12px; gap: 8px; flex-wrap: wrap; }
-  .config-dirty-bar-left { gap: 8px; min-width: 0; flex-wrap: wrap; }
-  .config-dirty-bar-actions { margin-inline-start: auto; }
-  .config-dirty-bar-actions [data-slot="button"] { min-height: 40px; }
+  .config-dirty-bar { gap: 8px; }
+}
+@media (max-width: 640px) and (pointer: coarse) {
+  /* Keep the touch targets separate when translated actions wrap to a second row. */
+  .config-source-actions { row-gap: 12px; }
+  .config-nav-btn,
+  .config-source-actions > [data-slot="button"] { position: relative; }
+  .config-nav-btn::before,
+  .config-source-actions > [data-slot="button"]::before {
+    content: '';
+    position: absolute;
+    inset: -6px 0;
+  }
 }

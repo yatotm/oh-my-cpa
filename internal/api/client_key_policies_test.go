@@ -45,16 +45,18 @@ func TestClientKeyPoliciesHTTPAndSyncToPlugin(t *testing.T) {
 		case r.URL.Path == "/v8/management/config/config-version" && r.Method == http.MethodGet:
 			_, _ = w.Write([]byte(`8`))
 		case r.URL.Path == "/v8/management/config" && r.Method == http.MethodGet:
+			w.Header().Set("ETag", rawConfigYAMLTag("config-version: 8\n"))
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"access": map[string]any{"api-keys": []string{keyA, keyB}},
+				"config-version": 8,
+				"access":         map[string]any{"api-keys": []string{keyA, keyB}},
 				"api-keys": map[string]any{
 					"openai-compatibility": []map[string]any{
 						{
 							"name":     "ruilong-qwen",
 							"base-url": "https://user:" + proxyPass + "@dashscope.example.test/compatible-mode/v1",
 							"keys": []map[string]any{
-								{"api-key": upSecret1, "auth-index": "idx-up-1", "proxy-url": "http://u:" + proxyPass + "@127.0.0.1:7890", "weight": 2},
-								{"api-key": upSecret2, "auth-index": "idx-up-2"},
+								{"api-key": upSecret1, "auth_index": "idx-up-1", "proxy-url": "http://u:" + proxyPass + "@127.0.0.1:7890", "weight": 2},
+								{"api-key": upSecret2, "auth_index": "idx-up-2"},
 							},
 							"models": []map[string]any{
 								{"name": "qwen3.8-flash"},
@@ -64,27 +66,8 @@ func TestClientKeyPoliciesHTTPAndSyncToPlugin(t *testing.T) {
 					},
 				},
 			})
-		case r.URL.Path == "/v0/management/api-keys" && r.Method == http.MethodGet:
-			_ = json.NewEncoder(w).Encode(map[string]any{"api-keys": []string{keyA, keyB}})
-		case r.URL.Path == "/v0/management/openai-compatibility" && r.Method == http.MethodGet:
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"openai-compatibility": []map[string]any{
-					{
-						"name":     "ruilong-qwen",
-						"base-url": "https://user:" + proxyPass + "@dashscope.example.test/compatible-mode/v1",
-						"api-key-entries": []map[string]any{
-							{"api-key": upSecret1, "auth-index": "idx-up-1", "proxy-url": "http://u:" + proxyPass + "@127.0.0.1:7890", "weight": 2},
-							{"api-key": upSecret2, "auth-index": "idx-up-2"},
-						},
-						"models": []map[string]any{
-							{"name": "qwen3.8-flash"},
-							{"name": "qwen4-35b-a3b", "alias": "qwen4-fast"},
-						},
-					},
-				},
-			})
-		case strings.HasPrefix(r.URL.Path, "/v8/management/credentials") || r.URL.Path == "/v0/management/auth-files":
-			if r.URL.Path == "/v0/management/auth-files/models" || strings.HasSuffix(r.URL.Path, "/models") {
+		case strings.HasPrefix(r.URL.Path, "/v8/management/credentials"):
+			if strings.HasSuffix(r.URL.Path, "/models") {
 				_ = json.NewEncoder(w).Encode(map[string]any{
 					"models": []map[string]any{
 						{"id": "gpt-6.2-astra"},
@@ -233,7 +216,7 @@ func TestClientKeyPoliciesHTTPAndSyncToPlugin(t *testing.T) {
 	}
 
 	// 3. Direct exclusive lock endpoint with inactive fingerprint stays fail-closed in sync snapshot.
-	exclBody := fmt.Sprintf(`{"target_kind":"provider","target_id":"codex-aeon","allowed_key_fingerprints":["fp-offline-key"],"version":0}`)
+	const exclBody = `{"target_kind":"provider","target_id":"codex-aeon","allowed_key_fingerprints":["fp-offline-key"],"version":0}`
 	resp, raw = doJSON(t, client, http.MethodPut, srv.URL+"/omc/api/v1/management/acl-exclusive", exclBody)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("PUT acl-exclusive status=%d body=%s", resp.StatusCode, raw)

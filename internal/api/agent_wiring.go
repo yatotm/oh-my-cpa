@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -68,7 +69,7 @@ func (h *Handler) cachedClientKeyForResolution(ctx context.Context, client *mana
 	}
 	h.agent.catalogMu.Unlock()
 
-	keys, err := client.ClientAPIKeys(ctx)
+	keys, err := h.readClientAPIKeys(ctx, client)
 	if err != nil {
 		return "", err
 	}
@@ -91,6 +92,13 @@ func (h *Handler) cachedClientKeyForResolution(ctx context.Context, client *mana
 		return "", errClientKeyMissing
 	}
 	return key, nil
+}
+
+// DefaultManagementClient returns the cached CPA management client for the
+// default instance, sharing transport pools, v8 gate state, passive header
+// observations, and credential/config singleflight caches across subsystems.
+func (h *Handler) DefaultManagementClient(ctx context.Context) (*management.Client, error) {
+	return h.capabilityClient(ctx)
 }
 
 func (h *Handler) capabilityClient(ctx context.Context) (*management.Client, error) {
@@ -128,10 +136,7 @@ func (h *Handler) operationsService() *operations.Service {
 		}
 		return nil
 	}, Release: h.providerWrites.release, Notify: func() {
-		h.requestModelSquareProvenanceRefresh()
-		if h.pricing != nil {
-			h.pricing.NotifyModelsChanged()
-		}
+		h.notifyModelCatalogChanged()
 		h.invalidateCoordinator(
 			"management-config",
 			"management-providers",
@@ -148,12 +153,18 @@ func (h *Handler) operationsService() *operations.Service {
 		service.OnQuotaAutoPauseSync = h.recordOperationsAutoPauseSync
 	}
 	service.ModelSquareProvenance = h.cachedModelSquareProvenance
+	service.ClientAPIKeys = h.readClientAPIKeys
+	service.ListGatewayModels = func(ctx context.Context, client *management.Client, rawKey string) ([]gateway.Model, error) {
+		return h.readCachedGatewayModels(ctx, client, "", rawKey)
+	}
 	service.ListProviders = func(ctx context.Context) ([]operations.Provider, error) {
 		client, err := h.capabilityClient(ctx)
 		if err != nil {
 			return nil, err
 		}
 		items := h.readProviderItems(ctx, client)
+		h.attachProviderMembershipTokens(items)
+		_ = h.persistSharedAuthIndexes(ctx)
 		result := []operations.Provider{}
 		for _, item := range items {
 			separator := strings.LastIndex(item.ID, "-")
@@ -179,31 +190,56 @@ func (h *Handler) operationsService() *operations.Service {
 					provider.ModelEntries = append(provider.ModelEntries, operations.ProviderModel{Name: model.Name, Alias: model.Alias, OpenAPI: override})
 				}
 			}
-			raw, _ := json.Marshal(item)
-			provider.Revision, _ = h.cipher.Fingerprint("provider-operation", string(raw))
+			provider.Revision, _ = h.providerOperationRevision(item)
 			result = append(result, provider)
 		}
 		return result, nil
 	}
 	service.SetProviderStatus = func(ctx context.Context, input operations.ProviderStatus, revision string) error {
-		provider, err := service.FindProvider(ctx, input.ID)
-		if err != nil {
-			return err
-		}
 		client, err := h.capabilityClient(ctx)
 		if err != nil {
 			return err
 		}
-		req := patchProviderStatusRequest{Family: provider.Family, Index: provider.Index, Disabled: input.IsDisabled, ExpectedAuthIndex: provider.AuthIndex, ExpectedName: provider.UpstreamName, beforeWrite: func(ctx context.Context) error {
-			current, err := service.FindProvider(ctx, input.ID)
-			if err != nil {
-				return err
+		items := h.readProviderItems(ctx, client)
+		h.attachProviderMembershipTokens(items)
+		_ = h.persistSharedAuthIndexes(ctx)
+		var matched *ProviderItemDTO
+		for i := range items {
+			if items[i].ID == input.ID {
+				matched = &items[i]
+				break
 			}
-			if current.Revision != revision {
-				return errors.New("resource_conflict")
-			}
-			return nil
-		}}
+		}
+		if matched == nil {
+			return errors.New("resource_missing")
+		}
+		currentRev, err := h.providerOperationRevision(*matched)
+		if err != nil || currentRev != revision {
+			return errors.New("resource_conflict")
+		}
+		separator := strings.LastIndex(matched.ID, "-")
+		index := 0
+		if separator >= 0 {
+			index, _ = strconv.Atoi(matched.ID[separator+1:])
+		}
+		req := patchProviderStatusRequest{
+			Family:              matched.Family,
+			Index:               index,
+			Disabled:            input.IsDisabled,
+			ExpectedAuthIndex:   matched.AuthIndex,
+			ExpectedAuthIndexes: slices.Clone(matched.MembershipTokens),
+			ExpectedName:        matched.UpstreamName,
+			beforeWrite: func(ctx context.Context) error {
+				current, err := service.FindProvider(ctx, input.ID)
+				if err != nil {
+					return err
+				}
+				if current.Revision != revision {
+					return errors.New("resource_conflict")
+				}
+				return nil
+			},
+		}
 		err = h.writeProviderStatus(ctx, client, req)
 		if err == nil {
 			service.Notify()
@@ -226,6 +262,7 @@ func (h *Handler) operationsService() *operations.Service {
 		return result, nil
 	}
 	service.RefreshQuota = func(ctx context.Context, authIndex string) (operations.Quota, error) {
+		targetIndex := strings.TrimSpace(authIndex)
 		client, err := h.capabilityClient(ctx)
 		if err != nil {
 			return operations.Quota{}, err
@@ -235,23 +272,31 @@ func (h *Handler) operationsService() *operations.Service {
 			return operations.Quota{}, err
 		}
 		for _, file := range files.Files {
-			if file.AuthIndex == authIndex {
+			if strings.TrimSpace(file.AuthIndex) == targetIndex {
 				h.agent.refreshMu.Lock()
-				if time.Since(h.agent.lastRefresh[authIndex]) < 30*time.Second {
+				if time.Since(h.agent.lastRefresh[targetIndex]) < 30*time.Second {
 					h.agent.refreshMu.Unlock()
 					return operations.Quota{}, errors.New("write_busy")
 				}
 				if h.agent.lastRefresh == nil {
 					h.agent.lastRefresh = map[string]time.Time{}
 				}
-				h.agent.lastRefresh[authIndex] = time.Now()
+				h.agent.lastRefresh[targetIndex] = time.Now()
 				h.agent.refreshMu.Unlock()
 
-				value, err := h.refreshQuotaReading(ctx, h.newQuotaService(client), file, h.loadPriorNormalizedQuota(ctx, authIndex))
+				route := h.resolvePluginQuotaRoute(ctx, client.Plugins, file)
+				if err := h.auditQuotaReadWithoutRequestForRoute(ctx, file, &route, "capability"); err != nil {
+					return operations.Quota{}, errors.New(auditWriteFailedCode)
+				}
+				svc := h.newQuotaService(client)
+				value, attemptedAtMS, err := h.refreshQuotaReadingWithAttemptAndRoute(ctx, svc, file, h.loadPriorNormalizedQuota(ctx, file), &route)
+				if auditErr := h.recordQuotaReadOutcomeWithoutRequestForRoute(ctx, file, &route, "capability", value, err); auditErr != nil {
+					return operations.Quota{}, errors.New(auditWriteFailedCode)
+				}
 				if err != nil {
 					return operations.Quota{}, err
 				}
-				if err = h.persistNormalizedQuotaSnapshotForFile(ctx, file, value); err != nil {
+				if err = h.commitQuotaReadAfterAuditForRoute(ctx, svc, file, value, attemptedAtMS, &route); err != nil {
 					return operations.Quota{}, err
 				}
 				h.attachQuotaCapacity(ctx, value, h.now().UnixMilli())
